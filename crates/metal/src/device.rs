@@ -224,7 +224,7 @@ pub(super) unsafe extern "C" fn registry_id(receiver: Id, _sel: Sel) -> u64 {
     unsafe { object::body::<Device>(receiver) }.ordinal
 }
 
-pub(super) unsafe extern "C" fn no(_receiver: Id, _sel: Sel) -> bool {
+pub(crate) unsafe extern "C" fn no(_receiver: Id, _sel: Sel) -> bool {
     false
 }
 
@@ -398,4 +398,70 @@ pub(super) unsafe extern "C" fn new_shared_event(receiver: Id, _sel: Sel) -> Id 
         return std::ptr::null_mut();
     };
     event::new_event(gpu, receiver, c"RosemaryMTLSharedEvent")
+}
+
+pub(super) unsafe extern "C" fn should_maximize_concurrent_compilation(
+    receiver: Id,
+    _sel: Sel,
+) -> bool {
+    // SAFETY: an `RosemaryMTLDevice`.
+    unsafe { object::body_ref::<Device>(receiver) }
+        .should_maximize_concurrent_compilation
+        .load(Ordering::Relaxed)
+}
+
+pub(super) unsafe extern "C" fn set_should_maximize_concurrent_compilation(
+    receiver: Id,
+    _sel: Sel,
+    value: bool,
+) {
+    // SAFETY: an `RosemaryMTLDevice`.
+    unsafe { object::body_ref::<Device>(receiver) }
+        .should_maximize_concurrent_compilation
+        .store(value, Ordering::Relaxed);
+}
+
+pub(super) unsafe extern "C" fn maximum_concurrent_compilation_task_count(
+    _receiver: Id,
+    _sel: Sel,
+) -> u64 {
+    std::thread::available_parallelism().map_or(4, |n| (n.get() as u64).min(8))
+}
+
+pub(super) unsafe extern "C" fn new_binary_archive(
+    _receiver: Id,
+    _sel: Sel,
+    _descriptor: Id,
+    error: *mut Id,
+) -> Id {
+    if !error.is_null() {
+        // SAFETY: the guest passed a writable `NSError **`.
+        unsafe {
+            *error = foundation::error::make(
+                "MTLBinaryArchiveDomain",
+                1,
+                "binary archives are not supported",
+            );
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn new_residency_set(
+    _receiver: Id,
+    _sel: Sel,
+    _descriptor: Id,
+    error: *mut Id,
+) -> Id {
+    if !error.is_null() {
+        // SAFETY: the guest passed a writable `NSError **`.
+        unsafe {
+            *error = foundation::error::make(
+                "MTLResidencySetErrorDomain",
+                1,
+                "residency sets are not supported",
+            );
+        }
+    }
+    std::ptr::null_mut()
 }

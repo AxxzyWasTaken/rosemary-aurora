@@ -42,6 +42,7 @@ pub(super) fn devices() -> &'static [usize] {
                         recommended_working_set: adapter.recommended_working_set,
                         target: &adapter.target,
                         gpu,
+                        should_maximize_concurrent_compilation: AtomicBool::new(false),
                     },
                 ) as usize
             })
@@ -125,6 +126,12 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         "MTLStageInputOutputDescriptor",
         "MTLSharedEventListener",
         "MTLCommandBufferDescriptor",
+        "MTLBinaryArchiveDescriptor",
+        "MTLComputePassDescriptor",
+        "MTLResidencySetDescriptor",
+        "MTLLinkedFunctions",
+        "MTLCaptureManager",
+        "MTLCaptureDescriptor",
     ]
     .into_iter()
     .filter_map(|name| {

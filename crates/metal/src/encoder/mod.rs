@@ -917,6 +917,10 @@ pub(crate) fn install() {
         "dealloc" => queue_dealloc, c"v16@0:8";
         "commandBufferWithUnretainedReferences" => new_command_buffer, c"@16@0:8";
         "commandBufferWithDescriptor:" => new_command_buffer_with_descriptor, c"@24@0:8@16";
+        "addResidencySet:" => crate::no_op, c"v24@0:8@16";
+        "addResidencySets:count:" => crate::no_op, c"v32@0:8r^@16Q24";
+        "removeResidencySet:" => crate::no_op, c"v24@0:8@16";
+        "removeResidencySets:count:" => crate::no_op, c"v32@0:8r^@16Q24";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
     });
 
@@ -941,6 +945,7 @@ pub(crate) fn install() {
         "setLabel:" => crate::no_op, c"v24@0:8@16";
         "pushDebugGroup:" => crate::no_op, c"v24@0:8@16";
         "popDebugGroup" => crate::no_op, c"v16@0:8";
+        "useResidencySet:" => crate::no_op, c"v24@0:8@16";
     });
 
     let encoder = objc::class::lookup(c"RosemaryMTLCommandEncoder").expect("just registered");
@@ -1023,7 +1028,23 @@ pub(crate) fn install() {
         "insertDebugSignpost:" => crate::no_op, c"v24@0:8@16";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
         "useResource:usage:" => order_after_earlier_passes, c"v32@0:8@16Q24";
+        "useResources:count:usage:" => order_after_earlier_passes, c"v40@0:8r^@16Q24Q32";
+        "useResources:count:usage:stages:" => order_after_earlier_passes, c"v48@0:8r^@16Q24Q32Q40";
+        "setThreadgroupMemoryLength:atIndex:" => crate::no_op, c"v32@0:8Q16Q24";
+        "fillBuffer:range:value:" => fill_buffer, c"v48@0:8@16{_NSRange=QQ}24C40";
         "setVisibilityResultMode:offset:" => set_visibility_result_mode, c"v32@0:8Q16Q24";
+    });
+
+    let compute_pass = object::register::<ComputePassDescriptor>(c"MTLComputePassDescriptor");
+    methods!(compute_pass.metaclass(), {
+        "computePassDescriptor" => new_compute_pass_descriptor, c"@16@0:8";
+    });
+    methods!(compute_pass, {
+        "init" => compute_pass_descriptor_init, c"@16@0:8";
+        "dispatchType" => compute_pass_dispatch_type, c"Q16@0:8";
+        "setDispatchType:" => set_compute_pass_dispatch_type, c"v24@0:8Q16";
+        "label" => crate::nil, c"@16@0:8";
+        "setLabel:" => crate::no_op, c"v24@0:8@16";
     });
 
     let pass = object::register::<RenderPassDescriptor>(c"MTLRenderPassDescriptor");
@@ -1070,6 +1091,8 @@ pub(crate) fn install() {
         "computeCommandEncoder" => new_compute_encoder, c"@16@0:8";
         "computeCommandEncoderWithDispatchType:" => new_compute_encoder_with_dispatch_type,
             c"@24@0:8Q16";
+        "computeCommandEncoderWithDescriptor:" => new_compute_encoder_with_descriptor,
+            c"@24@0:8@16";
         "blitCommandEncoder" => new_blit_encoder, c"@16@0:8";
         "renderCommandEncoderWithDescriptor:" => new_render_encoder, c"@24@0:8@16";
         "parallelRenderCommandEncoderWithDescriptor:" => new_parallel_encoder,

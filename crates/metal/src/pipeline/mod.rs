@@ -528,6 +528,8 @@ pub(crate) fn install() {
         "colorAttachments" => color_attachments, c"@16@0:8";
         "dealloc" => descriptor_dealloc, c"v16@0:8";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
+        "binaryArchives" => crate::nil, c"@16@0:8";
+        "setBinaryArchives:" => crate::no_op, c"v24@0:8@16";
         "reset" => descriptor_reset, c"v16@0:8";
     });
     for selector in [

@@ -179,6 +179,136 @@ fn record_copy_buffer_to_buffer(
     });
 }
 
+/// `-fillBuffer:range:value:`: fill `range` of `buffer` with `value`.
+///
+/// Vulkan's `vkCmdFillBuffer` requires a 4-byte-aligned offset and size, so
+/// any unaligned leading/trailing bytes (or short unaligned spans) are copied
+/// from the command buffer's upload arena while the 4-byte-aligned interior
+/// still uses `vkCmdFillBuffer` directly.
+pub(super) unsafe extern "C" fn fill_buffer(
+    receiver: Id,
+    _sel: Sel,
+    buffer: Id,
+    range: NsRange,
+    value: u8,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(buffer);
+    encoder.call(move |encoder| record_fill_buffer(encoder, buffer, range, value));
+}
+
+fn record_fill_buffer(encoder: &mut Encoder, buffer: Id, range: NsRange, value: u8) {
+    if buffer.is_null() || range.length == 0 {
+        return;
+    }
+    if !object::is_kind(buffer, c"RosemaryMTLBuffer") {
+        return refuse("fillBuffer:range:value:", "resource is not a buffer");
+    }
+    let command = encoder.command();
+    // SAFETY: a buffer of this crate's, checked above.
+    let to = unsafe { object::body::<Buffer>(buffer) };
+    if !holds(to, range.location, range.length) {
+        return refuse(
+            "fillBuffer:range:value:",
+            format!(
+                "{} bytes at {} of a {}-byte buffer",
+                range.length, range.location, to.inner.length
+            ),
+        );
+    }
+    let (dst, dst_offset) = to.device_range(range.location, range.length);
+    let length = range.length;
+    let word = u32::from_ne_bytes([value; 4]);
+
+    if dst_offset.is_multiple_of(4) && length.is_multiple_of(4) {
+        let target = Operand::Buffer(dst, dst_offset, length);
+        encoder.track_copy(target, target);
+        // SAFETY: recording into this command buffer; offset and length are
+        // 4-byte aligned and lie inside `dst`.
+        encoder.record_named("blit fillBuffer", || unsafe {
+            command.gpu.device.cmd_fill_buffer(
+                command.command_buffer,
+                dst,
+                dst_offset,
+                length,
+                word,
+            );
+        });
+        return;
+    }
+
+    let end = dst_offset + length;
+    let aligned_start = dst_offset.next_multiple_of(4);
+    let aligned_end = end & !3;
+
+    if aligned_start >= aligned_end {
+        let bytes = [value; 6];
+        let Some((src, src_offset)) = command.upload(&bytes[..length as usize]) else {
+            return refuse("fillBuffer:range:value:", "upload memory allocation failed");
+        };
+        let region = vk::BufferCopy::default()
+            .src_offset(src_offset)
+            .dst_offset(dst_offset)
+            .size(length);
+        encoder.track_copy(
+            Operand::Buffer(src, src_offset, length),
+            Operand::Buffer(dst, dst_offset, length),
+        );
+        // SAFETY: recording into this command buffer; upload memory lives until
+        // submission retires.
+        encoder.record_named("blit fillBuffer", || unsafe {
+            command
+                .gpu
+                .device
+                .cmd_copy_buffer(command.command_buffer, src, dst, &[region]);
+        });
+        return;
+    }
+
+    let Some((src, src_offset)) = command.upload(&[value; 4]) else {
+        return refuse("fillBuffer:range:value:", "upload memory allocation failed");
+    };
+    let head_len = aligned_start - dst_offset;
+    let mid_len = aligned_end - aligned_start;
+    let tail_len = end - aligned_end;
+    let mut regions = [vk::BufferCopy::default(); 2];
+    let mut count = 0;
+    if head_len > 0 {
+        regions[count] = vk::BufferCopy::default()
+            .src_offset(src_offset)
+            .dst_offset(dst_offset)
+            .size(head_len);
+        count += 1;
+    }
+    if tail_len > 0 {
+        regions[count] = vk::BufferCopy::default()
+            .src_offset(src_offset)
+            .dst_offset(aligned_end)
+            .size(tail_len);
+        count += 1;
+    }
+    encoder.track_copy(
+        Operand::Buffer(src, src_offset, 4),
+        Operand::Buffer(dst, dst_offset, length),
+    );
+    // SAFETY: recording into this command buffer; head, aligned interior, and
+    // tail are strictly disjoint ranges inside `dst`.
+    encoder.record_named("blit fillBuffer", || unsafe {
+        command
+            .gpu
+            .device
+            .cmd_copy_buffer(command.command_buffer, src, dst, &regions[..count]);
+        command.gpu.device.cmd_fill_buffer(
+            command.command_buffer,
+            dst,
+            aligned_start,
+            mid_len,
+            word,
+        );
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "C" fn copy_buffer_to_texture(
     receiver: Id,

@@ -121,6 +121,10 @@ pub(crate) unsafe extern "C" fn new_with_function_reflection(
     unsafe { crate::device::new_compute_pipeline(device, sel, function, error) }
 }
 
+unsafe extern "C" fn max_call_stack_depth(_receiver: Id, _sel: Sel) -> u64 {
+    1
+}
+
 pub(super) fn install() {
     let class = object::register::<ComputeDescriptor>(c"MTLComputePipelineDescriptor");
     methods!(class, {
@@ -136,6 +140,14 @@ pub(super) fn install() {
         // about.
         "setMaxTotalThreadsPerThreadgroup:" => crate::no_op, c"v24@0:8Q16";
         "setThreadGroupSizeIsMultipleOfThreadExecutionWidth:" => crate::no_op, c"v20@0:8c16";
+        "binaryArchives" => crate::nil, c"@16@0:8";
+        "setBinaryArchives:" => crate::no_op, c"v24@0:8@16";
+        "linkedFunctions" => crate::nil, c"@16@0:8";
+        "setLinkedFunctions:" => crate::no_op, c"v24@0:8@16";
+        "supportAddingBinaryFunctions" => crate::device::no, c"B16@0:8";
+        "setSupportAddingBinaryFunctions:" => crate::no_op, c"v20@0:8B16";
+        "maxCallStackDepth" => max_call_stack_depth, c"Q16@0:8";
+        "setMaxCallStackDepth:" => crate::no_op, c"v24@0:8Q16";
         "label" => crate::nil, c"@16@0:8";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
     });

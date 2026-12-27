@@ -2082,6 +2082,40 @@ pub(super) unsafe extern "C" fn new_compute_encoder(receiver: Id, _sel: Sel) -> 
 /// `MTLDispatchTypeConcurrent`.
 const DISPATCH_CONCURRENT: u64 = 1;
 
+/// `MTLComputePassDescriptor`.
+pub(super) struct ComputePassDescriptor {
+    pub dispatch_type: u64,
+}
+
+pub(super) unsafe extern "C" fn compute_pass_descriptor_init(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a freshly allocated descriptor.
+    unsafe { object::init(receiver, ComputePassDescriptor { dispatch_type: 0 }) };
+    receiver
+}
+
+pub(super) unsafe extern "C" fn new_compute_pass_descriptor(_class: Id, _sel: Sel) -> Id {
+    let object = object::make(
+        c"MTLComputePassDescriptor",
+        ComputePassDescriptor { dispatch_type: 0 },
+    );
+    // SAFETY: a fresh object this call owns.
+    unsafe { corefoundation::api::CFAutorelease(object as corefoundation::base::CFTypeRef) as Id }
+}
+
+pub(super) unsafe extern "C" fn compute_pass_dispatch_type(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: a compute pass descriptor of this crate's.
+    unsafe { object::body_ref::<ComputePassDescriptor>(receiver) }.dispatch_type
+}
+
+pub(super) unsafe extern "C" fn set_compute_pass_dispatch_type(
+    receiver: Id,
+    _sel: Sel,
+    dispatch_type: u64,
+) {
+    // SAFETY: a compute pass descriptor of this crate's.
+    unsafe { object::body::<ComputePassDescriptor>(receiver) }.dispatch_type = dispatch_type;
+}
+
 pub(super) unsafe extern "C" fn new_compute_encoder_with_dispatch_type(
     receiver: Id,
     _sel: Sel,
@@ -2094,6 +2128,21 @@ pub(super) unsafe extern "C" fn new_compute_encoder_with_dispatch_type(
             concurrent: dispatch_type == DISPATCH_CONCURRENT,
         },
     )
+}
+
+pub(super) unsafe extern "C" fn new_compute_encoder_with_descriptor(
+    receiver: Id,
+    sel: Sel,
+    descriptor: Id,
+) -> Id {
+    let dispatch_type = if object::is_kind(descriptor, c"MTLComputePassDescriptor") {
+        // SAFETY: checked `MTLComputePassDescriptor` above.
+        unsafe { object::body_ref::<ComputePassDescriptor>(descriptor) }.dispatch_type
+    } else {
+        0
+    };
+    // SAFETY: forwards to the dispatch-type form on the same command buffer.
+    unsafe { new_compute_encoder_with_dispatch_type(receiver, sel, dispatch_type) }
 }
 
 pub(super) unsafe extern "C" fn new_blit_encoder(receiver: Id, _sel: Sel) -> Id {

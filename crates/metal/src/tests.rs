@@ -48,6 +48,7 @@ fn device_for_tests() -> Id {
             recommended_working_set: 1 << 30,
             target,
             gpu: None,
+            should_maximize_concurrent_compilation: AtomicBool::new(false),
         },
     )
 }
@@ -2126,6 +2127,7 @@ fn shared_event_notifications_are_watched_per_device() {
             recommended_working_set: first.recommended_working_set,
             target: first.target,
             gpu: Some(second_gpu),
+            should_maximize_concurrent_compilation: AtomicBool::new(false),
         },
     );
     MULTI_EVENT_NOTIFICATIONS
@@ -9290,5 +9292,240 @@ fn tbdr_resolve_discard_drops_dead_continuation_stores_while_preserving_undrawn_
         objc::arc::release(depth_write);
         objc::arc::release(depth_read);
         objc::arc::release(ssao_desc);
+    }
+}
+
+#[test]
+fn cycles_metal_device_and_stub_classes_are_exported_and_respond() {
+    isolate_metal_fixture!();
+    let symbols = data_symbols();
+    for name in [
+        "MTLBinaryArchiveDescriptor",
+        "MTLComputePassDescriptor",
+        "MTLResidencySetDescriptor",
+        "MTLLinkedFunctions",
+        "MTLCaptureManager",
+        "MTLCaptureDescriptor",
+    ] {
+        let expected = format!("_OBJC_CLASS_$_{name}");
+        assert!(
+            symbols.iter().any(|(sym, addr)| sym == &expected && *addr != 0),
+            "{expected} must be exported"
+        );
+    }
+
+    let device = device_for_tests();
+    // SAFETY: registered selectors on our device and stub classes.
+    unsafe {
+        let (get_max_comp, get_sel) = method::<unsafe extern "C" fn(Id, Sel) -> bool>(
+            device,
+            "shouldMaximizeConcurrentCompilation",
+        );
+        let (set_max_comp, set_sel) = method::<unsafe extern "C" fn(Id, Sel, bool)>(
+            device,
+            "setShouldMaximizeConcurrentCompilation:",
+        );
+        assert!(!get_max_comp(device, get_sel));
+        set_max_comp(device, set_sel, true);
+        assert!(get_max_comp(device, get_sel));
+        set_max_comp(device, set_sel, false);
+        assert!(!get_max_comp(device, get_sel));
+
+        let tasks = send_number_result(device, "maximumConcurrentCompilationTaskCount");
+        assert!((1..=8).contains(&tasks), "unexpected task count {tasks}");
+
+        let (new_archive, archive_sel) = method::<
+            unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id,
+        >(device, "newBinaryArchiveWithDescriptor:error:");
+        let mut error = std::ptr::null_mut();
+        assert!(new_archive(device, archive_sel, std::ptr::null_mut(), &mut error).is_null());
+        assert!(!error.is_null());
+
+        let (new_residency, residency_sel) = method::<
+            unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id,
+        >(device, "newResidencySetWithDescriptor:error:");
+        let mut error = std::ptr::null_mut();
+        assert!(new_residency(device, residency_sel, std::ptr::null_mut(), &mut error).is_null());
+        assert!(!error.is_null());
+
+        // MTLComputePassDescriptor round-trip via +computePassDescriptor and alloc/init.
+        let pool = objc::arc::pool_push();
+        let pass_class = objc::class::ptr(objc::class::lookup(c"MTLComputePassDescriptor").unwrap()) as Id;
+        let pass = send(pass_class, "computePassDescriptor");
+        assert!(!pass.is_null());
+        assert_eq!(send_number_result(pass, "dispatchType"), 0);
+        send_number(pass, "setDispatchType:", 1);
+        assert_eq!(send_number_result(pass, "dispatchType"), 1);
+        assert!(send(pass, "label").is_null());
+        send_with_object(pass, "setLabel:", std::ptr::null_mut());
+
+        // MTLLinkedFunctions +linkedFunctions.
+        let linked_class = objc::class::ptr(objc::class::lookup(c"MTLLinkedFunctions").unwrap()) as Id;
+        let linked = send(linked_class, "linkedFunctions");
+        assert!(!linked.is_null());
+        assert!(send(linked, "functions").is_null());
+        assert!(send(linked, "binaryFunctions").is_null());
+        assert!(send(linked, "groups").is_null());
+        assert!(send(linked, "privateFunctions").is_null());
+
+        // MTLCaptureManager immortal singleton.
+        let mgr_class = objc::class::ptr(objc::class::lookup(c"MTLCaptureManager").unwrap()) as Id;
+        let mgr1 = send(mgr_class, "sharedCaptureManager");
+        let mgr2 = send(mgr_class, "sharedCaptureManager");
+        assert!(!mgr1.is_null());
+        assert_eq!(mgr1, mgr2);
+        let (is_cap, cap_sel) = method::<unsafe extern "C" fn(Id, Sel) -> bool>(mgr1, "isCapturing");
+        assert!(!is_cap(mgr1, cap_sel));
+        assert!(send(mgr1, "defaultCaptureScope").is_null());
+        let (new_scope, scope_sel) = method::<unsafe extern "C" fn(Id, Sel, Id) -> Id>(
+            mgr1,
+            "newCaptureScopeWithDevice:",
+        );
+        assert!(new_scope(mgr1, scope_sel, device).is_null());
+        let (start_cap, start_sel) = method::<
+            unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> bool,
+        >(mgr1, "startCaptureWithDescriptor:error:");
+        let mut cap_err = std::ptr::null_mut();
+        assert!(!start_cap(mgr1, start_sel, std::ptr::null_mut(), &mut cap_err));
+        assert!(!cap_err.is_null());
+        send_void(mgr1, "stopCapture");
+
+        // MTLComputePipelineDescriptor & MTLRenderPipelineDescriptor additions.
+        let cdesc_class =
+            objc::class::ptr(objc::class::lookup(c"MTLComputePipelineDescriptor").unwrap()) as Id;
+        let cdesc = send(cdesc_class, "new");
+        assert!(send(cdesc, "binaryArchives").is_null());
+        assert!(send(cdesc, "linkedFunctions").is_null());
+        let (support_bin, sb_sel) = method::<unsafe extern "C" fn(Id, Sel) -> bool>(
+            cdesc,
+            "supportAddingBinaryFunctions",
+        );
+        assert!(!support_bin(cdesc, sb_sel));
+        assert_eq!(send_number_result(cdesc, "maxCallStackDepth"), 1);
+        objc::arc::release(cdesc);
+
+        let rdesc_class =
+            objc::class::ptr(objc::class::lookup(c"MTLRenderPipelineDescriptor").unwrap()) as Id;
+        let rdesc = send(rdesc_class, "new");
+        assert!(send(rdesc, "binaryArchives").is_null());
+        send_with_object(rdesc, "setBinaryArchives:", std::ptr::null_mut());
+        objc::arc::release(rdesc);
+
+        objc::arc::pool_pop(pool);
+    }
+
+    // Verify queue, command buffer, and encoder selectors are registered.
+    for (class, selector) in [
+        (c"RosemaryMTLCommandQueue", "addResidencySet:"),
+        (c"RosemaryMTLCommandQueue", "addResidencySets:count:"),
+        (c"RosemaryMTLCommandQueue", "removeResidencySet:"),
+        (c"RosemaryMTLCommandQueue", "removeResidencySets:count:"),
+        (
+            c"RosemaryMTLCommandBuffer",
+            "computeCommandEncoderWithDescriptor:",
+        ),
+        (c"RosemaryMTLCommandBuffer", "useResidencySet:"),
+        (c"RosemaryMTLCommandEncoder", "useResources:count:usage:"),
+        (
+            c"RosemaryMTLCommandEncoder",
+            "useResources:count:usage:stages:",
+        ),
+        (
+            c"RosemaryMTLCommandEncoder",
+            "setThreadgroupMemoryLength:atIndex:",
+        ),
+        (c"RosemaryMTLCommandEncoder", "fillBuffer:range:value:"),
+    ] {
+        let class = objc::class::lookup(class).expect("Metal is bootstrapped");
+        assert!(
+            class.method(objc::sel::get(selector)).is_some(),
+            "{selector} is not registered"
+        );
+    }
+}
+
+#[test]
+fn blit_fill_buffer_handles_aligned_and_unaligned_ranges() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    // SAFETY: objects made on this test's live Vulkan-backed Metal device.
+    unsafe {
+        let buffer = new_buffer(device, std::ptr::null(), 64, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        assert!(!buffer.is_null() && !queue.is_null());
+        let contents = object::body::<resource::Buffer>(buffer).inner.contents;
+        std::ptr::write_bytes(contents, 0x11, 64);
+
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        let (fill, fill_sel) = method::<
+            unsafe extern "C" fn(Id, Sel, Id, encoder::NsRange, u8),
+        >(blit, "fillBuffer:range:value:");
+
+        // 4-byte aligned fast path: [4..20) = 0xAA.
+        fill(
+            blit,
+            fill_sel,
+            buffer,
+            encoder::NsRange {
+                location: 4,
+                length: 16,
+            },
+            0xAA,
+        );
+        // Short unaligned span (< 7 bytes, no 4-byte interior): [21..26) = 0xBB.
+        fill(
+            blit,
+            fill_sel,
+            buffer,
+            encoder::NsRange {
+                location: 21,
+                length: 5,
+            },
+            0xBB,
+        );
+        // Unaligned head + aligned interior + unaligned tail: [31..46) = 0xCC.
+        fill(
+            blit,
+            fill_sel,
+            buffer,
+            encoder::NsRange {
+                location: 31,
+                length: 15,
+            },
+            0xCC,
+        );
+        send_void(blit, "endEncoding");
+
+        // Also exercise computeCommandEncoderWithDescriptor: on a real command buffer.
+        let pool = objc::arc::pool_push();
+        let pass_class =
+            objc::class::ptr(objc::class::lookup(c"MTLComputePassDescriptor").unwrap()) as Id;
+        let pass = send(pass_class, "computePassDescriptor");
+        send_number(pass, "setDispatchType:", 1);
+        let (compute_with_desc, compute_desc_sel) =
+            method::<unsafe extern "C" fn(Id, Sel, Id) -> Id>(
+                command,
+                "computeCommandEncoderWithDescriptor:",
+            );
+        let compute = compute_with_desc(command, compute_desc_sel, pass);
+        assert!(!compute.is_null());
+        send_void(compute, "endEncoding");
+        objc::arc::pool_pop(pool);
+
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+
+        let actual = std::slice::from_raw_parts(contents, 64);
+        let mut expected = [0x11u8; 64];
+        expected[4..20].fill(0xAA);
+        expected[21..26].fill(0xBB);
+        expected[31..46].fill(0xCC);
+        assert_eq!(actual, &expected[..]);
+
+        objc::arc::release(buffer);
+        objc::arc::release(queue);
     }
 }

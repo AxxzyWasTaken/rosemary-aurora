@@ -54,6 +54,7 @@ struct Device {
     /// `None` when the adapter has no logical device: every resource entry
     /// point then fails through the Metal API rather than pretending.
     gpu: Option<&'static Gpu>,
+    should_maximize_concurrent_compilation: AtomicBool,
 }
 
 enum LibraryInput {
@@ -281,6 +282,14 @@ pub fn bootstrap() {
                 c"{MTLSizeAndAlign=QQ}32@0:8Q16Q24";
             "heapTextureSizeAndAlignWithDescriptor:" => resource::heap_texture_size_and_align,
                 c"{MTLSizeAndAlign=QQ}24@0:8@16";
+            "shouldMaximizeConcurrentCompilation" => should_maximize_concurrent_compilation,
+                c"B16@0:8";
+            "setShouldMaximizeConcurrentCompilation:" => set_should_maximize_concurrent_compilation,
+                c"v20@0:8B16";
+            "maximumConcurrentCompilationTaskCount" => maximum_concurrent_compilation_task_count,
+                c"Q16@0:8";
+            "newBinaryArchiveWithDescriptor:error:" => new_binary_archive, c"@32@0:8@16^@24";
+            "newResidencySetWithDescriptor:error:" => new_residency_set, c"@32@0:8@16^@24";
         });
         // Encoders on one device run in order behind full barriers, so a fence
         // has nothing to carry: it is an object to pass back and nothing more.
@@ -340,7 +349,109 @@ pub fn bootstrap() {
         present::install();
         event::install();
         install_function_constants();
+        install_stubs();
         install_labels();
+    });
+}
+
+unsafe extern "C" fn stub_init(receiver: Id, _sel: Sel) -> Id {
+    receiver
+}
+
+unsafe extern "C" fn new_linked_functions(_class: Id, _sel: Sel) -> Id {
+    let object = object::make(c"MTLLinkedFunctions", ());
+    // SAFETY: a fresh object this call owns.
+    unsafe { corefoundation::api::CFAutorelease(object as CFTypeRef) as Id }
+}
+
+unsafe extern "C" fn shared_capture_manager(_class: Id, _sel: Sel) -> Id {
+    static MANAGER: OnceLock<usize> = OnceLock::new();
+    *MANAGER.get_or_init(|| {
+        let manager = object::make(c"MTLCaptureManager", ());
+        objc::arc::make_immortal(manager);
+        manager as usize
+    }) as Id
+}
+
+unsafe extern "C" fn start_capture_with_descriptor(
+    _receiver: Id,
+    _sel: Sel,
+    _descriptor: Id,
+    error: *mut Id,
+) -> bool {
+    if !error.is_null() {
+        // SAFETY: the guest passed a writable `NSError **`.
+        unsafe {
+            *error = foundation::error::make(
+                "MTLCaptureErrorDomain",
+                1,
+                "GPU capture is not supported",
+            );
+        }
+    }
+    false
+}
+
+/// Minimal descriptor and stub classes guests instantiate when probing or
+/// configuring optional Metal features (binary archives, residency sets,
+/// linked functions, GPU capture).
+fn install_stubs() {
+    let binary_archive = object::register::<()>(c"MTLBinaryArchiveDescriptor");
+    methods!(binary_archive, {
+        "init" => stub_init, c"@16@0:8";
+        "url" => nil, c"@16@0:8";
+        "setUrl:" => no_op, c"v24@0:8@16";
+        "label" => nil, c"@16@0:8";
+        "setLabel:" => no_op, c"v24@0:8@16";
+    });
+
+    let residency_set = object::register::<()>(c"MTLResidencySetDescriptor");
+    methods!(residency_set, {
+        "init" => stub_init, c"@16@0:8";
+        "initialCapacity" => zero, c"Q16@0:8";
+        "setInitialCapacity:" => no_op, c"v24@0:8Q16";
+        "label" => nil, c"@16@0:8";
+        "setLabel:" => no_op, c"v24@0:8@16";
+    });
+
+    let linked_functions = object::register::<()>(c"MTLLinkedFunctions");
+    methods!(linked_functions.metaclass(), {
+        "linkedFunctions" => new_linked_functions, c"@16@0:8";
+    });
+    methods!(linked_functions, {
+        "init" => stub_init, c"@16@0:8";
+        "functions" => nil, c"@16@0:8";
+        "binaryFunctions" => nil, c"@16@0:8";
+        "groups" => nil, c"@16@0:8";
+        "privateFunctions" => nil, c"@16@0:8";
+        "setFunctions:" => no_op, c"v24@0:8@16";
+        "setBinaryFunctions:" => no_op, c"v24@0:8@16";
+        "setGroups:" => no_op, c"v24@0:8@16";
+        "setPrivateFunctions:" => no_op, c"v24@0:8@16";
+    });
+
+    let capture_manager = object::register::<()>(c"MTLCaptureManager");
+    methods!(capture_manager.metaclass(), {
+        "sharedCaptureManager" => shared_capture_manager, c"@16@0:8";
+    });
+    methods!(capture_manager, {
+        "isCapturing" => no, c"B16@0:8";
+        "defaultCaptureScope" => nil, c"@16@0:8";
+        "setDefaultCaptureScope:" => no_op, c"v24@0:8@16";
+        "newCaptureScopeWithDevice:" => nil, c"@24@0:8@16";
+        "startCaptureWithDescriptor:error:" => start_capture_with_descriptor, c"B32@0:8@16^@24";
+        "stopCapture" => no_op, c"v16@0:8";
+    });
+
+    let capture_descriptor = object::register::<()>(c"MTLCaptureDescriptor");
+    methods!(capture_descriptor, {
+        "init" => stub_init, c"@16@0:8";
+        "captureObject" => nil, c"@16@0:8";
+        "setCaptureObject:" => no_op, c"v24@0:8@16";
+        "destination" => zero, c"q16@0:8";
+        "setDestination:" => no_op, c"v24@0:8q16";
+        "outputURL" => nil, c"@16@0:8";
+        "setOutputURL:" => no_op, c"v24@0:8@16";
     });
 }
 
