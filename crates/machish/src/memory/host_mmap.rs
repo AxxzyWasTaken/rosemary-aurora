@@ -166,10 +166,29 @@ impl MmapSpace {
     /// Mirrors `selfish/src/memory/host_mmap.rs:50-91`.
     fn reserve_anywhere(&mut self, size: usize, align: usize) -> Result<Word> {
         let align = align.max(1).next_power_of_two();
+        let (prot, flags) = self.mmap_flags();
+        let page = host_page_size() as usize;
+
+        // Every kernel mapping is already aligned to the host page size; on a
+        // 16 KiB kernel an arm64 Mach-O's 16 KiB alignment needs no over-map
+        // or trailing `munmap`.
+        if align <= page {
+            // SAFETY: standard anonymous mmap; the result is checked against MAP_FAILED.
+            let raw = unsafe { libc::mmap(ptr::null_mut(), size, prot, flags, -1, 0) };
+            if raw == libc::MAP_FAILED {
+                return Err(Error::Memory("mmap failed"));
+            }
+            debug_assert_eq!(raw as usize & (align - 1), 0);
+            self.regions.push(Region {
+                base: raw as *mut u8,
+                len: size,
+            });
+            return Ok(raw as usize as Word);
+        }
+
         let over = size
             .checked_add(align)
             .ok_or(Error::Memory("reserve overflow"))?;
-        let (prot, flags) = self.mmap_flags();
 
         // SAFETY: standard anonymous mmap; the result is checked against MAP_FAILED.
         let raw = unsafe { libc::mmap(ptr::null_mut(), over, prot, flags, -1, 0) };
@@ -886,6 +905,22 @@ mod tests {
             0
         );
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn reserve_anywhere_honours_page_and_superpage_alignment() {
+        let page = host_page_size() as usize;
+        let mut mem = MmapSpace::new();
+        let fast = mem.reserve(page * 2, page, Placement::Anywhere).unwrap();
+        assert_eq!(fast % page as Word, 0);
+        mem.write(fast, &[0x5a; 16]).unwrap();
+
+        let big_align = page * 4;
+        let trimmed = mem
+            .reserve(page * 2, big_align, Placement::Anywhere)
+            .unwrap();
+        assert_eq!(trimmed % big_align as Word, 0);
+        mem.write(trimmed, &[0xa5; 16]).unwrap();
     }
 
     #[test]
