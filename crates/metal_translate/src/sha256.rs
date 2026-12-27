@@ -42,6 +42,18 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
     InnerSha256::digest(bytes).into()
 }
 
+/// Lowercase hexadecimal of a 32-byte digest into a stack buffer.
+#[allow(dead_code)]
+pub fn hex32(digest: &[u8; 32]) -> [u8; 64] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &byte) in digest.iter().enumerate() {
+        out[i * 2] = DIGITS[usize::from(byte >> 4)];
+        out[i * 2 + 1] = DIGITS[usize::from(byte & 0xf)];
+    }
+    out
+}
+
 /// Lowercase hexadecimal, which is how a digest names a file or a directory.
 #[allow(dead_code)]
 pub fn hex(digest: &[u8]) -> String {

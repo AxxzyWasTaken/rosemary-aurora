@@ -11,6 +11,15 @@ use std::collections::HashSet;
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct StageOutputVar {
+    pub(super) variable: u32,
+    /// When a `half` render target output must be declared as `float` because
+    /// the target lacks `StorageInputOutput16`, the widened SPIR-V type id to
+    /// convert into before storing.
+    pub(super) widen_to: Option<u32>,
+}
+
 pub(super) struct Emitter {
     pub(super) target: TargetProfile,
     pub(super) variable_pointers_storage_buffer: bool,
@@ -29,11 +38,23 @@ pub(super) struct Emitter {
     /// `OpConstantFalse` and `OpConstantTrue`, indexed by the value.
     booleans: [Option<u32>; 2],
     pub(super) types: HashMap<Type, u32>,
+    pub(super) pointer_types: HashMap<(StorageClass, u32), u32>,
+    pub(super) sampled_image_types: HashMap<u32, u32>,
     pub(super) constants: HashMap<(Type, u64), u32>,
     pub(super) composites: HashMap<Operand, u32>,
     pub(super) buffer_types: HashMap<Type, (u32, u32)>,
     pub(super) interface: Vec<u32>,
     pub(super) parameter_pointers: HashMap<ValueId, u32>,
+    /// Buffer parameter values that are directly used (not only via
+    /// `ElementAddress`/`BufferAddress`/`FieldAddress`) and therefore need an
+    /// entry-block `OpAccessChain` materialized.
+    pub(super) direct_buffer_params: HashSet<ValueId>,
+    /// Maximal same-block `CompositeInsert` chains from `Undef` covering all
+    /// components of a composite, lowered directly to `OpCompositeConstruct`.
+    pub(super) composite_constructs: HashMap<ValueId, Vec<Operand>>,
+    /// Intermediate `CompositeInsert` results absorbed into an
+    /// `OpCompositeConstruct` root and skipped during emission.
+    pub(super) skipped_inserts: HashSet<ValueId>,
     /// Each module global's variable and the storage class it lives in.
     pub(super) globals: HashMap<u32, (u32, StorageClass)>,
     /// The storage class of every pointer an access chain produced, so a
@@ -53,7 +74,7 @@ pub(super) struct Emitter {
     pub(super) signed_inputs: HashMap<ValueId, u32>,
     /// Output variables in the order of the entry point's output list; each
     /// receives one component of the returned value.
-    pub(super) stage_outputs: Vec<u32>,
+    pub(super) stage_outputs: Vec<StageOutputVar>,
     /// The Metal result type of the entry function, needed to decompose a
     /// returned structure into stage outputs.
     pub(super) return_type: Option<Type>,
@@ -80,11 +101,16 @@ impl Emitter {
             extensions: HashSet::new(),
             booleans: [None; 2],
             types: HashMap::new(),
+            pointer_types: HashMap::new(),
+            sampled_image_types: HashMap::new(),
             constants: HashMap::new(),
             composites: HashMap::new(),
             buffer_types: HashMap::new(),
             interface: Vec::new(),
             parameter_pointers: HashMap::new(),
+            direct_buffer_params: HashSet::new(),
+            composite_constructs: HashMap::new(),
+            skipped_inserts: HashSet::new(),
             globals: HashMap::new(),
             pointer_storage: HashMap::new(),
             unlaid_types: HashMap::new(),
@@ -194,9 +220,15 @@ impl Emitter {
         function: &Function,
         instruction: &crate::ir::Instruction,
         blocks: &HashMap<BlockId, u32>,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
     ) -> Result<(), TranslateError> {
-        let result_id = instruction.result.map(|result| values[&result]);
+        if instruction
+            .result
+            .is_some_and(|result| self.skipped_inserts.contains(&result))
+        {
+            return Ok(());
+        }
+        let result_id = instruction.result.map(|result| values[result.0 as usize]);
         if !matches!(
             instruction.kind,
             InstructionKind::LocalVariable { .. }
@@ -313,7 +345,7 @@ impl Emitter {
             StorageClass::StorageBuffer => self.type_id(pointee)?,
             _ => self.unlaid_type_id(pointee)?,
         };
-        Ok(self.builder.type_pointer(None, storage, pointee))
+        Ok(self.pointer_type(storage, pointee))
     }
 
     pub(super) fn pointer_operand_storage(
@@ -400,7 +432,7 @@ impl Emitter {
         function: &Function,
         coordinate: &Operand,
         array_index: Option<&Operand>,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
     ) -> Result<u32, TranslateError> {
         let base = self.operand(coordinate, values)?;
         let Some(array_index) = array_index else {
@@ -454,7 +486,7 @@ impl Emitter {
         instruction: &crate::ir::Instruction,
         lhs: &Operand,
         rhs: &Operand,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
         emit: F,
     ) -> Result<(), TranslateError>
     where
@@ -466,7 +498,14 @@ impl Emitter {
         let ty = self.type_id(&function.values[result.0 as usize])?;
         let lhs = self.operand(lhs, values)?;
         let rhs = self.operand(rhs, values)?;
-        emit(&mut self.builder, ty, Some(values[&result]), lhs, rhs).map_err(build_error)?;
+        emit(
+            &mut self.builder,
+            ty,
+            Some(values[result.0 as usize]),
+            lhs,
+            rhs,
+        )
+        .map_err(build_error)?;
         Ok(())
     }
 
@@ -474,7 +513,7 @@ impl Emitter {
         &mut self,
         function: &Function,
         instruction: &crate::ir::Instruction,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
         operation: GlslStd450Op,
         operands: [&Operand; N],
     ) -> Result<(), TranslateError> {
@@ -489,7 +528,7 @@ impl Emitter {
         self.builder
             .ext_inst(
                 ty,
-                Some(values[&result]),
+                Some(values[result.0 as usize]),
                 self.glsl_std_450,
                 operation as u32,
                 operands,
@@ -502,7 +541,7 @@ impl Emitter {
         &mut self,
         terminator: &Terminator,
         blocks: &HashMap<BlockId, u32>,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
     ) -> Result<(), TranslateError> {
         match terminator {
             Terminator::Branch(target) => self.builder.branch(blocks[target]).map_err(build_error),
@@ -530,8 +569,8 @@ impl Emitter {
                 if self.stage_outputs.is_empty() {
                     return self.builder.ret_value(value).map_err(build_error);
                 }
-                for (position, variable) in self.stage_outputs.clone().into_iter().enumerate() {
-                    let component = match &operand_type {
+                for (position, output) in self.stage_outputs.clone().into_iter().enumerate() {
+                    let mut component = match &operand_type {
                         Some(Type::Struct(structure)) => {
                             let field = structure.fields.get(position).ok_or_else(|| {
                                 emission("stage output has no matching returned field")
@@ -543,8 +582,14 @@ impl Emitter {
                         }
                         _ => value,
                     };
+                    if let Some(wide_ty) = output.widen_to {
+                        component = self
+                            .builder
+                            .f_convert(wide_ty, None, component)
+                            .map_err(build_error)?;
+                    }
                     self.builder
-                        .store(variable, component, None, [])
+                        .store(output.variable, component, None, [])
                         .map_err(build_error)?;
                 }
                 self.builder.ret().map_err(build_error)
@@ -556,13 +601,14 @@ impl Emitter {
     pub(super) fn operand(
         &mut self,
         operand: &Operand,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
     ) -> Result<u32, TranslateError> {
         match operand {
             Operand::Bool(value) => self.boolean(*value),
             Operand::Value(value) => values
-                .get(value)
+                .get(value.0 as usize)
                 .copied()
+                .filter(|&id| id != 0)
                 .ok_or_else(|| emission("operand refers to a missing value")),
             Operand::Integer { ty, value } => self.constant(ty, *value),
             Operand::Float { ty, bits } => self.constant(ty, *bits),
@@ -581,7 +627,7 @@ impl Emitter {
     pub(super) fn pointer_base(
         &mut self,
         pointer: &Operand,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
     ) -> Result<(u32, StorageClass, bool), TranslateError> {
         match pointer {
             Operand::Global { index, .. } => self
@@ -602,8 +648,9 @@ impl Emitter {
                         emission("access chain base is not a resource or a global")
                     })?;
                 let id = values
-                    .get(value)
+                    .get(value.0 as usize)
                     .copied()
+                    .filter(|&id| id != 0)
                     .ok_or_else(|| emission("access chain base refers to a missing value"))?;
                 Ok((id, storage, false))
             }

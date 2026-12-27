@@ -6,7 +6,7 @@ impl Emitter {
         &mut self,
         function: &Function,
         instruction: &crate::ir::Instruction,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
         result_id: Option<u32>,
     ) -> Result<(), TranslateError> {
         match &instruction.kind {
@@ -51,7 +51,7 @@ impl Emitter {
                     StorageClass::StorageBuffer => self.type_id(pointee)?,
                     _ => self.unlaid_type_id(pointee)?,
                 };
-                let pointer_type = self.builder.type_pointer(None, storage, pointee);
+                let pointer_type = self.pointer_type(storage, pointee);
                 let mut chain = Vec::new();
                 if member {
                     chain.push(self.constant(&Type::u32(), 0)?);
@@ -74,7 +74,7 @@ impl Emitter {
                     StorageClass::StorageBuffer => self.type_id(pointee)?,
                     _ => self.unlaid_type_id(pointee)?,
                 };
-                let ty = self.builder.type_pointer(None, storage, pointee);
+                let ty = self.pointer_type(storage, pointee);
                 let mut chain = Vec::new();
                 // LLVM's first GEP index steps the pointer itself. A buffer
                 // resource is a block whose one member is the array being
@@ -114,7 +114,7 @@ impl Emitter {
                     StorageClass::StorageBuffer => self.type_id(pointee)?,
                     _ => self.unlaid_type_id(pointee)?,
                 };
-                let pointer_type = self.builder.type_pointer(None, storage, pointee);
+                let pointer_type = self.pointer_type(storage, pointee);
                 let mut chain = Vec::new();
                 if member {
                     // A buffer block holds one runtime array, so a field of

@@ -146,7 +146,7 @@ impl TargetProfile {
             }
             "DemoteToHelperInvocation" => self.demote_to_helper_invocation,
             "GroupNonUniform" => self.group_non_uniform,
-            "Image1D" => self.image_1d,
+            "Image1D" | "Sampled1D" => self.image_1d,
             // Every Vulkan implementation supports texel buffers.
             "SampledBuffer" | "ImageBuffer" => self.shader,
             "ImageQuery" => self.image_query,
@@ -396,7 +396,14 @@ fn emit_entry(
         .functions
         .get(entry.function)
         .ok_or_else(|| emission("entry point refers to a missing function"))?;
-    let mut function = single_exit(function.clone());
+    let mut function = function.clone();
+    if !target.shader_float16 {
+        widen_half_dots(&mut function);
+        if entry.stage == Stage::Fragment {
+            widen_half_render_targets(&mut function, entry);
+        }
+    }
+    let mut function = single_exit(function);
     // Each restructuring pass can expose work for the others: separating a
     // loop's merge from the code outside it leaves the header choosing between
     // two body paths, which is what normalizing headers answers, and that in
@@ -493,8 +500,10 @@ fn emit_entry(
         })
         .collect();
     let words = module.assemble();
-    rspirv::dr::load_words(&words)
-        .map_err(|error| emission(format!("emitted SPIR-V could not be parsed: {error}")))?;
+    if cfg!(debug_assertions) {
+        rspirv::dr::load_words(&words)
+            .map_err(|error| emission(format!("emitted SPIR-V could not be parsed: {error}")))?;
+    }
     let (vertex_inputs, varyings) = interface_reflection(entry, function);
     Ok(EntryArtifact {
         name: function.name.clone(),
@@ -572,6 +581,273 @@ fn metal_data_type(ty: &Type, signed: bool) -> u64 {
         _ => return 0,
     };
     base + lanes - 1
+}
+
+/// Whether `ty` is a 16-bit floating scalar or vector.
+fn is_half_float(ty: &Type) -> bool {
+    match ty {
+        Type::Float { bits: 16 } => true,
+        Type::Vector { element, .. } => matches!(element.as_ref(), Type::Float { bits: 16 }),
+        _ => false,
+    }
+}
+
+/// Widen a 16-bit floating scalar or vector to 32-bit floating point.
+fn widen_half_float(ty: &Type) -> Type {
+    match ty {
+        Type::Float { bits: 16 } => Type::Float { bits: 32 },
+        Type::Vector { element, lanes } if matches!(element.as_ref(), Type::Float { bits: 16 }) => {
+            Type::Vector {
+                element: Box::new(Type::Float { bits: 32 }),
+                lanes: *lanes,
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// When a target lacks `shaderFloat16` yet has a 16-bit buffer (so `widen::widen`
+/// left the module intact), a `FloatDot` on `half` vectors would otherwise emit
+/// `OpDot` at 16-bit and fail capability checking. Widen each `half` `FloatDot`
+/// to `float` via `ConvertOp::FloatResize`, matching the legacy single-precision
+/// dot lowering while preserving native 16-bit dot on `shaderFloat16` targets.
+fn widen_half_dots(function: &mut Function) {
+    let has_half_dot = function.blocks.iter().any(|block| {
+        block.instructions.iter().any(|inst| {
+            matches!(inst.kind, InstructionKind::FloatDot { .. })
+                && inst
+                    .result
+                    .and_then(|v| function.values.get(v.0 as usize))
+                    .is_some_and(is_half_float)
+        })
+    });
+    if !has_half_dot {
+        return;
+    }
+
+    let values = &mut function.values;
+    for block in &mut function.blocks {
+        let old = std::mem::take(&mut block.instructions);
+        let mut rebuilt = Vec::with_capacity(old.len());
+        for inst in old {
+            let Some(res) = inst.result else {
+                rebuilt.push(inst);
+                continue;
+            };
+            if let InstructionKind::FloatDot { lhs, rhs } = &inst.kind
+                && is_half_float(&values[res.0 as usize])
+            {
+                let lhs_ty = match lhs {
+                    Operand::Value(v) => values.get(v.0 as usize).cloned(),
+                    Operand::Composite { ty, .. } | Operand::Undef(ty) => Some(ty.clone()),
+                    _ => None,
+                };
+                let Some(vec_ty) = lhs_ty.filter(is_half_float) else {
+                    rebuilt.push(inst);
+                    continue;
+                };
+                let wide_vec_ty = widen_half_float(&vec_ty);
+                let wide_lhs = ValueId(values.len() as u32);
+                values.push(wide_vec_ty.clone());
+                let wide_rhs = ValueId(values.len() as u32);
+                values.push(wide_vec_ty);
+                let wide_dot = ValueId(values.len() as u32);
+                values.push(Type::Float { bits: 32 });
+
+                rebuilt.push(crate::ir::Instruction {
+                    result: Some(wide_lhs),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::FloatResize,
+                        value: lhs.clone(),
+                    },
+                });
+                rebuilt.push(crate::ir::Instruction {
+                    result: Some(wide_rhs),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::FloatResize,
+                        value: rhs.clone(),
+                    },
+                });
+                rebuilt.push(crate::ir::Instruction {
+                    result: Some(wide_dot),
+                    kind: InstructionKind::FloatDot {
+                        lhs: Operand::Value(wide_lhs),
+                        rhs: Operand::Value(wide_rhs),
+                    },
+                });
+                rebuilt.push(crate::ir::Instruction {
+                    result: Some(res),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::FloatResize,
+                        value: Operand::Value(wide_dot),
+                    },
+                });
+                continue;
+            }
+            rebuilt.push(inst);
+        }
+        block.instructions = rebuilt;
+    }
+}
+
+/// When a target lacks `shaderFloat16` yet has a 16-bit buffer (so `widen::widen`
+/// left the module intact), a fragment shader returning `half` render target
+/// outputs would otherwise build a `half` exit phi (in `single_exit`) or a
+/// `Struct { half4 }` via `OpCompositeInsert`, both of which require
+/// `Capability::Float16`. Widen render target returns to `float` using
+/// `ConvertOp::FloatResize` (which `SPV_KHR_16bit_storage` permits without
+/// `Float16`).
+fn widen_half_render_targets(function: &mut Function, entry: &EntryPoint) {
+    if is_half_float(&function.result)
+        && entry.outputs.len() == 1
+        && entry.outputs[0].field.is_none()
+        && matches!(entry.outputs[0].binding, StageBinding::RenderTarget { .. })
+    {
+        let wide_result = widen_half_float(&function.result);
+        function.result = wide_result.clone();
+        let values = &mut function.values;
+        for block in &mut function.blocks {
+            if let Terminator::Return(Some(ret_op)) = &mut block.terminator {
+                let wide_val = ValueId(values.len() as u32);
+                values.push(wide_result.clone());
+                block.instructions.push(crate::ir::Instruction {
+                    result: Some(wide_val),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::FloatResize,
+                        value: ret_op.clone(),
+                    },
+                });
+                *ret_op = Operand::Value(wide_val);
+            }
+        }
+        return;
+    }
+
+    let Type::Struct(ref structure) = function.result else {
+        return;
+    };
+    let widened_fields: Vec<bool> = structure
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            is_half_float(&field.ty)
+                && entry.outputs.iter().any(|output| {
+                    output.field == Some(index as u32)
+                        && matches!(output.binding, StageBinding::RenderTarget { .. })
+                })
+        })
+        .collect();
+    if !widened_fields.iter().any(|&w| w) {
+        return;
+    }
+
+    let mut uses = vec![0usize; function.values.len()];
+    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; function.values.len()];
+    for (block_idx, block) in function.blocks.iter().enumerate() {
+        for (inst_idx, inst) in block.instructions.iter().enumerate() {
+            if let Some(res) = inst.result {
+                def_loc[res.0 as usize] = Some((block_idx, inst_idx));
+            }
+            for op in instruction_operands(&inst.kind) {
+                if let Operand::Value(v) = op {
+                    uses[v.0 as usize] += 1;
+                }
+            }
+        }
+        for op in terminator_operands(&block.terminator) {
+            if let Operand::Value(v) = op {
+                uses[v.0 as usize] += 1;
+            }
+        }
+    }
+
+    let mut chain_values = std::collections::HashSet::new();
+    for (block_idx, block) in function.blocks.iter().enumerate() {
+        let Terminator::Return(Some(ret_op)) = &block.terminator else {
+            continue;
+        };
+        let Operand::Value(mut cursor) = *ret_op else {
+            return;
+        };
+        loop {
+            if uses[cursor.0 as usize] != 1 {
+                return;
+            }
+            let Some((def_block, inst_idx)) = def_loc[cursor.0 as usize] else {
+                return;
+            };
+            if def_block != block_idx || !chain_values.insert(cursor) {
+                return;
+            }
+            let InstructionKind::CompositeInsert { composite, .. } =
+                &function.blocks[block_idx].instructions[inst_idx].kind
+            else {
+                return;
+            };
+            match composite {
+                Operand::Value(prev) => cursor = *prev,
+                Operand::Undef(ty) if *ty == function.result => break,
+                _ => return,
+            }
+        }
+    }
+    if chain_values.is_empty() {
+        return;
+    }
+
+    let mut new_structure = structure.clone();
+    let mut wide_field_types = vec![None; new_structure.fields.len()];
+    for ((field, &widen), wide_slot) in new_structure
+        .fields
+        .iter_mut()
+        .zip(&widened_fields)
+        .zip(&mut wide_field_types)
+    {
+        if widen {
+            let wide = widen_half_float(&field.ty);
+            field.ty = wide.clone();
+            *wide_slot = Some(wide);
+        }
+    }
+    let new_result = Type::Struct(new_structure);
+    function.result = new_result.clone();
+    for &v in &chain_values {
+        function.values[v.0 as usize] = new_result.clone();
+    }
+
+    let values = &mut function.values;
+    for block in &mut function.blocks {
+        let old = std::mem::take(&mut block.instructions);
+        let mut rebuilt = Vec::with_capacity(old.len());
+        for mut inst in old {
+            if inst.result.is_some_and(|v| chain_values.contains(&v))
+                && let InstructionKind::CompositeInsert {
+                    composite,
+                    object,
+                    index,
+                } = &mut inst.kind
+            {
+                if let Operand::Undef(ty) = composite {
+                    *ty = new_result.clone();
+                }
+                if let Some(Some(wide_ty)) = wide_field_types.get(*index as usize) {
+                    let wide_val = ValueId(values.len() as u32);
+                    values.push(wide_ty.clone());
+                    rebuilt.push(crate::ir::Instruction {
+                        result: Some(wide_val),
+                        kind: InstructionKind::Convert {
+                            op: ConvertOp::FloatResize,
+                            value: object.clone(),
+                        },
+                    });
+                    *object = Operand::Value(wide_val);
+                }
+            }
+            rebuilt.push(inst);
+        }
+        block.instructions = rebuilt;
+    }
 }
 
 /// The Metal type of one stage output: a member of the returned structure, or

@@ -1,64 +1,86 @@
 use super::*;
 
-pub(super) fn encode(key: &[u8; 32], library: &TranslatedLibrary) -> Vec<u8> {
-    let mut payload = Vec::new();
-    write_u32(&mut payload, library.entries.len() as u32);
+const HEADER_LEN: usize = MAGIC.len() + 32 + 32 + 8 + 32;
+
+fn cache_version_digest() -> &'static [u8; 32] {
+    static DIGEST: LazyLock<[u8; 32]> = LazyLock::new(|| sha256::digest(CACHE_VERSION.as_bytes()));
+    &DIGEST
+}
+
+fn estimated_payload_len(library: &TranslatedLibrary) -> usize {
+    let mut len = 16usize;
     for entry in &library.entries {
-        write_string(&mut payload, &entry.name);
-        payload.push(stage_tag(entry.stage));
-        write_u32(&mut payload, entry.words.len() as u32);
+        len += 32 + entry.name.len() + entry.words.len() * 4 + entry.resources.len() * 64;
+    }
+    len += library.function_constants.len() * 32
+        + library.function_reflection.len() * 64
+        + library.rejected.len() * 64;
+    len
+}
+
+pub(super) fn encode(key: &[u8; 32], library: &TranslatedLibrary) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HEADER_LEN + estimated_payload_len(library));
+    bytes.resize(HEADER_LEN, 0);
+
+    write_u32(&mut bytes, library.entries.len() as u32);
+    for entry in &library.entries {
+        write_string(&mut bytes, &entry.name);
+        bytes.push(stage_tag(entry.stage));
+        write_u32(&mut bytes, entry.words.len() as u32);
+        bytes.reserve(entry.words.len() * 4);
         for word in &entry.words {
-            write_u32(&mut payload, *word);
+            write_u32(&mut bytes, *word);
         }
-        write_u32(&mut payload, entry.resources.len() as u32);
+        write_u32(&mut bytes, entry.resources.len() as u32);
         for resource in &entry.resources {
-            payload.push(stage_tag(resource.stage));
-            payload.push(resource_kind_tag(resource.kind));
-            write_u32(&mut payload, resource.metal_index);
-            write_u32(&mut payload, resource.descriptor_set);
-            write_u32(&mut payload, resource.binding);
-            write_u32(&mut payload, resource.count);
-            payload.push(access_tag(resource.access));
-            payload.push(u8::from(resource.sampled));
-            payload.push(u8::from(resource.texel_buffer));
-            write_inline_sampler(&mut payload, resource.inline_sampler.as_ref());
-            write_u32(&mut payload, resource.argument_offset.unwrap_or(u32::MAX));
+            bytes.push(stage_tag(resource.stage));
+            bytes.push(resource_kind_tag(resource.kind));
+            write_u32(&mut bytes, resource.metal_index);
+            write_u32(&mut bytes, resource.descriptor_set);
+            write_u32(&mut bytes, resource.binding);
+            write_u32(&mut bytes, resource.count);
+            bytes.push(access_tag(resource.access));
+            bytes.push(u8::from(resource.sampled));
+            bytes.push(u8::from(resource.texel_buffer));
+            write_inline_sampler(&mut bytes, resource.inline_sampler.as_ref());
+            write_u32(&mut bytes, resource.argument_offset.unwrap_or(u32::MAX));
         }
-        write_strings(&mut payload, &entry.required.capabilities);
-        write_strings(&mut payload, &entry.required.extensions);
+        write_strings(&mut bytes, &entry.required.capabilities);
+        write_strings(&mut bytes, &entry.required.extensions);
         for variables in [&entry.vertex_inputs, &entry.varyings] {
-            write_u32(&mut payload, variables.len() as u32);
+            write_u32(&mut bytes, variables.len() as u32);
             for variable in variables {
-                write_string(&mut payload, &variable.name);
-                write_u32(&mut payload, variable.location);
-                payload.extend_from_slice(&variable.data_type.to_le_bytes());
+                write_string(&mut bytes, &variable.name);
+                write_u32(&mut bytes, variable.location);
+                bytes.extend_from_slice(&variable.data_type.to_le_bytes());
             }
         }
     }
-    write_function_constants(&mut payload, &library.function_constants);
-    write_u32(&mut payload, library.function_reflection.len() as u32);
+    write_function_constants(&mut bytes, &library.function_constants);
+    write_u32(&mut bytes, library.function_reflection.len() as u32);
     for function in &library.function_reflection {
-        write_string(&mut payload, &function.name);
-        payload.push(stage_tag(function.stage));
+        write_string(&mut bytes, &function.name);
+        bytes.push(stage_tag(function.stage));
         write_u32(
-            &mut payload,
+            &mut bytes,
             function.entry.map_or(u32::MAX, |entry| entry as u32),
         );
-        write_function_constants(&mut payload, &function.constants);
+        write_function_constants(&mut bytes, &function.constants);
     }
-    write_u32(&mut payload, library.rejected.len() as u32);
+    write_u32(&mut bytes, library.rejected.len() as u32);
     for rejected in &library.rejected {
-        write_string(&mut payload, &rejected.name);
-        write_string(&mut payload, &rejected.reason);
+        write_string(&mut bytes, &rejected.name);
+        write_string(&mut bytes, &rejected.reason);
     }
 
-    let mut bytes = Vec::with_capacity(payload.len() + 112);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&sha256::digest(CACHE_VERSION.as_bytes()));
-    bytes.extend_from_slice(key);
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&sha256::digest(&payload));
-    bytes.extend_from_slice(&payload);
+    let payload_len = bytes.len() - HEADER_LEN;
+    let checksum = sha256::digest(&bytes[HEADER_LEN..]);
+    let header = &mut bytes[..HEADER_LEN];
+    header[0..8].copy_from_slice(MAGIC);
+    header[8..40].copy_from_slice(cache_version_digest());
+    header[40..72].copy_from_slice(key);
+    header[72..80].copy_from_slice(&(payload_len as u64).to_le_bytes());
+    header[80..112].copy_from_slice(&checksum);
     bytes
 }
 
@@ -69,16 +91,16 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
     }
     // The key already covers the crate version, so this only catches a file
     // moved between version directories by hand.
-    if reader.take(32)? != sha256::digest(CACHE_VERSION.as_bytes()) {
+    if reader.take(32)? != cache_version_digest().as_slice() {
         return None;
     }
     if reader.take(32)? != key {
         return None;
     }
     let length = usize::try_from(reader.u64()?).ok()?;
-    let checksum = reader.take(32)?.to_vec();
+    let checksum = reader.take(32)?;
     let payload = reader.take(length)?;
-    if !reader.at_end() || sha256::digest(payload) != checksum.as_slice() {
+    if !reader.at_end() || sha256::digest(payload) != checksum {
         return None;
     }
 
@@ -89,10 +111,9 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
         let name = reader.string()?;
         let stage = stage_of_tag(reader.u8()?)?;
         let word_count = reader.u32()? as usize;
-        let mut words = Vec::with_capacity(word_count.min(1 << 16));
-        for _ in 0..word_count {
-            words.push(reader.u32()?);
-        }
+        let word_bytes = reader.take(word_count.checked_mul(4)?)?;
+        let (chunks, _) = word_bytes.as_chunks::<4>();
+        let words: Vec<u32> = chunks.iter().copied().map(u32::from_le_bytes).collect();
         let resource_count = reader.u32()? as usize;
         let mut resources = Vec::with_capacity(resource_count.min(1024));
         for _ in 0..resource_count {
@@ -120,7 +141,8 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
         let mut lists = [Vec::new(), Vec::new()];
         for list in &mut lists {
             let count = reader.u32()? as usize;
-            for _ in 0..count.min(4096) {
+            list.reserve(count.min(4096));
+            for _ in 0..count {
                 list.push(StageVariable {
                     name: reader.string()?,
                     location: reader.u32()?,

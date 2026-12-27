@@ -6,7 +6,7 @@ impl Emitter {
         &mut self,
         function: &Function,
         instruction: &crate::ir::Instruction,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
         result_id: Option<u32>,
     ) -> Result<(), TranslateError> {
         match &instruction.kind {
@@ -48,15 +48,12 @@ impl Emitter {
                     )
                     .map_err(build_error)?;
             }
-            InstructionKind::Barrier { scope, memory } => {
-                // `air.wg.barrier` is Metal's `threadgroup_barrier`: every
-                // invocation of the threadgroup waits, whatever memory scope
-                // the call names. So the execution scope is the workgroup and
-                // only the memory scope comes from the operand - a barrier
-                // executed at SIMD-group scope would let the rest of a
-                // threadgroup run past it, which is what Metal's barrier
-                // exists to prevent.
-                let execution = self.scope_id(BarrierScope::Threadgroup)?;
+            InstructionKind::Barrier {
+                execution,
+                scope,
+                memory,
+            } => {
+                let execution_id = self.scope_id(*execution)?;
                 let memory_scope = self.scope_id(*scope)?;
                 // Metal's barrier orders the memory its flags name; SPIR-V
                 // spells that as memory semantics against a memory scope.
@@ -69,11 +66,11 @@ impl Emitter {
                     bits => bits | MemorySemantics::ACQUIRE_RELEASE.bits(),
                 };
                 let semantics = self.constant(&Type::u32(), u64::from(semantics))?;
-                if *scope == BarrierScope::Simdgroup {
+                if *execution == BarrierScope::Simdgroup || *scope == BarrierScope::Simdgroup {
                     self.capability(Capability::GroupNonUniform)?;
                 }
                 self.builder
-                    .control_barrier(execution, memory_scope, semantics)
+                    .control_barrier(execution_id, memory_scope, semantics)
                     .map_err(build_error)?;
             }
             InstructionKind::Atomic {

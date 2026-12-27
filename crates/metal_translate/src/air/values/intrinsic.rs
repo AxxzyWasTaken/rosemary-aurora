@@ -132,13 +132,19 @@ pub(super) fn air_intrinsic(
             value: value.clone(),
         });
     }
-    if operation == "wg" && parts.clone().next() == Some("barrier") {
+    if matches!(operation, "wg" | "simdgroup") && parts.clone().next() == Some("barrier") {
         let [memory, scope] = arguments else {
             return Err(semantic(format!(
                 "LLVM intrinsic {name} takes two operands"
             )));
         };
+        let execution = if operation == "simdgroup" {
+            BarrierScope::Simdgroup
+        } else {
+            BarrierScope::Threadgroup
+        };
         return Ok(InstructionKind::Barrier {
+            execution,
             scope: barrier_scope(scope, name)?,
             memory: barrier_memory(memory, name)?,
         });

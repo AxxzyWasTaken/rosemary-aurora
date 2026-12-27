@@ -80,8 +80,18 @@ pub(super) fn prune(base: &Path, version: &str) {
 /// because a single directory of thousands of files is slow to open on some
 /// filesystems and unpleasant to look at on all of them.
 pub(super) fn entry_path(root: &Path, key: &[u8; 32]) -> PathBuf {
-    let name = sha256::hex(key);
-    root.join(&name[..2]).join(format!("{name}.shader"))
+    let hex = sha256::hex32(key);
+    let mut name = [0u8; 71];
+    name[..64].copy_from_slice(&hex);
+    name[64..].copy_from_slice(b".shader");
+    // `hex32` emits ASCII hex digits and `.shader` is ASCII.
+    let dir = std::str::from_utf8(&hex[..2]).expect("ascii hex");
+    let file = std::str::from_utf8(&name).expect("ascii filename");
+    let mut path = PathBuf::with_capacity(root.as_os_str().len() + 75);
+    path.push(root);
+    path.push(dir);
+    path.push(file);
+    path
 }
 
 pub(super) fn read_entry(path: &Path, key: &[u8; 32]) -> Option<TranslatedLibrary> {
@@ -118,13 +128,12 @@ struct PendingEntry {
 }
 
 struct WriterState {
-    inner: Mutex<WriterStateInner>,
+    /// Lock-free count of entries currently queued for disk write. Warm cache
+    /// hits skip `pending` locking entirely when this is zero.
+    pending_count: AtomicUsize,
+    pending: RwLock<HashMap<PathBuf, PendingEntry>>,
+    control: Mutex<bool>,
     drained: Condvar,
-}
-
-struct WriterStateInner {
-    accepting: bool,
-    pending: HashMap<PathBuf, PendingEntry>,
 }
 
 struct Writer {
@@ -133,13 +142,16 @@ struct Writer {
 }
 
 pub(super) fn pending_entry(path: &Path, key: &[u8; 32]) -> Option<TranslatedLibrary> {
-    let writer = writer()?;
-    let inner = writer
+    let writer = writer_if_initialized()?;
+    if writer.state.pending_count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let pending = writer
         .state
-        .inner
-        .lock()
+        .pending
+        .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = inner.pending.get(path)?;
+    let entry = pending.get(path)?;
     (entry.key == *key).then(|| (*entry.library).clone())
 }
 
@@ -152,22 +164,31 @@ pub(super) fn queue_entry(path: PathBuf, key: [u8; 32], library: &TranslatedLibr
     let Some(writer) = writer() else {
         return;
     };
-    let mut inner = writer
+    let accepting = writer
         .state
-        .inner
+        .control
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !inner.accepting || inner.pending.contains_key(&path) {
+    if !*accepting {
+        return;
+    }
+    let mut pending = writer
+        .state
+        .pending
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pending.contains_key(&path) {
         return;
     }
     let library = Arc::new(library.clone());
-    inner.pending.insert(
+    pending.insert(
         path.clone(),
         PendingEntry {
             key,
             library: Arc::clone(&library),
         },
     );
+    writer.state.pending_count.fetch_add(1, Ordering::Release);
     if writer
         .sender
         .send(WriteJob {
@@ -177,22 +198,30 @@ pub(super) fn queue_entry(path: PathBuf, key: [u8; 32], library: &TranslatedLibr
         })
         .is_err()
     {
-        inner.pending.remove(&path);
+        if pending.remove(&path).is_some() {
+            writer.state.pending_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        drop(pending);
         ERRORS.fetch_add(1, Ordering::Relaxed);
         writer.state.drained.notify_all();
     }
+    drop(accepting);
+}
+
+static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
+
+fn writer_if_initialized() -> Option<&'static Writer> {
+    WRITER.get().and_then(Option::as_ref)
 }
 
 fn writer() -> Option<&'static Writer> {
-    static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
     WRITER
         .get_or_init(|| {
             let (sender, receiver) = mpsc::channel();
             let state = Arc::new(WriterState {
-                inner: Mutex::new(WriterStateInner {
-                    accepting: true,
-                    pending: HashMap::new(),
-                }),
+                pending_count: AtomicUsize::new(0),
+                pending: RwLock::new(HashMap::new()),
+                control: Mutex::new(true),
                 drained: Condvar::new(),
             });
             let worker_state = Arc::clone(&state);
@@ -228,12 +257,22 @@ fn write_entries(receiver: mpsc::Receiver<WriteJob>, state: &WriterState) {
         } else {
             ERRORS.fetch_add(1, Ordering::Relaxed);
         }
-        let mut inner = state
-            .inner
+        let _control = state
+            .control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.pending.remove(&job.path);
-        state.drained.notify_all();
+        let mut pending = state
+            .pending
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.remove(&job.path).is_some() {
+            state.pending_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        let empty = pending.is_empty();
+        drop(pending);
+        if empty {
+            state.drained.notify_all();
+        }
     }
 }
 
@@ -246,22 +285,22 @@ pub fn flush() {
 }
 
 fn drain(stop: bool) {
-    let Some(writer) = writer() else {
+    let Some(writer) = writer_if_initialized() else {
         return;
     };
-    let mut inner = writer
+    let mut accepting = writer
         .state
-        .inner
+        .control
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if stop {
-        inner.accepting = false;
+        *accepting = false;
     }
-    while !inner.pending.is_empty() {
-        inner = writer
+    while writer.state.pending_count.load(Ordering::Acquire) > 0 {
+        accepting = writer
             .state
             .drained
-            .wait(inner)
+            .wait(accepting)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 }
@@ -273,27 +312,47 @@ fn drain(stop: bool) {
 /// rename, which is atomic within a filesystem, and never by being written in
 /// place. Two writers of the same key write the same bytes, so whichever
 /// rename lands last is correct.
+///
+/// No per-entry `fsync` is performed: every entry is verified against its
+/// full SHA-256 payload digest on read, so a sudden power loss before page
+/// cache writeback simply causes a safe retranslation instead of stalling
+/// cold shader compilation behind hundreds of synchronous disk barriers.
+pub(super) static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn write_entry_inner(path: &Path, key: &[u8; 32], library: &TranslatedLibrary) -> Option<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     let directory = path.parent()?;
-    std::fs::create_dir_all(directory).ok()?;
-    let temporary = directory.join(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-
     let encoded = encode(key, library);
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&encoded)?;
-        file.sync_all()
+    let mut created_dir = false;
+    let mut attempts = 0usize;
+    let (temporary, mut file) = loop {
+        let candidate = directory.join(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !created_dir => {
+                std::fs::create_dir_all(directory).ok()?;
+                created_dir = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 => {
+                // Skip stale `.tmp` left behind by a crashed process with a reused PID.
+                attempts += 1;
+            }
+            Err(_) => return None,
+        }
     };
-    if write().is_err() {
+    if file.write_all(&encoded).is_err() {
+        drop(file);
         let _ = std::fs::remove_file(&temporary);
         return None;
     }
+    drop(file);
     if std::fs::rename(&temporary, path).is_err() {
         let _ = std::fs::remove_file(&temporary);
         return None;

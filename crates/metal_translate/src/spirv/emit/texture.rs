@@ -25,7 +25,7 @@ impl Emitter {
         &mut self,
         function: &Function,
         instruction: &crate::ir::Instruction,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
         result_id: Option<u32>,
     ) -> Result<(), TranslateError> {
         match &instruction.kind {
@@ -79,7 +79,7 @@ impl Emitter {
                 let (ty, result_id, narrowed) =
                     self.texel_result(&image_type, &function.values[result.0 as usize], result_id)?;
                 let image_id = self.type_id(&Type::Texture(image_type))?;
-                let sampled_type = self.builder.type_sampled_image(image_id);
+                let sampled_type = self.sampled_image_type(image_id);
                 let image = self.operand(texture, values)?;
                 let sampler = self.operand(sampler, values)?;
                 let sampled = self
@@ -140,43 +140,43 @@ impl Emitter {
                             )
                             .map_err(build_error)?;
                     }
-                    return Ok(());
-                }
-                match gather {
-                    Some(component) => {
-                        let component = self.constant(&Type::u32(), u64::from(*component))?;
-                        self.builder
-                            .image_gather(
-                                ty,
-                                result_id,
-                                sampled,
-                                coordinate,
-                                component,
-                                Some(mask),
-                                extra,
-                            )
-                            .map_err(build_error)?;
-                    }
-                    // An implicit level of detail needs the fragment stage's
-                    // derivatives; AIR requests an explicit level otherwise.
-                    None if lod.is_some() || gradient.is_some() => {
-                        self.builder
-                            .image_sample_explicit_lod(
-                                ty, result_id, sampled, coordinate, mask, extra,
-                            )
-                            .map_err(build_error)?;
-                    }
-                    None => {
-                        self.builder
-                            .image_sample_implicit_lod(
-                                ty,
-                                result_id,
-                                sampled,
-                                coordinate,
-                                Some(mask),
-                                extra,
-                            )
-                            .map_err(build_error)?;
+                } else {
+                    match gather {
+                        Some(component) => {
+                            let component = self.constant(&Type::u32(), u64::from(*component))?;
+                            self.builder
+                                .image_gather(
+                                    ty,
+                                    result_id,
+                                    sampled,
+                                    coordinate,
+                                    component,
+                                    Some(mask),
+                                    extra,
+                                )
+                                .map_err(build_error)?;
+                        }
+                        // An implicit level of detail needs the fragment stage's
+                        // derivatives; AIR requests an explicit level otherwise.
+                        None if lod.is_some() || gradient.is_some() => {
+                            self.builder
+                                .image_sample_explicit_lod(
+                                    ty, result_id, sampled, coordinate, mask, extra,
+                                )
+                                .map_err(build_error)?;
+                        }
+                        None => {
+                            self.builder
+                                .image_sample_implicit_lod(
+                                    ty,
+                                    result_id,
+                                    sampled,
+                                    coordinate,
+                                    Some(mask),
+                                    extra,
+                                )
+                                .map_err(build_error)?;
+                        }
                     }
                 }
                 self.narrow_texels(narrowed, result_id)?;
@@ -258,21 +258,25 @@ impl Emitter {
                     }
                     None => None,
                 };
-                let size = match level {
-                    Some(lod) => self
-                        .builder
-                        .image_query_size_lod(size_type, None, image, lod)
-                        .map_err(build_error)?,
-                    None => self
-                        .builder
-                        .image_query_size(size_type, None, image)
-                        .map_err(build_error)?,
-                };
                 if lanes == 1 {
-                    self.builder
-                        .copy_object(ty, result_id, size)
-                        .map_err(build_error)?;
+                    match level {
+                        Some(lod) => self
+                            .builder
+                            .image_query_size_lod(size_type, result_id, image, lod),
+                        None => self.builder.image_query_size(size_type, result_id, image),
+                    }
+                    .map_err(build_error)?;
                 } else {
+                    let size = match level {
+                        Some(lod) => self
+                            .builder
+                            .image_query_size_lod(size_type, None, image, lod)
+                            .map_err(build_error)?,
+                        None => self
+                            .builder
+                            .image_query_size(size_type, None, image)
+                            .map_err(build_error)?,
+                    };
                     self.builder
                         .composite_extract(ty, result_id, size, [*component])
                         .map_err(build_error)?;
