@@ -2123,6 +2123,9 @@ pub mod video {
         Ended,
     }
 
+    /// The points of a precise scroll SDL's Wayland backend counts as a line.
+    pub const POINTS_PER_LINE: f64 = 10.0;
+
     /// One event, decoded.
     ///
     /// Every window-relative coordinate is in SDL's own frame: y down from the
@@ -2214,8 +2217,13 @@ pub mod video {
         },
         MouseWheel {
             window: u32,
+            /// In lines, positive to the right.
             x: f32,
+            /// In lines, positive away from the user.
             y: f32,
+            /// Whether the lines are [`POINTS_PER_LINE`] of a distance rather
+            /// than a wheel's notches.
+            precise: bool,
         },
         Pinch {
             window: u32,
@@ -2592,6 +2600,9 @@ pub mod video {
                         window: e.window,
                         x: e.x,
                         y: e.y,
+                        // FIXME (ACCURACY): only Wayland tells the two apart,
+                        // so a touchpad scrolls as a wheel elsewhere.
+                        precise: host_is_wayland() && crate::wayland::scroll_is_precise(),
                     }
                 }
                 event_type::PINCH_BEGIN | event_type::PINCH_UPDATE | event_type::PINCH_END => {

@@ -391,6 +391,7 @@ fn perform(action: &Action) {
             window,
             x: *dx,
             y: *dy,
+            precise: false,
         }),
         Action::Key {
             scancode,

@@ -873,7 +873,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         }
         // A wheel event carries no position, so it goes to the view the pointer
         // was last over - which is where the wheel turned.
-        Event::MouseWheel { window: id, x, y } => {
+        Event::MouseWheel {
+            window: id,
+            x,
+            y,
+            precise,
+        } => {
             let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
             if !mouse_inside_logical_window(id, at.0, at.1) {
                 return;
@@ -887,6 +892,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                     x: -f64::from(x),
                     y: f64::from(y),
                 },
+                precise,
                 window,
                 ..Fields::default()
             });
@@ -2451,20 +2457,28 @@ mod tests {
             return;
         }
         use sdl3::video::Event;
-        static SEEN: std::sync::Mutex<Vec<NSPoint>> = std::sync::Mutex::new(Vec::new());
+        static SEEN: std::sync::Mutex<Vec<(NSPoint, bool)>> = std::sync::Mutex::new(Vec::new());
         unsafe extern "C" fn record(_receiver: Id, _sel: objc::sel::Sel, event: Id) {
-            let delta = nsevent::fields_of(event).unwrap().delta;
-            SEEN.lock().unwrap().push(delta);
+            let fields = nsevent::fields_of(event).unwrap();
+            SEEN.lock().unwrap().push((fields.delta, fields.precise));
         }
         let (object, parent, child) = window_under_pointer("scrollWheel:", record);
         // SAFETY: the SDL window belongs to the window made above.
         let id = sdl3::video::window_id(unsafe { window::sdl_window(object) });
-        for (x, y) in [(1.0, 2.0), (-0.5, -0.25)] {
-            deliver(Event::MouseWheel { window: id, x, y });
+        for (x, y, precise) in [(1.0, 2.0, false), (-0.5, -0.25, true)] {
+            deliver(Event::MouseWheel {
+                window: id,
+                x,
+                y,
+                precise,
+            });
         }
         assert_eq!(
             *SEEN.lock().unwrap(),
-            [NSPoint { x: -1.0, y: 2.0 }, NSPoint { x: 0.5, y: -0.25 },]
+            [
+                (NSPoint { x: -1.0, y: 2.0 }, false),
+                (NSPoint { x: 0.5, y: -0.25 }, true),
+            ]
         );
         objc::arc::release(child);
         objc::arc::release(parent);

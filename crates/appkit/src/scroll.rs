@@ -295,8 +295,8 @@ unsafe extern "C" fn scroll_document_visible_rect(receiver: Id, sel: Sel) -> NSR
     unsafe { clip_document_visible_rect(clip_view_of(receiver), sel) }
 }
 
-/// `-scrollWheel:`: a wheel notch scrolls by the line scroll, in whichever
-/// direction moves the content with the wheel.
+/// `-scrollWheel:`: a wheel notch scrolls by the line scroll and a precise
+/// delta by its own points, in whichever direction moves the content with it.
 unsafe extern "C" fn scroll_wheel(receiver: Id, _sel: Sel, event: Id) {
     let delta = |sel: &str| {
         // SAFETY: `CGFloat (id, SEL)`.
@@ -305,11 +305,17 @@ unsafe extern "C" fn scroll_wheel(receiver: Id, _sel: Sel, event: Id) {
     let (dx, dy) = (delta("scrollingDeltaX"), delta("scrollingDeltaY"));
     let clip = clip_view_of(receiver);
     let mut origin = crate::view::bounds_of(clip).origin;
-    let line = line_scroll(receiver);
-    origin.x -= dx * line;
+    // SAFETY: `BOOL (id, SEL)`.
+    let precise =
+        unsafe { objc::msg_send!(event, objc::sel::get("hasPreciseScrollingDeltas"); u8) } != 0;
+    let unit = match precise {
+        true => 1.0,
+        false => line_scroll(receiver),
+    };
+    origin.x -= dx * unit;
     origin.y += match crate::view::is_flipped(clip) {
-        true => -dy * line,
-        false => dy * line,
+        true => -dy * unit,
+        false => dy * unit,
     };
     // SAFETY: a clip view of this module's.
     unsafe { clip_scroll_to_point(clip, objc::sel::get("scrollToPoint:"), origin) };
@@ -507,5 +513,59 @@ mod tests {
             crate::view::frame_of(clip_view_of(scroll)),
             frame(888.0, 603.0)
         );
+    }
+
+    #[test]
+    fn a_precise_scroll_moves_the_content_by_its_points() {
+        crate::bootstrap();
+        let sized = |class: &std::ffi::CStr, side| {
+            let class = objc::class::lookup(class).expect("a view class");
+            let view = objc::object::create_instance(class, 0);
+            // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
+            unsafe {
+                let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                init(
+                    view,
+                    objc::sel::get("initWithFrame:"),
+                    NSRect {
+                        origin: NSPoint::default(),
+                        size: NSSize {
+                            width: side,
+                            height: side,
+                        },
+                    },
+                )
+            }
+        };
+        let scroll = sized(c"NSScrollView", 100.0);
+        let document = sized(c"NSView", 1000.0);
+        // SAFETY: `-setDocumentView:` is `void (id, SEL, id)`.
+        unsafe {
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            set(scroll, objc::sel::get("setDocumentView:"), document);
+        }
+        let turn = |precise| {
+            let before = crate::view::bounds_of(clip_view_of(scroll)).origin;
+            let event = crate::nsevent::make(crate::nsevent::Fields {
+                kind: crate::nsevent::kind::SCROLL_WHEEL,
+                delta: NSPoint { x: -0.5, y: 0.5 },
+                precise,
+                ..Default::default()
+            });
+            // SAFETY: a scroll view and an event this test made.
+            unsafe { scroll_wheel(scroll, objc::sel::get("scrollWheel:"), event) };
+            let after = crate::view::bounds_of(clip_view_of(scroll)).origin;
+            (after.x - before.x, after.y - before.y)
+        };
+        // SAFETY: `-setVerticalLineScroll:` is `void (id, SEL, CGFloat)`.
+        unsafe {
+            let set: unsafe extern "C" fn(Id, Sel, f64) = std::mem::transmute(objc::msg::entry());
+            set(scroll, objc::sel::get("setVerticalLineScroll:"), 40.0);
+        }
+        assert_eq!(turn(false), (20.0, 20.0), "half a line of 40 points");
+        assert_eq!(turn(true), (5.0, 5.0), "its own 5 points");
+        objc::arc::release(document);
+        objc::arc::release(scroll);
     }
 }

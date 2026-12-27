@@ -42,6 +42,7 @@ struct Event {
     modifiers: u64,
     location: NSPoint,
     delta: NSPoint,
+    precise: bool,
     magnification: CGFloat,
     phase: u64,
     /// The window the event is in, unretained: an event lives for one dispatch
@@ -68,6 +69,17 @@ struct Event {
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Event>();
+
+impl Event {
+    /// What one line of a scroll's delta is in `-scrollingDelta`'s units:
+    /// points of a precise scroll, and lines of a wheel's.
+    fn scrolling_unit(&self) -> CGFloat {
+        match self.precise {
+            true => sdl3::video::POINTS_PER_LINE,
+            false => 1.0,
+        }
+    }
+}
 
 /// The event a receiver is, or `None` for anything else.
 ///
@@ -107,6 +119,9 @@ reader! {
     click_count -> i64 { |e| e.clicks },
     delta_x -> CGFloat { |e| e.delta.x },
     delta_y -> CGFloat { |e| e.delta.y },
+    scrolling_delta_x -> CGFloat { |e| e.delta.x * e.scrolling_unit() },
+    scrolling_delta_y -> CGFloat { |e| e.delta.y * e.scrolling_unit() },
+    has_precise_scrolling_deltas -> u8 { |e| e.precise as u8 },
     magnification -> CGFloat { |e| e.magnification },
     phase -> u64 { |e| e.phase },
     characters -> Id { |e| e.characters },
@@ -226,7 +241,10 @@ pub struct Fields {
     pub kind: u64,
     pub modifiers: u64,
     pub location: NSPoint,
+    /// How far the pointer or the content moved, a scroll's in lines.
     pub delta: NSPoint,
+    /// Whether a scroll was a distance rather than a wheel's notches.
+    pub precise: bool,
     pub magnification: CGFloat,
     pub phase: u64,
     pub window: Id,
@@ -256,6 +274,7 @@ pub fn make(fields: Fields) -> Id {
         (*event).modifiers = fields.modifiers;
         (*event).location = fields.location;
         (*event).delta = fields.delta;
+        (*event).precise = fields.precise;
         (*event).magnification = fields.magnification;
         (*event).phase = fields.phase;
         (*event).window = fields.window;
@@ -335,6 +354,7 @@ pub fn fields_of(event: Id) -> Option<Fields> {
         modifiers: e.modifiers,
         location: e.location,
         delta: e.delta,
+        precise: e.precise,
         magnification: e.magnification,
         phase: e.phase,
         window: e.window,
@@ -690,8 +710,8 @@ pub(crate) fn install() {
         "clickCount" => click_count, c"q16@0:8";
         "deltaX" => delta_x, c"d16@0:8";
         "deltaY" => delta_y, c"d16@0:8";
-        "scrollingDeltaX" => delta_x, c"d16@0:8";
-        "scrollingDeltaY" => delta_y, c"d16@0:8";
+        "scrollingDeltaX" => scrolling_delta_x, c"d16@0:8";
+        "scrollingDeltaY" => scrolling_delta_y, c"d16@0:8";
         "characters" => characters, c"@16@0:8";
         "charactersIgnoringModifiers" => characters, c"@16@0:8";
         "charactersByApplyingModifiers:" => characters_by_applying_modifiers, c"@24@0:8Q16";
@@ -699,7 +719,7 @@ pub(crate) fn install() {
         "isARepeat" => is_a_repeat, c"c16@0:8";
         "phase" => phase, c"Q16@0:8";
         "momentumPhase" => no_phase, c"Q16@0:8";
-        "hasPreciseScrollingDeltas" => no, c"c16@0:8";
+        "hasPreciseScrollingDeltas" => has_precise_scrolling_deltas, c"c16@0:8";
         "isDirectionInvertedFromDevice" => no, c"c16@0:8";
         "pressure" => pressure, c"f16@0:8";
         "windowNumber" => window_number, c"q16@0:8";
@@ -936,6 +956,30 @@ mod tests {
         let string = foundation::string::from_str("not an event");
         // SAFETY: `-type` is `NSUInteger (id, SEL)`.
         assert_eq!(unsafe { super::kind(string, objc::sel::get("type")) }, 0);
+    }
+
+    #[test]
+    fn a_precise_scroll_is_in_points_and_a_wheels_in_lines() {
+        crate::bootstrap();
+        let scroll = |precise| {
+            let event = make(Fields {
+                kind: kind::SCROLL_WHEEL,
+                delta: NSPoint { x: -0.5, y: 2.0 },
+                precise,
+                ..Fields::default()
+            });
+            // SAFETY: an event, and the readers' declared signatures.
+            unsafe {
+                (
+                    objc::msg_send!(event, objc::sel::get("hasPreciseScrollingDeltas"); u8),
+                    objc::msg_send!(event, objc::sel::get("scrollingDeltaX"); f64),
+                    objc::msg_send!(event, objc::sel::get("scrollingDeltaY"); f64),
+                    objc::msg_send!(event, objc::sel::get("deltaY"); f64),
+                )
+            }
+        };
+        assert_eq!(scroll(true), (1, -5.0, 20.0, 2.0));
+        assert_eq!(scroll(false), (0, -0.5, 2.0, 2.0));
     }
 
     #[test]

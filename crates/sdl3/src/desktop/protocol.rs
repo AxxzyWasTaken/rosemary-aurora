@@ -15,7 +15,7 @@ use crate::Rect;
 use crate::video::{Event, HitTestResult, PinchPhase};
 
 /// Both ends are this crate; a host of another build is refused.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// `Wire` for an enum of struct-like and unit variants, each under its tag.
 macro_rules! wire_enum {
@@ -567,8 +567,13 @@ impl Wire for Event {
                     .put(x)
                     .put(y);
             }
-            Event::MouseWheel { window, x, y } => {
-                out.put(&16u8).put(window).put(x).put(y);
+            Event::MouseWheel {
+                window,
+                x,
+                y,
+                precise,
+            } => {
+                out.put(&16u8).put(window).put(x).put(y).put(precise);
             }
             Event::Pinch {
                 window,
@@ -661,6 +666,7 @@ impl Wire for Event {
                 window: input.take()?,
                 x: input.take()?,
                 y: input.take()?,
+                precise: input.take()?,
             },
             17 => Event::Pinch {
                 window: input.take()?,
@@ -833,6 +839,12 @@ mod tests {
                 dx: 1.0,
                 dy: 0.0,
                 buttons: 5,
+            },
+            Event::MouseWheel {
+                window: 4,
+                x: -0.5,
+                y: 1.25,
+                precise: true,
             },
             Event::Pinch {
                 window: 1,

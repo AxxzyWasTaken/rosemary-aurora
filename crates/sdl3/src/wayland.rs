@@ -8,8 +8,9 @@
 //! display sees the presses SDL keeps to itself. Its events arrive on the
 //! display's default queue, which SDL dispatches while pumping events.
 //!
-//! The same pointers say which surface the pointer is over and where, and can
-//! be warped through a momentary pointer lock (see [`warp_through_lock`]).
+//! The same pointers say which surface the pointer is over and where, whether a
+//! scroll came from a wheel (see [`scroll_is_precise`]), and can be warped
+//! through a momentary pointer lock (see [`warp_through_lock`]).
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
@@ -318,15 +319,49 @@ const ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT: u32 = 1;
 const ZWP_LOCKED_POINTER_V1_DESTROY: u32 = 0;
 const ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT: u32 = 1;
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+/// The first `wl_seat` version whose pointers say what a scroll came from.
+const WL_SEAT_AXIS_SOURCE_VERSION: u32 = 5;
+const WL_POINTER_AXIS_SOURCE_FINGER: u32 = 1;
+const WL_POINTER_AXIS_SOURCE_CONTINUOUS: u32 = 2;
 const BTN_LEFT: u32 = 0x110;
 const PRESSED: u32 = 1;
+
+/// What a pointer's events up to its next `frame` say of a scroll.
+#[derive(Default)]
+struct ScrollGroup {
+    source: Option<u32>,
+    /// Whether there is a distance. The end of a scroll has a source too.
+    scrolls: bool,
+}
+
+impl ScrollGroup {
+    /// Add an event, which may name the source after the distance. The answer
+    /// is whether the scroll is precise, once there is one.
+    fn note(&mut self, source: Option<u32>, scrolls: bool) -> Option<bool> {
+        self.source = source.or(self.source);
+        self.scrolls |= scrolls;
+        self.scrolls.then_some(matches!(
+            self.source,
+            Some(WL_POINTER_AXIS_SOURCE_FINGER | WL_POINTER_AXIS_SOURCE_CONTINUOUS)
+        ))
+    }
+}
+
+/// A `wl_pointer` of this crate's.
+struct Pointer {
+    seat: usize,
+    proxy: usize,
+    scroll: ScrollGroup,
+}
 
 #[derive(Default)]
 struct State {
     /// The surface each of this crate's pointers is over, by pointer.
     focus: Vec<(usize, usize, f32, f32)>,
-    /// Seats already given a pointer.
-    seats: Vec<usize>,
+    /// The pointer of each seat which has one.
+    pointers: Vec<Pointer>,
+    /// Whether the last scroll was precise.
+    precise: bool,
     /// The display's `zwp_pointer_constraints_v1`, once bound.
     constraints: usize,
     /// The display's `wl_compositor`, once bound.
@@ -383,6 +418,15 @@ pub fn watch(display: *mut c_void) {
 /// focus.
 pub fn take_entered() -> Vec<usize> {
     with_state(|state| std::mem::take(&mut state.entered))
+}
+
+/// Whether the last scroll was a distance, from a touchpad or the like, rather
+/// than a wheel's notches. SDL's events do not say.
+///
+/// FIXME (ACCURACY): scrolls of both kinds pumped together all read as the
+/// last one's.
+pub fn scroll_is_precise() -> bool {
+    with_state(|state| state.precise)
 }
 
 /// Where a pointer is on `surface`, surface-local, or `None` when none is
@@ -586,13 +630,14 @@ struct RegistryListener {
     global_remove: unsafe extern "C" fn(*mut c_void, Proxy, u32),
 }
 
-/// `wl_seat_listener`, as far as version 1.
+/// `wl_seat_listener`, as far as version 5.
 #[repr(C)]
 struct SeatListener {
     capabilities: unsafe extern "C" fn(*mut c_void, Proxy, u32),
+    name: unsafe extern "C" fn(*mut c_void, Proxy, *const c_char),
 }
 
-/// `wl_pointer_listener`, as far as version 1.
+/// `wl_pointer_listener`, as far as version 5.
 #[repr(C)]
 struct PointerListener {
     enter: unsafe extern "C" fn(*mut c_void, Proxy, u32, Proxy, i32, i32),
@@ -600,19 +645,30 @@ struct PointerListener {
     motion: unsafe extern "C" fn(*mut c_void, Proxy, u32, i32, i32),
     button: unsafe extern "C" fn(*mut c_void, Proxy, u32, u32, u32, u32),
     axis: unsafe extern "C" fn(*mut c_void, Proxy, u32, u32, i32),
+    frame: unsafe extern "C" fn(*mut c_void, Proxy),
+    axis_source: unsafe extern "C" fn(*mut c_void, Proxy, u32),
+    axis_stop: unsafe extern "C" fn(*mut c_void, Proxy, u32, u32),
+    axis_discrete: unsafe extern "C" fn(*mut c_void, Proxy, u32, i32),
 }
 
 static REGISTRY_LISTENER: RegistryListener = RegistryListener {
     global,
     global_remove,
 };
-static SEAT_LISTENER: SeatListener = SeatListener { capabilities };
+static SEAT_LISTENER: SeatListener = SeatListener {
+    capabilities,
+    name: seat_name,
+};
 static POINTER_LISTENER: PointerListener = PointerListener {
     enter,
     leave,
     motion,
     button,
     axis,
+    frame,
+    axis_source,
+    axis_stop,
+    axis_discrete,
 };
 
 unsafe extern "C" fn global(
@@ -620,7 +676,7 @@ unsafe extern "C" fn global(
     registry: *mut c_void,
     name: u32,
     interface: *const c_char,
-    _version: u32,
+    version: u32,
 ) {
     let Some(client) = client() else {
         return;
@@ -641,8 +697,7 @@ unsafe extern "C" fn global(
     if interface != c"wl_seat" {
         return;
     }
-    // Version 1 has every event this needs and the fewest to listen for.
-    let version = 1u32;
+    let version = version.min(WL_SEAT_AXIS_SOURCE_VERSION);
     // SAFETY: `wl_registry_bind` as the header's inline wrapper spells it;
     // the interface's first field is its name.
     unsafe {
@@ -718,15 +773,21 @@ unsafe extern "C" fn capabilities(_data: *mut c_void, seat: *mut c_void, capabil
     let Some(client) = client() else {
         return;
     };
-    // A seat that loses its pointer keeps the proxy, inert; one that gains it
-    // back is not given a second.
-    if capabilities & WL_SEAT_CAPABILITY_POINTER == 0
-        || with_state(|state| {
-            let known = state.seats.contains(&(seat as usize));
-            state.seats.push(seat as usize);
-            known
-        })
-    {
+    let has_pointer = capabilities & WL_SEAT_CAPABILITY_POINTER != 0;
+    let known = with_state(|state| {
+        let mine = |pointer: &Pointer| pointer.seat == seat as usize;
+        let known = state.pointers.iter().find(|pointer| mine(pointer));
+        let proxy = known.map(|pointer| pointer.proxy);
+        if !has_pointer {
+            // A seat which gains a pointer back sends nothing to its old one.
+            // That is dropped but not destroyed: another thread may be warping
+            // through it.
+            state.pointers.retain(|pointer| !mine(pointer));
+            state.focus.retain(|focus| Some(focus.0) != proxy);
+        }
+        proxy.is_some()
+    });
+    if known || !has_pointer {
         return;
     }
     // SAFETY: `wl_seat_get_pointer` as the header's inline wrapper spells it.
@@ -745,9 +806,18 @@ unsafe extern "C" fn capabilities(_data: *mut c_void, seat: *mut c_void, capabil
                 (&raw const POINTER_LISTENER).cast(),
                 std::ptr::null_mut(),
             );
+            with_state(|state| {
+                state.pointers.push(Pointer {
+                    seat: seat as usize,
+                    proxy: pointer as usize,
+                    scroll: ScrollGroup::default(),
+                })
+            });
         }
     }
 }
+
+unsafe extern "C" fn seat_name(_data: *mut c_void, _seat: *mut c_void, _name: *const c_char) {}
 
 fn fixed(value: i32) -> f32 {
     value as f32 / 256.0
@@ -837,12 +907,45 @@ unsafe extern "C" fn button(
     });
 }
 
+/// `event` on the scroll `pointer` is receiving.
+fn scroll_event(pointer: *mut c_void, event: impl FnOnce(&mut ScrollGroup) -> Option<bool>) {
+    with_state(|state| {
+        let mut pointers = state.pointers.iter_mut();
+        let group = pointers.find(|known| known.proxy == pointer as usize);
+        if let Some(precise) = group.and_then(|known| event(&mut known.scroll)) {
+            state.precise = precise;
+        }
+    });
+}
+
 unsafe extern "C" fn axis(
     _data: *mut c_void,
-    _pointer: *mut c_void,
+    pointer: *mut c_void,
     _time: u32,
     _axis: u32,
     _value: i32,
+) {
+    scroll_event(pointer, |group| group.note(None, true));
+}
+
+unsafe extern "C" fn frame(_data: *mut c_void, pointer: *mut c_void) {
+    scroll_event(pointer, |group| {
+        *group = ScrollGroup::default();
+        None
+    });
+}
+
+unsafe extern "C" fn axis_source(_data: *mut c_void, pointer: *mut c_void, source: u32) {
+    scroll_event(pointer, |group| group.note(Some(source), false));
+}
+
+unsafe extern "C" fn axis_stop(_data: *mut c_void, _pointer: *mut c_void, _time: u32, _axis: u32) {}
+
+unsafe extern "C" fn axis_discrete(
+    _data: *mut c_void,
+    _pointer: *mut c_void,
+    _axis: u32,
+    _steps: i32,
 ) {
 }
 
@@ -1007,5 +1110,26 @@ mod tests {
         assert_eq!(to_fixed(1024.0), 1024 * 256);
         assert_eq!(to_fixed(531.2), 135_987);
         assert_eq!(fixed(to_fixed(-3.5)), -3.5);
+    }
+
+    #[test]
+    fn a_scroll_is_precise_when_its_own_group_names_fingers() {
+        const WHEEL: Option<u32> = Some(0);
+        const FINGER: Option<u32> = Some(WL_POINTER_AXIS_SOURCE_FINGER);
+        const CONTINUOUS: Option<u32> = Some(WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+        const SCROLL: (Option<u32>, bool) = (None, true);
+        let precise = |events: &[(Option<u32>, bool)]| {
+            let mut group = ScrollGroup::default();
+            events
+                .iter()
+                .filter_map(|&(source, scrolls)| group.note(source, scrolls))
+                .last()
+        };
+        assert_eq!(precise(&[(FINGER, false), SCROLL]), Some(true));
+        assert_eq!(precise(&[(WHEEL, false), SCROLL]), Some(false));
+        let named_after = [SCROLL, (CONTINUOUS, false)];
+        assert_eq!(precise(&named_after), Some(true));
+        assert_eq!(precise(&[SCROLL]), Some(false), "no source need be named");
+        assert_eq!(precise(&[(FINGER, false)]), None, "a scroll's end");
     }
 }
