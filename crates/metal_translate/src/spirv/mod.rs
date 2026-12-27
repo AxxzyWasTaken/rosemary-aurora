@@ -146,7 +146,7 @@ impl TargetProfile {
             }
             "DemoteToHelperInvocation" => self.demote_to_helper_invocation,
             "GroupNonUniform" => self.group_non_uniform,
-            "Image1D" => self.image_1d,
+            "Image1D" | "Sampled1D" => self.image_1d,
             // Every Vulkan implementation supports texel buffers.
             "SampledBuffer" | "ImageBuffer" => self.shader,
             "ImageQuery" => self.image_query,
@@ -497,8 +497,10 @@ fn emit_entry(
         })
         .collect();
     let words = module.assemble();
-    rspirv::dr::load_words(&words)
-        .map_err(|error| emission(format!("emitted SPIR-V could not be parsed: {error}")))?;
+    if cfg!(debug_assertions) {
+        rspirv::dr::load_words(&words)
+            .map_err(|error| emission(format!("emitted SPIR-V could not be parsed: {error}")))?;
+    }
     let (vertex_inputs, varyings) = interface_reflection(entry, function);
     Ok(EntryArtifact {
         name: function.name.clone(),

@@ -6,7 +6,7 @@ impl Emitter {
         &mut self,
         function: &Function,
         instruction: &crate::ir::Instruction,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
         result_id: Option<u32>,
     ) -> Result<(), TranslateError> {
         let result = instruction

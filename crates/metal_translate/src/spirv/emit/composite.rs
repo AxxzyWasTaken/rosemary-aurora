@@ -7,7 +7,7 @@ impl Emitter {
         function: &Function,
         instruction: &crate::ir::Instruction,
         blocks: &HashMap<BlockId, u32>,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
         result_id: Option<u32>,
     ) -> Result<(), TranslateError> {
         match &instruction.kind {
@@ -48,11 +48,21 @@ impl Emitter {
                     .result
                     .ok_or_else(|| emission("composite insert has no result"))?;
                 let ty = self.type_id(&function.values[result.0 as usize])?;
-                let composite = self.operand(composite, values)?;
-                let object = self.operand(object, values)?;
-                self.builder
-                    .composite_insert(ty, result_id, object, composite, [*index])
-                    .map_err(build_error)?;
+                if let Some(elements) = self.composite_constructs.get(&result).cloned() {
+                    let constituents = elements
+                        .iter()
+                        .map(|element| self.operand(element, values))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.builder
+                        .composite_construct(ty, result_id, constituents)
+                        .map_err(build_error)?;
+                } else {
+                    let composite = self.operand(composite, values)?;
+                    let object = self.operand(object, values)?;
+                    self.builder
+                        .composite_insert(ty, result_id, object, composite, [*index])
+                        .map_err(build_error)?;
+                }
             }
             InstructionKind::VectorExtractDynamic { vector, index } => {
                 let result = instruction

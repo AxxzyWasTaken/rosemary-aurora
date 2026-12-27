@@ -6,6 +6,40 @@ impl Emitter {
     pub(super) fn collect_constants(&mut self, function: &Function) -> Result<(), TranslateError> {
         for block in &function.blocks {
             for instruction in &block.instructions {
+                if instruction
+                    .result
+                    .is_some_and(|result| self.skipped_inserts.contains(&result))
+                {
+                    continue;
+                }
+                if let Some(result) = instruction.result
+                    && let Some(elements) = self.composite_constructs.get(&result).cloned()
+                {
+                    for element in &elements {
+                        self.declare_constant(element)?;
+                    }
+                    continue;
+                }
+                if let InstructionKind::Store {
+                    pointer,
+                    value: value @ Operand::Composite { .. },
+                } = &instruction.kind
+                    && let Some(Type::Pointer { space, .. }) = operand_type(function, pointer)
+                    && matches!(
+                        space,
+                        AddressSpace::Thread
+                            | AddressSpace::Threadgroup
+                            | AddressSpace::ThreadgroupImageblock
+                    )
+                {
+                    // Stores to non-buffer memory use `constant_operand`
+                    // (unlaid composite types) rather than laid-out composites.
+                    if let Operand::Composite { ty, .. } = value {
+                        self.arithmetic_type(ty)?;
+                    }
+                    self.constant_operand(value)?;
+                    continue;
+                }
                 for operand in instruction_operands(&instruction.kind) {
                     self.declare_constant(operand)?;
                 }
@@ -188,6 +222,27 @@ impl Emitter {
         Ok(id)
     }
 
+    /// Intern `OpTypePointer` in O(1) instead of `rspirv`'s linear scan.
+    pub(super) fn pointer_type(&mut self, storage: StorageClass, pointee: u32) -> u32 {
+        if let Some(&id) = self.pointer_types.get(&(storage, pointee)) {
+            return id;
+        }
+        let id = self.builder.id();
+        self.builder.type_pointer(Some(id), storage, pointee);
+        self.pointer_types.insert((storage, pointee), id);
+        id
+    }
+
+    /// Intern `OpTypeSampledImage` in O(1) instead of `rspirv`'s linear scan.
+    pub(super) fn sampled_image_type(&mut self, image_id: u32) -> u32 {
+        if let Some(&id) = self.sampled_image_types.get(&image_id) {
+            return id;
+        }
+        let id = self.builder.type_sampled_image(image_id);
+        self.sampled_image_types.insert(image_id, id);
+        id
+    }
+
     pub(super) fn type_id(&mut self, ty: &Type) -> Result<u32, TranslateError> {
         if let Some(id) = self.types.get(ty) {
             return Ok(*id);
@@ -258,8 +313,11 @@ impl Emitter {
                 // from a storage image; only a texture a shader writes is the
                 // latter. See `TextureType::sampled_image`.
                 let sampled = if texture.sampled_image() { 1 } else { 2 };
-                if texture.dimension == TextureDimension::D1 && sampled == 2 {
-                    self.capability(Capability::Image1D)?;
+                if texture.dimension == TextureDimension::D1 {
+                    self.capability(match sampled {
+                        1 => Capability::Sampled1D,
+                        _ => Capability::Image1D,
+                    })?;
                 }
                 // A uniform texel buffer is a sampled one, a storage texel
                 // buffer an image.
@@ -324,7 +382,7 @@ impl Emitter {
                         )));
                     }
                 };
-                self.builder.type_pointer(None, storage, pointee)
+                self.pointer_type(storage, pointee)
             }
             _ => return Err(emission(format!("unsupported SPIR-V value type {ty:?}"))),
         };

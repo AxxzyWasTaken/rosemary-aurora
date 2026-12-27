@@ -42,9 +42,7 @@ impl Emitter {
                 (ResourceKind::Texture, resource @ Type::Texture(_))
                 | (ResourceKind::Sampler, resource @ Type::Sampler) => {
                     let image = self.type_id(resource)?;
-                    let pointer =
-                        self.builder
-                            .type_pointer(None, StorageClass::UniformConstant, image);
+                    let pointer = self.pointer_type(StorageClass::UniformConstant, image);
                     (
                         self.builder
                             .variable(pointer, None, StorageClass::UniformConstant, None),
@@ -188,9 +186,7 @@ impl Emitter {
             Decoration::Offset,
             [SpirvOperand::LiteralBit32(0)],
         );
-        let pointer_type = self
-            .builder
-            .type_pointer(None, StorageClass::StorageBuffer, block_type);
+        let pointer_type = self.pointer_type(StorageClass::StorageBuffer, block_type);
         self.buffer_types
             .insert(pointee.clone(), (block_type, pointer_type));
         Ok((block_type, pointer_type))
@@ -228,7 +224,7 @@ impl Emitter {
                 }
                 None => self.type_id(&parameter.ty)?,
             };
-            let pointer = self.builder.type_pointer(None, StorageClass::Input, ty);
+            let pointer = self.pointer_type(StorageClass::Input, ty);
             let variable = self
                 .builder
                 .variable(pointer, None, StorageClass::Input, None);
@@ -252,7 +248,7 @@ impl Emitter {
             let emitted_ty = if widen { widen_half_float(&ty) } else { ty };
             self.storage_type(&emitted_ty, StorageClass::Output)?;
             let ty_id = self.type_id(&emitted_ty)?;
-            let pointer = self.builder.type_pointer(None, StorageClass::Output, ty_id);
+            let pointer = self.pointer_type(StorageClass::Output, ty_id);
             let variable = self
                 .builder
                 .variable(pointer, None, StorageClass::Output, None);
@@ -395,9 +391,10 @@ impl Emitter {
         entry: &EntryPoint,
         function: &Function,
     ) -> Result<u32, TranslateError> {
+        self.analyze_function(function);
         self.collect_constants(function)?;
         let merges = control_flow_merges(function)?;
-        if entry.stage == Stage::Kernel {
+        if entry.stage == Stage::Kernel && uses_global_invocation_id(function) {
             self.declare_global_invocation_id()?;
         }
         let void = self.type_id(&Type::Void)?;
@@ -408,12 +405,7 @@ impl Emitter {
             .iter()
             .map(|block| (block.id, self.builder.id()))
             .collect();
-        let value_ids: HashMap<_, _> = function
-            .values
-            .iter()
-            .enumerate()
-            .map(|(index, _)| (ValueId(index as u32), self.builder.id()))
-            .collect();
+        let value_ids = self.allocate_value_ids(function);
         self.builder
             .begin_function(
                 void,
@@ -460,6 +452,149 @@ impl Emitter {
         Ok(function_id)
     }
 
+    /// Analyze a function once before emission to find:
+    /// 1. Which buffer parameters need an entry-block `OpAccessChain` (used
+    ///    directly outside `ElementAddress`/`BufferAddress`/`FieldAddress`).
+    /// 2. Maximal same-block `CompositeInsert` chains from `Undef` that cover
+    ///    every component of a composite and can be emitted as one
+    ///    `OpCompositeConstruct`.
+    fn analyze_function(&mut self, function: &Function) {
+        let mut uses = vec![0u32; function.values.len()];
+        let mut direct_buffer_params = HashSet::new();
+
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                let base_pointer_only = match &instruction.kind {
+                    InstructionKind::ElementAddress { pointer, .. }
+                    | InstructionKind::BufferAddress { pointer, .. }
+                    | InstructionKind::FieldAddress { pointer, .. } => {
+                        if let Operand::Value(v) = pointer {
+                            Some(*v)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                for operand in instruction_operands(&instruction.kind) {
+                    if let Operand::Value(v) = operand {
+                        uses[v.0 as usize] = uses[v.0 as usize].saturating_add(1);
+                        if self.parameter_pointers.contains_key(v)
+                            && base_pointer_only != Some(*v)
+                        {
+                            direct_buffer_params.insert(*v);
+                        }
+                    }
+                }
+            }
+            for operand in terminator_operands(&block.terminator) {
+                if let Operand::Value(v) = operand {
+                    uses[v.0 as usize] = uses[v.0 as usize].saturating_add(1);
+                    if self.parameter_pointers.contains_key(v) {
+                        direct_buffer_params.insert(*v);
+                    }
+                }
+            }
+        }
+        self.direct_buffer_params = direct_buffer_params;
+
+        // Detect maximal same-block CompositeInsert chains from Undef.
+        for block in &function.blocks {
+            let mut local_inserts: HashMap<ValueId, (&Operand, &Operand, u32)> = HashMap::new();
+            for instruction in &block.instructions {
+                if let (
+                    Some(res),
+                    InstructionKind::CompositeInsert {
+                        composite,
+                        object,
+                        index,
+                    },
+                ) = (instruction.result, &instruction.kind)
+                {
+                    local_inserts.insert(res, (composite, object, *index));
+                }
+            }
+            if local_inserts.is_empty() {
+                continue;
+            }
+            // Walk in reverse so roots are recognized before their intermediate steps.
+            for instruction in block.instructions.iter().rev() {
+                let Some(root) = instruction.result else {
+                    continue;
+                };
+                if !local_inserts.contains_key(&root) || self.skipped_inserts.contains(&root) {
+                    continue;
+                }
+                let Some(arity) = composite_arity(&function.values[root.0 as usize]) else {
+                    continue;
+                };
+                if arity < 2 {
+                    continue;
+                }
+                let mut components: Vec<Option<Operand>> = vec![None; arity];
+                let mut intermediates: Vec<ValueId> = Vec::new();
+                let mut cursor = root;
+                let mut valid = false;
+                while let Some(&(composite, object, index)) = local_inserts.get(&cursor) {
+                    let idx = index as usize;
+                    if idx >= arity {
+                        break;
+                    }
+                    // Last write wins when the same component is overwritten.
+                    if components[idx].is_none() {
+                        components[idx] = Some(object.clone());
+                    }
+                    match composite {
+                        Operand::Undef(_) => {
+                            valid = components.iter().all(Option::is_some);
+                            break;
+                        }
+                        Operand::Value(prev)
+                            if uses[prev.0 as usize] == 1 && local_inserts.contains_key(prev) =>
+                        {
+                            intermediates.push(*prev);
+                            cursor = *prev;
+                        }
+                        _ => break,
+                    }
+                }
+                if valid && !intermediates.is_empty() {
+                    let operands: Vec<Operand> = components
+                        .into_iter()
+                        .map(|c| c.expect("all components checked above"))
+                        .collect();
+                    self.composite_constructs.insert(root, operands);
+                    self.skipped_inserts.extend(intermediates);
+                }
+            }
+        }
+    }
+
+    /// Allocate SPIR-V IDs only for live values (parameters that will be
+    /// materialized and emitted instructions), keeping `id_bound` tight.
+    fn allocate_value_ids(&mut self, function: &Function) -> Vec<u32> {
+        let mut ids = vec![0u32; function.values.len()];
+        for parameter in &function.parameters {
+            let needs_id = self.stage_inputs.contains_key(&parameter.value)
+                || (self.parameter_pointers.contains_key(&parameter.value)
+                    && (matches!(parameter.ty, Type::Texture(_) | Type::Sampler)
+                        || self.direct_buffer_params.contains(&parameter.value)));
+            if needs_id {
+                ids[parameter.value.0 as usize] = self.builder.id();
+            }
+        }
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if let Some(result) = instruction.result
+                    && !self.skipped_inserts.contains(&result)
+                {
+                    ids[result.0 as usize] = self.builder.id();
+                }
+            }
+        }
+        ids
+    }
+
     /// Declare every `alloca` in the entry block.
     ///
     /// SPIR-V requires a function's `Function`-storage variables to be in its
@@ -467,7 +602,7 @@ impl Emitter {
     pub(super) fn materialize_local_variables(
         &mut self,
         function: &Function,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
     ) -> Result<(), TranslateError> {
         for block in &function.blocks {
             for instruction in &block.instructions {
@@ -479,11 +614,13 @@ impl Emitter {
                     .ok_or_else(|| emission("a local variable has no result"))?;
                 self.arithmetic_type(ty)?;
                 let pointee = self.unlaid_type_id(ty)?;
-                let pointer = self
-                    .builder
-                    .type_pointer(None, StorageClass::Function, pointee);
-                self.builder
-                    .variable(pointer, Some(values[&result]), StorageClass::Function, None);
+                let pointer = self.pointer_type(StorageClass::Function, pointee);
+                self.builder.variable(
+                    pointer,
+                    Some(values[result.0 as usize]),
+                    StorageClass::Function,
+                    None,
+                );
                 self.pointer_storage.insert(result, StorageClass::Function);
             }
         }
@@ -493,9 +630,9 @@ impl Emitter {
     pub(super) fn materialize_parameter_pointers(
         &mut self,
         function: &Function,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
     ) -> Result<(), TranslateError> {
-        let zero = self.constant(&Type::u32(), 0)?;
+        let mut zero = None;
         for parameter in &function.parameters {
             let Some(variable) = self.parameter_pointers.get(&parameter.value).copied() else {
                 continue;
@@ -505,21 +642,33 @@ impl Emitter {
             if matches!(parameter.ty, Type::Texture(_) | Type::Sampler) {
                 let handle = self.type_id(&parameter.ty)?;
                 self.builder
-                    .load(handle, Some(values[&parameter.value]), variable, None, [])
+                    .load(handle, Some(values[parameter.value.0 as usize]), variable, None, [])
                     .map_err(build_error)?;
+                continue;
+            }
+            // Buffer parameters only referenced through access-chain bases
+            // address the descriptor variable directly via `pointer_base` and
+            // do not need a dead entry-block OpAccessChain.
+            if !self.direct_buffer_params.contains(&parameter.value) {
                 continue;
             }
             let Type::Pointer { pointee, .. } = &parameter.ty else {
                 return Err(emission("resource parameter is not a pointer"));
             };
+            let zero = match zero {
+                Some(id) => id,
+                None => {
+                    let id = self.constant(&Type::u32(), 0)?;
+                    zero = Some(id);
+                    id
+                }
+            };
             let pointee_id = self.type_id(pointee)?;
-            let pointer_type =
-                self.builder
-                    .type_pointer(None, StorageClass::StorageBuffer, pointee_id);
+            let pointer_type = self.pointer_type(StorageClass::StorageBuffer, pointee_id);
             self.builder
                 .access_chain(
                     pointer_type,
-                    Some(values[&parameter.value]),
+                    Some(values[parameter.value.0 as usize]),
                     variable,
                     [zero, zero],
                 )
@@ -531,14 +680,14 @@ impl Emitter {
     pub(super) fn materialize_stage_inputs(
         &mut self,
         function: &Function,
-        values: &HashMap<ValueId, u32>,
+        values: &[u32],
     ) -> Result<(), TranslateError> {
         for parameter in &function.parameters {
             let Some(variable) = self.stage_inputs.get(&parameter.value).copied() else {
                 continue;
             };
             let ty = self.type_id(&parameter.ty)?;
-            let result = values[&parameter.value];
+            let result = values[parameter.value.0 as usize];
             if Some(variable) == self.global_invocation_id && parameter.ty == Type::u32() {
                 let vector = self.type_id(&Type::Vector {
                     element: Box::new(Type::u32()),
@@ -582,7 +731,7 @@ impl Emitter {
             element: Box::new(Type::u32()),
             lanes: 3,
         })?;
-        let pointer = self.builder.type_pointer(None, StorageClass::Input, vector);
+        let pointer = self.pointer_type(StorageClass::Input, vector);
         let variable = self
             .builder
             .variable(pointer, None, StorageClass::Input, None);
@@ -628,7 +777,7 @@ impl Emitter {
             };
             self.arithmetic_type(&global.ty)?;
             let pointee = self.unlaid_type_id(&global.ty)?;
-            let pointer = self.builder.type_pointer(None, storage, pointee);
+            let pointer = self.pointer_type(storage, pointee);
             let initializer = match &global.initializer {
                 Some(operand) if storage == StorageClass::Private => {
                     Some(self.constant_operand(operand)?)
@@ -678,4 +827,22 @@ fn referenced_globals(function: &Function) -> BTreeSet<u32> {
         }
     }
     used
+}
+
+fn uses_global_invocation_id(function: &Function) -> bool {
+    function.blocks.iter().any(|block| {
+        block
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction.kind, InstructionKind::GlobalInvocationId))
+    })
+}
+
+fn composite_arity(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::Vector { lanes, .. } => Some(usize::from(*lanes)),
+        Type::Array { count, .. } => Some(*count as usize),
+        Type::Struct(structure) => Some(structure.fields.len()),
+        _ => None,
+    }
 }
