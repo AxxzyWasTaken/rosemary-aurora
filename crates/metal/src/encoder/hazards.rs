@@ -560,14 +560,14 @@ impl Encoder {
             }
             return true;
         }
-        self.begin_lazy_pass(must_flush, true);
+        self.begin_lazy_pass(must_flush, true, false);
         true
     }
 
-    /// Begin a lazy pass that has not started yet. `allow_split` is false when
-    /// ending an undrawn pass immediately, where no later draw can trigger a
-    /// mid-pass split.
-    fn begin_lazy_pass(&mut self, must_flush: bool, allow_split: bool) {
+    /// Begin a lazy pass that has not started yet. `allow_split` is false and
+    /// `undrawn` is true when ending an undrawn pass immediately, where no
+    /// draws execute and no later draw can trigger a mid-pass split.
+    fn begin_lazy_pass(&mut self, must_flush: bool, allow_split: bool, undrawn: bool) {
         let command = self.command();
         let rereads = self
             .attachments
@@ -608,6 +608,7 @@ impl Encoder {
             lazy.area,
             false,
             splittable,
+            undrawn,
         );
     }
 
@@ -617,7 +618,7 @@ impl Encoder {
             return;
         };
         let must_flush = self.must_flush(lazy);
-        self.begin_lazy_pass(must_flush, false);
+        self.begin_lazy_pass(must_flush, false, true);
     }
 
     /// End a render pass which began lazily. A pass which drew nothing and

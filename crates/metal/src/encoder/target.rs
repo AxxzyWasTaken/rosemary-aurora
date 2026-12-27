@@ -19,12 +19,30 @@ pub(super) struct RenderingAttachment {
 }
 
 impl RenderingAttachment {
+    /// Whether this depth or stencil attachment performs work on an undrawn
+    /// pass (clearing or resolving). Omitting untouched depth/stencil from
+    /// `VkRenderingInfo` preserves prior contents with zero load/store work.
+    fn active_undrawn(&self) -> bool {
+        self.load == vk::AttachmentLoadOp::CLEAR || self.resolve_mode != vk::ResolveModeFlags::NONE
+    }
+
     /// What the pass stored is what its continuation loads.
     ///
     /// When `force_store` is true (first half of a splittable pass), every
     /// bound attachment stores so a mid-pass split can reload it in `resume`
     /// even when the pass's final store action is `DONT_CARE`.
-    fn info(&self, resume: bool, force_store: bool) -> vk::RenderingAttachmentInfo<'static> {
+    ///
+    /// When `undrawn` is true (no draws execute in this pass), a `LOAD`
+    /// attachment with a resolve never writes to its own image, so using
+    /// `VK_ATTACHMENT_STORE_OP_NONE` (when supported) preserves existing
+    /// samples in memory while skipping the redundant store.
+    fn info(
+        &self,
+        resume: bool,
+        force_store: bool,
+        undrawn: bool,
+        store_op_none: bool,
+    ) -> vk::RenderingAttachmentInfo<'static> {
         let bound = self.view != vk::ImageView::null();
         let load = if resume && bound {
             vk::AttachmentLoadOp::LOAD
@@ -33,6 +51,13 @@ impl RenderingAttachment {
         };
         let store = if force_store && bound {
             vk::AttachmentStoreOp::STORE
+        } else if undrawn
+            && bound
+            && store_op_none
+            && self.load == vk::AttachmentLoadOp::LOAD
+            && self.resolve_mode != vk::ResolveModeFlags::NONE
+        {
+            vk::AttachmentStoreOp::NONE
         } else {
             self.store
         };
@@ -46,6 +71,38 @@ impl RenderingAttachment {
             .resolve_image_view(self.resolve_view)
             .resolve_image_layout(vk::ImageLayout::GENERAL)
     }
+}
+
+/// Build the `VkRenderingInfo` attachment lists for a dynamic-rendering pass.
+///
+/// On an undrawn pass (0 draws), untouched depth and stencil attachments
+/// (`load != CLEAR` and no resolve) are omitted so prior depth/stencil stays
+/// intact without a load/store cycle, and `LOAD` + resolve attachments use
+/// `VK_ATTACHMENT_STORE_OP_NONE` when supported.
+fn build_rendering_attachments(
+    colors: &[RenderingAttachment],
+    depth: Option<RenderingAttachment>,
+    stencil: Option<RenderingAttachment>,
+    resume: bool,
+    force_store: bool,
+    undrawn: bool,
+    store_op_none: bool,
+) -> (
+    Vec<vk::RenderingAttachmentInfo<'static>>,
+    Option<vk::RenderingAttachmentInfo<'static>>,
+    Option<vk::RenderingAttachmentInfo<'static>>,
+) {
+    let colors = colors
+        .iter()
+        .map(|color| color.info(resume, force_store, undrawn, store_op_none))
+        .collect::<Vec<_>>();
+    let depth = depth
+        .filter(|depth| !undrawn || depth.active_undrawn())
+        .map(|depth| depth.info(resume, force_store, undrawn, store_op_none));
+    let stencil = stencil
+        .filter(|stencil| !undrawn || stencil.active_undrawn())
+        .map(|stencil| stencil.info(resume, force_store, undrawn, store_op_none));
+    (colors, depth, stencil)
 }
 
 pub(super) enum PassTarget {
@@ -265,6 +322,7 @@ impl PassTarget {
         area: vk::Rect2D,
         secondary: bool,
         splittable: bool,
+        undrawn: bool,
     ) {
         let split_pass = match self {
             Self::RenderPass { key, .. } if splittable && key.has_discard_store() => {
@@ -282,6 +340,7 @@ impl PassTarget {
             false,
             splittable,
             secondary,
+            undrawn,
         );
     }
 
@@ -311,7 +370,7 @@ impl PassTarget {
             }
             Self::Rendering { .. } => None,
         };
-        self.record(gpu, command_buffer, area, pass, true, false, false);
+        self.record(gpu, command_buffer, area, pass, true, false, false, false);
         Ok(())
     }
 
@@ -327,6 +386,7 @@ impl PassTarget {
         resume: bool,
         force_store: bool,
         secondary: bool,
+        undrawn: bool,
     ) {
         match self {
             Self::RenderPass {
@@ -358,12 +418,15 @@ impl PassTarget {
                 depth,
                 stencil,
             } => {
-                let colors = colors
-                    .iter()
-                    .map(|color| color.info(resume, force_store))
-                    .collect::<Vec<_>>();
-                let depth = depth.map(|depth| depth.info(resume, force_store));
-                let stencil = stencil.map(|stencil| stencil.info(resume, force_store));
+                let (colors, depth, stencil) = build_rendering_attachments(
+                    colors,
+                    *depth,
+                    *stencil,
+                    resume,
+                    force_store,
+                    undrawn,
+                    gpu.store_op_none,
+                );
                 let mut info = vk::RenderingInfo::default()
                     .render_area(area)
                     .layer_count(1)
@@ -498,17 +561,17 @@ mod tests {
             resolve_view: vk::ImageView::from_raw(9),
         };
         // Normal (non-splittable) begin keeps CLEAR + DONT_CARE.
-        let normal = attachment.info(false, false);
+        let normal = attachment.info(false, false, false, true);
         assert_eq!(normal.load_op, vk::AttachmentLoadOp::CLEAR);
         assert_eq!(normal.store_op, vk::AttachmentStoreOp::DONT_CARE);
 
         // Splittable half-1 forces STORE so half-2 can reload it.
-        let half1 = attachment.info(false, true);
+        let half1 = attachment.info(false, true, false, true);
         assert_eq!(half1.load_op, vk::AttachmentLoadOp::CLEAR);
         assert_eq!(half1.store_op, vk::AttachmentStoreOp::STORE);
 
         // Resumed half-2 loads with LOAD and finishes with true DONT_CARE.
-        let half2 = attachment.info(true, false);
+        let half2 = attachment.info(true, false, false, true);
         assert_eq!(half2.load_op, vk::AttachmentLoadOp::LOAD);
         assert_eq!(half2.store_op, vk::AttachmentStoreOp::DONT_CARE);
 
@@ -520,12 +583,126 @@ mod tests {
             ..attachment
         };
         assert_eq!(
-            gap.info(false, true).store_op,
+            gap.info(false, true, false, true).store_op,
             vk::AttachmentStoreOp::DONT_CARE
         );
         assert_eq!(
-            gap.info(true, false).load_op,
+            gap.info(true, false, false, true).load_op,
             vk::AttachmentLoadOp::DONT_CARE
         );
+    }
+
+    #[test]
+    fn undrawn_msaa_resolve_pass_omits_untouched_depth_stencil_and_uses_store_op_none() {
+        use vk::Handle;
+        let color = RenderingAttachment {
+            view: vk::ImageView::from_raw(1),
+            load: vk::AttachmentLoadOp::LOAD,
+            store: vk::AttachmentStoreOp::STORE,
+            clear: vk::ClearValue::default(),
+            resolve_mode: vk::ResolveModeFlags::AVERAGE,
+            resolve_view: vk::ImageView::from_raw(2),
+        };
+        let untouched_depth = RenderingAttachment {
+            view: vk::ImageView::from_raw(3),
+            load: vk::AttachmentLoadOp::LOAD,
+            store: vk::AttachmentStoreOp::STORE,
+            clear: vk::ClearValue::default(),
+            resolve_mode: vk::ResolveModeFlags::NONE,
+            resolve_view: vk::ImageView::null(),
+        };
+        let untouched_stencil = RenderingAttachment {
+            view: vk::ImageView::from_raw(4),
+            load: vk::AttachmentLoadOp::DONT_CARE,
+            store: vk::AttachmentStoreOp::DONT_CARE,
+            clear: vk::ClearValue::default(),
+            resolve_mode: vk::ResolveModeFlags::NONE,
+            resolve_view: vk::ImageView::null(),
+        };
+
+        // Drawn pass keeps depth/stencil and color STORE.
+        let (drawn_colors, drawn_depth, drawn_stencil) = build_rendering_attachments(
+            &[color],
+            Some(untouched_depth),
+            Some(untouched_stencil),
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(drawn_colors[0].store_op, vk::AttachmentStoreOp::STORE);
+        assert!(drawn_depth.is_some());
+        assert!(drawn_stencil.is_some());
+
+        // Undrawn resolve pass with STORE_OP_NONE omits untouched depth/stencil
+        // and switches the LOAD+resolve color attachment to STORE_OP_NONE.
+        let (undrawn_colors, undrawn_depth, undrawn_stencil) = build_rendering_attachments(
+            &[color],
+            Some(untouched_depth),
+            Some(untouched_stencil),
+            false,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(undrawn_colors[0].load_op, vk::AttachmentLoadOp::LOAD);
+        assert_eq!(undrawn_colors[0].store_op, vk::AttachmentStoreOp::NONE);
+        assert_eq!(
+            undrawn_colors[0].resolve_mode,
+            vk::ResolveModeFlags::AVERAGE
+        );
+        assert!(undrawn_depth.is_none());
+        assert!(undrawn_stencil.is_none());
+
+        // Without device STORE_OP_NONE support, color safely falls back to STORE
+        // while untouched depth/stencil are still omitted.
+        let (fallback_colors, fallback_depth, fallback_stencil) = build_rendering_attachments(
+            &[color],
+            Some(untouched_depth),
+            Some(untouched_stencil),
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(fallback_colors[0].store_op, vk::AttachmentStoreOp::STORE);
+        assert!(fallback_depth.is_none());
+        assert!(fallback_stencil.is_none());
+
+        // Undrawn pass clearing depth or resolving stencil keeps those
+        // attachments; a CLEAR+resolve color writes to the attachment so it
+        // keeps STORE rather than STORE_OP_NONE.
+        let cleared_color = RenderingAttachment {
+            load: vk::AttachmentLoadOp::CLEAR,
+            ..color
+        };
+        let cleared_depth = RenderingAttachment {
+            load: vk::AttachmentLoadOp::CLEAR,
+            ..untouched_depth
+        };
+        let resolved_stencil = RenderingAttachment {
+            load: vk::AttachmentLoadOp::LOAD,
+            store: vk::AttachmentStoreOp::STORE,
+            resolve_mode: vk::ResolveModeFlags::SAMPLE_ZERO,
+            resolve_view: vk::ImageView::from_raw(5),
+            ..untouched_stencil
+        };
+        let (active_colors, active_depth, active_stencil) = build_rendering_attachments(
+            &[cleared_color],
+            Some(cleared_depth),
+            Some(resolved_stencil),
+            false,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(active_colors[0].store_op, vk::AttachmentStoreOp::STORE);
+        assert_eq!(
+            active_depth.expect("cleared depth kept").load_op,
+            vk::AttachmentLoadOp::CLEAR
+        );
+        let kept_stencil = active_stencil.expect("resolved stencil kept");
+        assert_eq!(kept_stencil.resolve_mode, vk::ResolveModeFlags::SAMPLE_ZERO);
+        assert_eq!(kept_stencil.store_op, vk::AttachmentStoreOp::NONE);
     }
 }

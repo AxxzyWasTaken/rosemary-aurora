@@ -8798,3 +8798,220 @@ fn shared_placement_heap_without_host_image_copy_behind_event_wait_does_not_dead
         },
     );
 }
+
+/// An undrawn MSAA colour-resolve pass (0 draws, `LOAD + MultisampleResolve`
+/// colour with untouched `DontCare/DontCare` depth bound) omits depth/stencil
+/// and uses `STORE_OP_NONE` on colour: both the opaque MSAA depth and MSAA
+/// colour samples survive into the subsequent transparent pass, and the
+/// intermediate resolve image receives the opaque colour.
+#[test]
+fn undrawn_msaa_resolve_preserves_opaque_depth_and_msaa_color() {
+    isolate_metal_fixture!();
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu
+        .limits
+        .framebuffer_color_sample_counts
+        .contains(ash::vk::SampleCountFlags::TYPE_4)
+        || !gpu
+            .limits
+            .framebuffer_depth_sample_counts
+            .contains(ash::vk::SampleCountFlags::TYPE_4)
+    {
+        return;
+    }
+
+    const MTL_TEXTURE_TYPE_2D_MULTISAMPLE: u64 = 4;
+    const GREEN: [f64; 4] = [0.0, 1.0, 0.0, 1.0];
+    const GREEN_PIXEL: [u8; 4] = [0, 255, 0, 255];
+
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let green = fixture.filled(GREEN);
+    let blue = fixture.filled(BLUE);
+    let make_tex = |format: u64, samples: u64| {
+        let tex = resource::new_texture(
+            gpu,
+            resource::TextureDescriptor {
+                texture_type: if samples == 1 {
+                    MTL_TEXTURE_TYPE_2D
+                } else {
+                    MTL_TEXTURE_TYPE_2D_MULTISAMPLE
+                },
+                pixel_format: format,
+                width: HAZARD_SIZE,
+                height: HAZARD_SIZE,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: samples,
+                array_length: 1,
+                storage_mode: MTL_STORAGE_MODE_PRIVATE,
+                usage: gpu::USAGE_RENDER_TARGET,
+            },
+        );
+        assert!(!tex.is_null());
+        tex
+    };
+    let msaa_color = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 4);
+    let msaa_depth = make_tex(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, 4);
+    let resolved_mid = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 1);
+    let resolved_final = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 1);
+
+    let pipeline = resource_draw_pipeline_for(
+        device,
+        RESOURCE_DRAW_SOURCE,
+        MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+        4,
+    );
+    let depth_write = resource::new_depth_stencil_state(resource::DepthStencilState {
+        depth_compare: MTL_COMPARE_FUNCTION_LESS,
+        depth_write: true,
+        ..resource::DepthStencilState::default()
+    });
+    let depth_read = resource::new_depth_stencil_state(resource::DepthStencilState {
+        depth_compare: MTL_COMPARE_FUNCTION_LESS,
+        depth_write: false,
+        ..resource::DepthStencilState::default()
+    });
+
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+
+        // Pass 1 (opaque): draw red at z = 0.25 into 4x MSAA colour + depth.
+        let pass1_desc = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let c1 = element_at(send(pass1_desc, "colorAttachments"), 0);
+        send_with_object(c1, "setTexture:", msaa_color);
+        send_number(c1, "setLoadAction:", LOAD_CLEAR);
+        send_number(c1, "setStoreAction:", STORE);
+        let d1 = send(pass1_desc, "depthAttachment");
+        send_with_object(d1, "setTexture:", msaa_depth);
+        send_number(d1, "setLoadAction:", LOAD_CLEAR);
+        send_number(d1, "setStoreAction:", 0); // MTLStoreActionDontCare
+        object::body::<encoder::RenderPassDescriptor>(pass1_desc)
+            .depth
+            .clear_depth = 1.0;
+
+        let pass1 = render_encoder(command, pass1_desc);
+        fixture.prepare(pass1, red);
+        send_with_object(pass1, "setRenderPipelineState:", pipeline);
+        send_with_object(pass1, "setDepthStencilState:", depth_write);
+        let (set_vbytes, vbytes_sel) = method::<
+            unsafe extern "C" fn(Id, Sel, *const std::ffi::c_void, u64, u64),
+        >(pass1, "setVertexBytes:length:atIndex:");
+        let z_quarter = [0.0f32, 0.0, 0.25, 0.0];
+        set_vbytes(
+            pass1,
+            vbytes_sel,
+            z_quarter.as_ptr().cast(),
+            std::mem::size_of_val(&z_quarter) as u64,
+            2,
+        );
+        draw(pass1, 3);
+        send_void(pass1, "endEncoding");
+
+        // Pass 2 (undrawn resolve): 0 draws! Resolves 4x MSAA colour into
+        // `resolved_mid` with untouched `DontCare/DontCare` depth still bound.
+        let pass2_desc = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let c2 = element_at(send(pass2_desc, "colorAttachments"), 0);
+        send_with_object(c2, "setTexture:", msaa_color);
+        send_number(c2, "setLoadAction:", 1); // MTLLoadActionLoad
+        send_number(c2, "setStoreAction:", 2); // MTLStoreActionMultisampleResolve
+        send_with_object(c2, "setResolveTexture:", resolved_mid);
+        let d2 = send(pass2_desc, "depthAttachment");
+        send_with_object(d2, "setTexture:", msaa_depth);
+        send_number(d2, "setLoadAction:", 0); // MTLLoadActionDontCare
+        send_number(d2, "setStoreAction:", 0); // MTLStoreActionDontCare
+        send_void(render_encoder(command, pass2_desc), "endEncoding");
+
+        // Pass 3 (transparent): loads 4x MSAA colour and depth, draws blue at
+        // z = 0.75 (behind opaque -> must fail depth test) and green at
+        // z = 0.10 on the left half (in front -> must pass), then resolves.
+        let pass3_desc = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let c3 = element_at(send(pass3_desc, "colorAttachments"), 0);
+        send_with_object(c3, "setTexture:", msaa_color);
+        send_number(c3, "setLoadAction:", 1); // MTLLoadActionLoad
+        send_number(c3, "setStoreAction:", 2); // MTLStoreActionMultisampleResolve
+        send_with_object(c3, "setResolveTexture:", resolved_final);
+        let d3 = send(pass3_desc, "depthAttachment");
+        send_with_object(d3, "setTexture:", msaa_depth);
+        send_number(d3, "setLoadAction:", 1); // MTLLoadActionLoad
+        send_number(d3, "setStoreAction:", 0); // MTLStoreActionDontCare
+
+        let pass3 = render_encoder(command, pass3_desc);
+        fixture.prepare(pass3, blue);
+        send_with_object(pass3, "setRenderPipelineState:", pipeline);
+        send_with_object(pass3, "setDepthStencilState:", depth_read);
+        let z_far = [0.0f32, 0.0, 0.75, 0.0];
+        set_vbytes(
+            pass3,
+            vbytes_sel,
+            z_far.as_ptr().cast(),
+            std::mem::size_of_val(&z_far) as u64,
+            2,
+        );
+        draw(pass3, 3);
+        fixture.bind(pass3, green);
+        let (set_scissor, scissor_sel) = method::<
+            unsafe extern "C" fn(Id, Sel, encoder::ScissorRect),
+        >(pass3, "setScissorRect:");
+        set_scissor(
+            pass3,
+            scissor_sel,
+            encoder::ScissorRect {
+                x: 0,
+                y: 0,
+                width: HAZARD_SIZE / 2,
+                height: HAZARD_SIZE,
+            },
+        );
+        let z_near = [0.0f32, 0.0, 0.10, 0.0];
+        set_vbytes(
+            pass3,
+            vbytes_sel,
+            z_near.as_ptr().cast(),
+            std::mem::size_of_val(&z_near) as u64,
+            2,
+        );
+        draw(pass3, 3);
+        send_void(pass3, "endEncoding");
+
+        let pixels = fixture.read(command, &[resolved_mid, resolved_final]);
+        assert_all(
+            &pixels[0],
+            RED_PIXEL,
+            "undrawn MSAA resolve must write opaque colour to resolved_mid",
+        );
+        let size = HAZARD_SIZE as usize;
+        for y in 0..size {
+            for x in 0..size {
+                let expected = if x < size / 2 { GREEN_PIXEL } else { RED_PIXEL };
+                assert_eq!(
+                    pixels[1][y * size + x],
+                    expected,
+                    "pixel ({x},{y}) after undrawn MSAA resolve + transparent pass"
+                );
+            }
+        }
+
+        objc::arc::release(msaa_color);
+        objc::arc::release(msaa_depth);
+        objc::arc::release(resolved_mid);
+        objc::arc::release(resolved_final);
+        objc::arc::release(pipeline);
+        objc::arc::release(depth_write);
+        objc::arc::release(depth_read);
+    }
+}

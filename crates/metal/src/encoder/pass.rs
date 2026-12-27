@@ -1492,7 +1492,7 @@ pub(crate) fn begin_render_pass(
             }
         }
     }
-    target.begin(gpu, command.command_buffer, area, secondary, false);
+    target.begin(gpu, command.command_buffer, area, secondary, false, false);
     if secondary {
         encoder.inheritance = Some((target.inheritance(&key), area));
     } else {

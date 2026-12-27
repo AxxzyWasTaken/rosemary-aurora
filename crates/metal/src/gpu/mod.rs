@@ -216,6 +216,10 @@ pub struct Gpu {
     /// pass and framebuffer, so a pipeline is independent of the pass's load,
     /// store and resolve actions.
     pub(crate) dynamic_rendering: bool,
+    /// Whether `VK_ATTACHMENT_STORE_OP_NONE` is legal on this logical device
+    /// (core in Vulkan 1.3+, or via `VK_KHR_load_store_op_none` /
+    /// `VK_EXT_load_store_op_none`).
+    pub(crate) store_op_none: bool,
     /// `VK_EXT_extended_dynamic_state3`'s polygon mode and depth clamp, where
     /// the device has both: fill and depth clip mode are then set per draw too.
     pub(crate) dynamic_raster: Option<ash::ext::extended_dynamic_state3::Device>,
@@ -972,6 +976,23 @@ impl Gpu {
         if memory_budget {
             enabled.push(ash::ext::memory_budget::NAME.as_ptr());
         }
+        // `VK_ATTACHMENT_STORE_OP_NONE` is core in Vulkan 1.3 and also
+        // provided by `VK_KHR_load_store_op_none` / `VK_EXT_load_store_op_none`
+        // (promoted to core in Vulkan 1.4). Enable the KHR/EXT extension when
+        // advertised below Vulkan 1.4, and fall back to `STORE` if neither
+        // Vulkan 1.3 nor either extension is available.
+        let load_store_op_none = target.vulkan_version >= (1, 4) || {
+            if has(ash::khr::load_store_op_none::NAME) {
+                enabled.push(ash::khr::load_store_op_none::NAME.as_ptr());
+                true
+            } else if has(ash::ext::load_store_op_none::NAME) {
+                enabled.push(ash::ext::load_store_op_none::NAME.as_ptr());
+                true
+            } else {
+                false
+            }
+        };
+        let store_op_none = load_store_op_none || target.vulkan_version >= (1, 3);
         // Dynamic rendering and extended dynamic state are core in Vulkan 1.3,
         // but RADV gates its PS epilog cache on the EXT feature bit, which is
         // not promoted even though the commands are. A 1.3 device drawing with
@@ -1177,6 +1198,7 @@ impl Gpu {
             },
             dynamic_render_state: extended_dynamic_state,
             dynamic_rendering,
+            store_op_none,
             dynamic_raster,
             host_query_reset,
             timeline_semaphores,
