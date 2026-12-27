@@ -365,7 +365,7 @@ fn present_fences_are_not_awaited_after_unqueued_errors() {
 }
 
 #[test]
-fn suboptimal_present_rebuilds_only_when_extent_differs_from_requested() {
+fn suboptimal_present_rebuilds_only_when_extent_or_see_through_changes() {
     let current = vk::Extent2D {
         width: 1920,
         height: 1080,
@@ -374,14 +374,20 @@ fn suboptimal_present_rebuilds_only_when_extent_differs_from_requested() {
         width: 2560,
         height: 1440,
     };
-    // Repeated VK_SUBOPTIMAL_KHR at an unchanged extent (e.g. Wayland direct
-    // scanout dmabuf feedback) must never trigger a rebuild loop.
+    // Repeated VK_SUBOPTIMAL_KHR at an unchanged extent and alpha mode (e.g.
+    // Wayland direct scanout dmabuf feedback) must never trigger a rebuild loop.
     for _ in 0..16 {
-        assert!(!should_rebuild_on_suboptimal(true, current, current));
+        assert!(!should_rebuild_on_suboptimal(true, current, current, false));
     }
-    assert!(!should_rebuild_on_suboptimal(false, current, current));
-    assert!(!should_rebuild_on_suboptimal(false, current, resized));
-    assert!(should_rebuild_on_suboptimal(true, current, resized));
+    assert!(!should_rebuild_on_suboptimal(
+        false, current, current, false
+    ));
+    assert!(!should_rebuild_on_suboptimal(
+        false, current, resized, false
+    ));
+    assert!(!should_rebuild_on_suboptimal(false, current, current, true));
+    assert!(should_rebuild_on_suboptimal(true, current, resized, false));
+    assert!(should_rebuild_on_suboptimal(true, current, current, true));
 }
 
 #[test]
@@ -13646,6 +13652,159 @@ fn a_transparent_window_is_presented_through_the_corners_pass() {
         }
         flush_if_composed(window);
         assert!(sealed(|swapchain| swapchain.corners.is_some()));
+    }
+
+    SWAPCHAINS
+        .lock()
+        .expect("window swapchains")
+        .as_mut()
+        .and_then(|all| all.remove(&(window as usize)));
+    gpu.destroy_image(source);
+    sdl3::video::destroy_window(window);
+}
+
+#[test]
+fn fullscreen_and_maximized_opaque_windows_skip_see_through_corners_pass() {
+    use sdl3::video::flags::{FULLSCREEN, MAXIMIZED, TRANSPARENT};
+    let caps = vk::SurfaceCapabilitiesKHR {
+        supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE
+            | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        ..Default::default()
+    };
+
+    // Windowed titled CSD window keeps PRE_MULTIPLIED for rounded corners.
+    let windowed = wants_see_through_for_flags(TRANSPARENT, false);
+    assert!(windowed);
+    assert_eq!(
+        composite_alpha(&caps, windowed),
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+    );
+
+    // Fullscreen and maximized opaque windows drop corners and use OPAQUE.
+    for flags in [TRANSPARENT | FULLSCREEN, TRANSPARENT | MAXIMIZED] {
+        let see_through = wants_see_through_for_flags(flags, false);
+        assert!(!see_through);
+        assert_eq!(
+            composite_alpha(&caps, see_through),
+            vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
+    }
+
+    // Explicitly non-opaque guest windows keep PRE_MULTIPLIED even in
+    // fullscreen or maximized mode.
+    for flags in [TRANSPARENT | FULLSCREEN, TRANSPARENT | MAXIMIZED] {
+        let see_through = wants_see_through_for_flags(flags, true);
+        assert!(see_through);
+        assert_eq!(
+            composite_alpha(&caps, see_through),
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+        );
+    }
+
+    // Non-transparent windows always present opaque.
+    assert!(!wants_see_through_for_flags(0, false));
+    assert!(!wants_see_through_for_flags(FULLSCREEN, false));
+}
+
+/// A window created with `TRANSPARENT` for client-side chrome drops the
+/// corners pass and presents opaque when fullscreen, and restores corners on
+/// returning to windowed mode.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Cocoa needs the main thread; use rosemary's Metal guest tests"
+)]
+fn a_fullscreen_transparent_window_skips_the_corners_pass() {
+    if isolate_vulkan_graphical_test("a_fullscreen_transparent_window_skips_the_corners_pass") {
+        return;
+    }
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+        return;
+    }
+    let Ok(adapters) = crate::vulkan::adapters() else {
+        return;
+    };
+    let Some(gpu) = adapters.first().and_then(|adapter| adapter.gpu().ok()) else {
+        return;
+    };
+    let flags = sdl3::video::flags::HIGH_PIXEL_DENSITY | sdl3::video::flags::TRANSPARENT;
+    let Some(window) = sdl3::video::create_window(c"rosemary fullscreen opaque", 320, 240, flags)
+    else {
+        return;
+    };
+    sdl3::video::show_window(window);
+    let id = sdl3::video::window_id(window);
+    let frame_of = |window| {
+        let (width, height) =
+            sdl3::video::window_size_in_pixels(window).expect("a window SDL made");
+        test_full_frame(window, width as u32, height as u32)
+    };
+    let wait_fullscreen = |want: bool| -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            sdl3::pump();
+            sdl3::video::invalidate_presentation_window(id, &[window]);
+            let is_fs = sdl3::video::window_flags(window) & sdl3::video::flags::FULLSCREEN != 0;
+            if is_fs == want {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let inspect = |check: fn(&Swapchain) -> bool| {
+        SWAPCHAINS
+            .lock()
+            .expect("window swapchains")
+            .as_ref()
+            .and_then(|all| all.get(&(window as usize)))
+            .is_some_and(|entry| check(&entry.state.lock().expect("window swapchain")))
+    };
+
+    // Start windowed: PRE_MULTIPLIED + corners when supported by the surface.
+    let frame = frame_of(window);
+    let source = test_render_target(gpu, frame.width, frame.height).expect("a colour image");
+    for _ in 0..4 {
+        assert_eq!(present(gpu, 1, &frame, &source, &[]), Ok(true));
+    }
+    flush_if_composed(window);
+    let had_corners = inspect(|s| s.corners.is_some());
+    assert!(inspect(|s| s.requested_see_through));
+
+    // Enter fullscreen: swapchain must rebuild opaque without corners.
+    assert!(sdl3::video::set_window_fullscreen(window, true));
+    if wait_fullscreen(true) {
+        let fs_frame = frame_of(window);
+        let fs_source =
+            test_render_target(gpu, fs_frame.width, fs_frame.height).expect("a fullscreen image");
+        for _ in 0..4 {
+            assert_eq!(present(gpu, 1, &fs_frame, &fs_source, &[]), Ok(true));
+        }
+        flush_if_composed(window);
+        assert!(
+            inspect(|s| !s.requested_see_through && s.corners.is_none()),
+            "fullscreen opaque window should present without the corners pass"
+        );
+
+        // Return to windowed: corners pass must be restored if surface supports it.
+        assert!(sdl3::video::set_window_fullscreen(window, false));
+        if wait_fullscreen(false) {
+            let back_frame = frame_of(window);
+            for _ in 0..4 {
+                assert_eq!(present(gpu, 1, &back_frame, &source, &[]), Ok(true));
+            }
+            flush_if_composed(window);
+            assert!(inspect(|s| s.requested_see_through));
+            if had_corners {
+                assert!(
+                    inspect(|s| s.corners.is_some()),
+                    "returning from fullscreen should restore the corners pass"
+                );
+            }
+        }
+        gpu.destroy_image(fs_source);
     }
 
     SWAPCHAINS

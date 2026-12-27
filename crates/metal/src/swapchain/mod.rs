@@ -217,6 +217,11 @@ struct Swapchain {
     /// would see a difference on every frame and rebuild the swapchain on
     /// every frame.
     requested: vk::Extent2D,
+    /// Whether the swapchain last requested premultiplied alpha + corners.
+    /// Comparing against the requested value rather than `self.corners.is_some()`
+    /// prevents rebuilding every frame on surfaces that only support opaque
+    /// presentation.
+    requested_see_through: bool,
     /// The event pump never waits for WSI recreation. A window-local
     /// worker consumes the newest requested extent under the presenting lock.
     pending_rebuild: Option<vk::Extent2D>,
@@ -701,7 +706,9 @@ fn resize_worker(window: usize, entry: Arc<WindowSwapchain>) {
             // Consuming it and retiring the image can wait for GPU progress;
             // that recovery belongs on this worker, never in AppKit.
             state.recover_unsubmitted_acquire().and_then(|_| {
-                if state.requested != extent {
+                if state.requested != extent
+                    || state.requested_see_through != wants_see_through(window as sdl3::Window)
+                {
                     state.rebuild(extent)
                 } else {
                     Ok(())
@@ -779,17 +786,19 @@ fn handle_terminal_error(gpu: &'static Gpu, entry: &WindowSwapchain, error: vk::
 ///
 /// Wayland compositors with direct scanout enabled send continuous dmabuf
 /// feedback tranche updates that surface as `VK_SUBOPTIMAL_KHR` even when the
-/// swapchain extent already matches the requested window size. Rebuilding at
-/// an unchanged extent replaces `self.handle`, leaves `composite_dirty` set,
-/// and drives an endless synchronous queue-idle and recreate loop. Ignore
-/// `VK_SUBOPTIMAL_KHR` when `extent == requested`; genuine surface
-/// invalidation reports `VK_ERROR_OUT_OF_DATE_KHR` or updates `requested`.
+/// swapchain extent and alpha mode already match the requested window state.
+/// Rebuilding at an unchanged extent and alpha mode replaces `self.handle`,
+/// leaves `composite_dirty` set, and drives an endless synchronous queue-idle
+/// and recreate loop. Ignore `VK_SUBOPTIMAL_KHR` when `extent == requested`
+/// and `see_through_changed` is false; genuine surface invalidation reports
+/// `VK_ERROR_OUT_OF_DATE_KHR` or updates `requested` / window alpha state.
 fn should_rebuild_on_suboptimal(
     suboptimal: bool,
     extent: vk::Extent2D,
     requested: vk::Extent2D,
+    see_through_changed: bool,
 ) -> bool {
-    suboptimal && extent != requested
+    suboptimal && (extent != requested || see_through_changed)
 }
 
 // Zero extent and out-of-date surfaces need a later retry, not a terminal
@@ -1460,7 +1469,7 @@ fn present_impl(
                     Ok(mut swapchain) => {
                         reset_retry(window);
                         gpu::milestone("window swapchain");
-                        if swapchain.corners.is_none() {
+                        if swapchain.requested_see_through && swapchain.corners.is_none() {
                             appkit::decor::presented_opaque(window as sdl3::Window);
                         }
                         let rate = window_refresh_rate(window as sdl3::Window);
@@ -1596,7 +1605,12 @@ fn present_impl(
     // Defer all potentially unbounded VkQueueWaitIdle/vkWaitForFences calls
     // to the window-local worker, including a previously retired swapchain.
     // No new layer is registered before recreation completes.
-    if swapchain.pending_rebuild.is_some() || swapchain.retired || swapchain.requested != extent {
+    let want_see_through = wants_see_through(frame.window);
+    if swapchain.pending_rebuild.is_some()
+        || swapchain.retired
+        || swapchain.requested != extent
+        || swapchain.requested_see_through != want_see_through
+    {
         swapchain.pending_rebuild = Some(extent);
         ensure_resize_worker(window, &window_swapchain);
         wake_resize_worker(&window_swapchain);
@@ -1895,6 +1909,29 @@ fn compositor_batch_delay(mode: vk::PresentModeKHR, rate: f32) -> Duration {
     } else {
         Duration::from_secs_f32((0.65 / rate).min(0.004))
     }
+}
+
+/// Whether a window's swapchain should request premultiplied alpha and run
+/// the corners pass: only when the SDL window was created transparent AND
+/// either the guest explicitly requested transparency (`NSWindow.isOpaque == NO`)
+/// or the window is neither fullscreen nor maximized (so client-side chrome
+/// rounds its corners).
+///
+/// Fullscreen and maximized opaque windows have square corners, so presenting
+/// them with `VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR` and no corners pass lets
+/// single-layer games copy straight to the swapchain and lets Wayland
+/// compositors allocate opaque (`XRGB`) buffers eligible for direct scanout.
+fn wants_see_through_for_flags(flags: u64, shows_guest_alpha: bool) -> bool {
+    flags & sdl3::video::flags::TRANSPARENT != 0
+        && (shows_guest_alpha
+            || flags & (sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MAXIMIZED) == 0)
+}
+
+fn wants_see_through(window: sdl3::Window) -> bool {
+    let Some(snapshot) = sdl3::video::presentation_window(window) else {
+        return false;
+    };
+    wants_see_through_for_flags(snapshot.flags, appkit::window::shows_guest_alpha(window))
 }
 
 /// Only a full-window opaque drawable with a retained lifetime may bypass
@@ -4635,7 +4672,7 @@ impl Swapchain {
     /// Present the whole layer accumulator once instead of placing one
     /// WSI entry in the display queue for each Metal layer update.
     fn prepare_composite(&mut self, window: sdl3::Window) -> Result<PreparedComposite, String> {
-        if self.retired {
+        if self.retired || self.requested_see_through != wants_see_through(window) {
             self.rebuild(self.requested)?;
         }
         let direct = self.direct.is_some();
@@ -5003,19 +5040,6 @@ impl Swapchain {
             });
         }
         drop(wsi);
-        // Only a window made with room for rounded corners has a surface
-        // that shows alpha; see `appkit::window`.
-        let transparent = snapshot.flags & sdl3::video::flags::TRANSPARENT != 0;
-        let corners = match transparent {
-            true => corners::Corners::new(gpu)
-                .inspect_err(|reason| {
-                    gpu::trace(format!(
-                        "window corners unavailable, presenting opaque: {reason}"
-                    ))
-                })
-                .ok(),
-            false => None,
-        };
         let mut swapchain = Self {
             window: window as usize,
             gpu,
@@ -5024,6 +5048,7 @@ impl Swapchain {
             format: vk::Format::UNDEFINED,
             extent,
             requested: extent,
+            requested_see_through: false,
             pending_rebuild: None,
             retired: false,
             images: Vec::new(),
@@ -5056,7 +5081,7 @@ impl Swapchain {
             restore_busy_cycles_seen: 0,
             #[cfg(test)]
             wsi_publishes: 0,
-            corners,
+            corners: None,
             pool: pool.take(),
             frames: frames.take(),
             frame: 0,
@@ -5134,7 +5159,25 @@ impl Swapchain {
         }
         .map_err(|error| format!("vkGetPhysicalDeviceSurfacePresentModesKHR failed: {error:?}"))?;
         let present_mode = choose_present_mode(&present_modes);
-        let alpha = composite_alpha(&capabilities, self.corners.is_some());
+        let want_see_through = wants_see_through(self.window as sdl3::Window);
+        let supports_pre_multiplied =
+            composite_alpha(&capabilities, true) == vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED;
+        let mut created_corners =
+            if want_see_through && supports_pre_multiplied && self.corners.is_none() {
+                corners::Corners::new(self.gpu)
+                    .inspect_err(|reason| {
+                        gpu::trace(format!(
+                            "window corners unavailable, presenting opaque: {reason}"
+                        ))
+                    })
+                    .ok()
+            } else {
+                None
+            };
+        let has_corners = want_see_through
+            && supports_pre_multiplied
+            && (self.corners.is_some() || created_corners.is_some());
+        let alpha = composite_alpha(&capabilities, has_corners);
 
         // `0xffff_ffff` in either direction is a surface which takes its size
         // from the swapchain rather than the other way round.
@@ -5175,7 +5218,7 @@ impl Swapchain {
             capabilities.max_image_count,
         );
         gpu::trace(format!(
-            "window swapchain: present modes {present_modes:?}, selected {present_mode:?}, images min={} max={} requested={count}",
+            "window swapchain: present modes {present_modes:?}, selected {present_mode:?}, alpha {alpha:?}, corners {has_corners}, images min={} max={} requested={count}",
             capabilities.min_image_count, capabilities.max_image_count
         ));
         let info = vk::SwapchainCreateInfoKHR::default()
@@ -5294,20 +5337,24 @@ impl Swapchain {
 
         drop(wsi);
         // A static Metal layer cannot be redrawn by the host after a
-        // resize. Preserve the window's GPU composite across the replacement.
+        // resize. Preserve the window's GPU composite across the replacement,
+        // unless we are transitioning to direct opaque presentation where the
+        // retained direct layer will be copied straight into the swapchain.
+        let keep_direct = self.direct.is_some() && uses_layer_compositor(present_mode);
         let keep_fifo = uses_layer_compositor(self.present_mode)
             && uses_layer_compositor(present_mode)
-            && self.composite.is_some();
-        let keep_direct = self.direct.is_some() && uses_layer_compositor(present_mode);
+            && self.composite.is_some()
+            && !(keep_direct && !has_corners);
+        let corners_changed = self.corners.is_some() != has_corners;
         let replace_composite = if keep_fifo {
             let old = self.composite.as_ref().expect("existing window snapshot");
             // The corners pass keeps the composite in its own format, never
             // the swapchain's, so compare with what would be made.
-            let description =
-                Self::composite_description(chosen.format, extent, self.corners.is_some());
+            let description = Self::composite_description(chosen.format, extent, has_corners);
             if old.width == extent.width
                 && old.height == extent.height
                 && old.format == description.format
+                && !corners_changed
             {
                 None
             } else {
@@ -5351,6 +5398,7 @@ impl Swapchain {
             unsafe { self.gpu.device.destroy_fence(present.fence, None) };
         }
         self.requested = requested;
+        self.requested_see_through = want_see_through;
         self.acquired_unsubmitted = None;
         self.retired = false;
         self.present_mode = present_mode;
@@ -5367,13 +5415,16 @@ impl Swapchain {
         } else if let Some(replacement) = replace_composite {
             self.composite = Some(replacement);
         }
-        // A surface that cannot show premultiplied alpha is presented
-        // opaque, which the pass would only get wrong.
-        if alpha != vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED {
+        if !has_corners {
             self.corners = None;
+        } else if let Some(corners) = created_corners.take() {
+            self.corners = Some(corners);
         }
         if let Some(corners) = self.corners.as_mut() {
             corners.forget_output();
+        }
+        if want_see_through && self.corners.is_none() {
+            appkit::decor::presented_opaque(self.window as sdl3::Window);
         }
         Ok(())
     }
@@ -5948,9 +5999,17 @@ impl Swapchain {
         }
         match result {
             Ok(suboptimal) => {
-                if should_rebuild_on_suboptimal(suboptimal, self.extent, self.requested) {
+                let see_through_changed =
+                    suboptimal && self.requested_see_through != wants_see_through(frame.window);
+                if should_rebuild_on_suboptimal(
+                    suboptimal,
+                    self.extent,
+                    self.requested,
+                    see_through_changed,
+                ) {
                     // The image still reached the window; the next frame is
-                    // the one that gets a swapchain matching the requested size.
+                    // the one that gets a swapchain matching the requested size
+                    // and alpha mode.
                     self.rebuild(self.requested)?;
                 }
                 Ok(None)
