@@ -263,13 +263,18 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
     crate::swapchain::retire_copied();
     retire_stale(&mut CACHE.0.lock().expect("drawable cache")).release();
     let mut cache = CACHE.0.lock().expect("drawable cache");
+    let mut marked_stale = false;
     for entry in cache
         .iter_mut()
         .filter(|entry| entry.layer == receiver as usize)
     {
         if (entry.width, entry.height, entry.pixel_format) != (width, height, pixel_format) {
             entry.stale = true;
+            marked_stale = true;
         }
+    }
+    if marked_stale {
+        CACHE.1.notify_all();
     }
     let current = cache.iter().position(|entry| {
         !entry.stale
@@ -404,9 +409,13 @@ fn vend<'a>(
             .min();
         if let Some(at) = on_screen {
             let until = deadline.map_or(at, |deadline| at.min(deadline));
-            drop(cache);
-            std::thread::sleep(until.saturating_duration_since(now));
-            cache = pair.0.lock().expect("drawable cache");
+            let wait = until.saturating_duration_since(now);
+            if !wait.is_zero() {
+                // Wait on the cache condvar instead of an uninterruptible sleep
+                // so a ring resize/teardown or another slot becoming ready wakes
+                // `nextDrawable` immediately without waiting out a full refresh.
+                cache = pair.1.wait_timeout(cache, wait).expect("drawable cache").0;
+            }
             if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 return None;
             }
@@ -557,6 +566,9 @@ fn forget_layer(layer: Id) {
         } else {
             index += 1;
         }
+    }
+    if !slots.is_empty() {
+        CACHE.1.notify_all();
     }
     drop(cache);
     SHOWN
@@ -3733,6 +3745,78 @@ mod drawable_pool_tests {
             Some(deadline),
         );
         assert!(vended.is_none());
+    }
+
+    #[test]
+    fn next_drawable_on_screen_wait_wakes_early_when_ring_retires() {
+        let pair = ring_on_screen_until(std::time::Instant::now() + NEVER);
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let guard = pair.0.lock().unwrap();
+            scope.spawn(|| {
+                let mut cache = pair.0.lock().unwrap();
+                cache[0].stale = true;
+                pair.1.notify_all();
+            });
+            let vended = vend(
+                &pair,
+                guard,
+                ring_of_layer_7,
+                &mut Retired::default(),
+                || false,
+                NEVER,
+                None,
+            );
+            assert!(vended.is_none());
+        });
+        assert!(started.elapsed() < NEVER / 2);
+    }
+
+    #[test]
+    fn next_drawable_on_screen_wait_wakes_early_when_another_slot_becomes_ready() {
+        let pair: DrawableCache = (
+            Mutex::new(vec![Cached {
+                layer: 7,
+                width: 1,
+                height: 1,
+                pixel_format: 80,
+                stale: false,
+                slots: vec![
+                    CachedSlot {
+                        drawable: 1,
+                        state: SlotState::Available,
+                        reusable_at: Some(std::time::Instant::now() + NEVER),
+                    },
+                    CachedSlot {
+                        drawable: 2,
+                        state: SlotState::Submitted,
+                        reusable_at: None,
+                    },
+                ],
+                pacing: None,
+            }]),
+            std::sync::Condvar::new(),
+        );
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let guard = pair.0.lock().unwrap();
+            scope.spawn(|| {
+                let mut cache = pair.0.lock().unwrap();
+                cache[0].slots[1].complete();
+                pair.1.notify_all();
+            });
+            let vended = vend(
+                &pair,
+                guard,
+                ring_of_layer_7,
+                &mut Retired::default(),
+                || false,
+                NEVER,
+                None,
+            );
+            assert_eq!(vended.map(|(_, drawable)| drawable), Some(2));
+        });
+        assert!(started.elapsed() < NEVER / 2);
     }
 
     fn ring_of_layer_7(entry: &Cached) -> bool {

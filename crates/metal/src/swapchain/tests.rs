@@ -14791,6 +14791,30 @@ fn an_acquisition_waits_one_refresh_of_its_display() {
     assert_eq!(acquire_wait(60.0).as_micros(), 16666);
 }
 
+#[test]
+fn acquire_timeout_pause_preserves_120hz_jitter_and_backs_off_when_occluded() {
+    let wait_120 = acquire_wait(120.0);
+    // Single transient timeout that waited the full refresh incurs zero extra delay.
+    assert_eq!(
+        acquire_timeout_pause(wait_120, wait_120, 1),
+        Duration::ZERO
+    );
+    // An early NOT_READY on streak 1 still sleeps the remaining refresh interval.
+    assert_eq!(acquire_timeout_pause(wait_120, Duration::ZERO, 1), wait_120);
+    // Sustained timeouts ramp exponentially and cap at 100 ms without overflow.
+    assert_eq!(acquire_timeout_pause(wait_120, wait_120, 2), wait_120);
+    assert_eq!(acquire_timeout_pause(wait_120, wait_120, 3), wait_120 * 2);
+    assert_eq!(acquire_timeout_pause(wait_120, wait_120, 4), wait_120 * 4);
+    assert_eq!(
+        acquire_timeout_pause(wait_120, wait_120, 8),
+        MAX_ACQUIRE_TIMEOUT_BACKOFF
+    );
+    assert_eq!(
+        acquire_timeout_pause(wait_120, wait_120, u32::MAX),
+        MAX_ACQUIRE_TIMEOUT_BACKOFF
+    );
+}
+
 /// Minimize a live FIFO window while its WSI reports no presentable area.
 /// Injected zero extent ensures deterministic behavior across X11/Wayland
 /// compositors, some of which retain the prior dimensions while minimized.

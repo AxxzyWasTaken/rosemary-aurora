@@ -3637,6 +3637,7 @@ fn committed_native_gpu_revisions(
 
 fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
     let mut prepare_failures = 0u32;
+    let mut acquire_timeout_streak = 0u32;
     // Do not request a CPU redraw for an identical rejected producer frame on
     // every unrelated CA transaction. New native revisions can request again.
     let mut refused_revisions = std::collections::HashMap::<usize, (u64, u64)>::new();
@@ -3671,6 +3672,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             }
             #[cfg(test)]
             TEST_COMPOSITOR_IDLE_PARKED.store(window, Ordering::Release);
+            acquire_timeout_streak = 0;
             drop(state);
             if let Some(wait) = snapshot_wait {
                 std::thread::park_timeout(wait);
@@ -4126,7 +4128,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                         return;
                     }
                     gpu::trace(format!("idle direct snapshot failed: {error}"));
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::park_timeout(Duration::from_millis(10));
                 }
             }
             continue;
@@ -4176,7 +4178,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 if recoverable_composite_rebuild_failure(&error) {
                     prepare_failures = 0;
                     drop(_presenting);
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::park_timeout(Duration::from_millis(80));
                     continue;
                 }
                 prepare_failures += 1;
@@ -4188,7 +4190,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                     return;
                 }
                 drop(_presenting);
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::park_timeout(Duration::from_millis(10));
                 continue;
             }
         };
@@ -4228,13 +4230,19 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             // starts with the presentation lock released: a minimized or
             // occluded window can time out indefinitely, and every producer
             // needs that lock. A driver that answered before the wait was up
-            // has the rest of it slept, so the loop does not spin.
+            // has the rest of it slept, so the loop does not spin; sustained
+            // timeouts back off exponentially up to 100 ms so an occluded
+            // 120 Hz Wayland window does not wake 120 times/s while still
+            // waking immediately on expose, resize, or teardown.
+            acquire_timeout_streak = acquire_timeout_streak.saturating_add(1);
             drop(_presenting);
-            if let Some(rest) = wait.checked_sub(asked.elapsed()) {
-                std::thread::park_timeout(rest);
+            let pause = acquire_timeout_pause(wait, asked.elapsed(), acquire_timeout_streak);
+            if !pause.is_zero() {
+                std::thread::park_timeout(pause);
             }
             continue;
         }
+        acquire_timeout_streak = 0;
         let ready = match acquired {
             CompositorAcquire::Ready(frame) => frame,
             CompositorAcquire::TimedOut => unreachable!(),
@@ -4287,7 +4295,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                     prepare_failures = 0;
                     drop(state);
                     drop(_presenting);
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::park_timeout(Duration::from_millis(80));
                     continue;
                 }
                 prepare_failures += 1;
@@ -4301,7 +4309,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 gpu::trace(format!("window composite presentation failed: {error}"));
                 drop(state);
                 drop(_presenting);
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::park_timeout(Duration::from_millis(10));
             }
         }
     }
@@ -6005,6 +6013,26 @@ unsafe fn keep_top_left(
 /// which a presentation engine that scans out at that rate releases one.
 fn acquire_wait(rate: f32) -> Duration {
     Duration::from_secs_f32(1.0 / rate)
+}
+
+/// Cap on the backoff between consecutive acquire timeouts when a compositor
+/// stops releasing swapchain images (occluded or minimized Wayland surface).
+const MAX_ACQUIRE_TIMEOUT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Pause after a `vkAcquireNextImageKHR` timeout: zero extra delay on the
+/// first transient timeout (only sleeping the remainder of `wait` if the
+/// driver answered early), ramping exponentially on sustained timeouts up to
+/// [`MAX_ACQUIRE_TIMEOUT_BACKOFF`].
+fn acquire_timeout_pause(wait: Duration, elapsed: Duration, streak: u32) -> Duration {
+    let rest = wait.saturating_sub(elapsed);
+    if streak <= 1 {
+        return rest;
+    }
+    let shift = (streak - 2).min(6);
+    let backoff = wait
+        .saturating_mul(1u32 << shift)
+        .min(MAX_ACQUIRE_TIMEOUT_BACKOFF);
+    rest.max(backoff)
 }
 
 /// The refresh rate assumed for a display that has not said its own.
