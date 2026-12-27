@@ -14,6 +14,8 @@ use microlift::core::lift_to_function;
 
 use mimalloc::MiMalloc;
 
+#[macro_use]
+mod output;
 mod desktop_cli;
 mod prefix_cli;
 mod server_cli;
