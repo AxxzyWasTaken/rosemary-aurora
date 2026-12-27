@@ -28,7 +28,7 @@ pub mod kind {
     pub const MAGNIFY: u64 = 30;
 }
 
-/// `NSEventPhase` values carried by a pinch gesture.
+/// `NSEventPhase` values carried by gesture and touchpad scroll events.
 pub mod phase {
     pub const BEGAN: u64 = 1 << 0;
     pub const CHANGED: u64 = 1 << 2;
@@ -43,6 +43,7 @@ struct Event {
     location: NSPoint,
     delta: NSPoint,
     precise: bool,
+    inverted: bool,
     magnification: CGFloat,
     phase: u64,
     /// The window the event is in, unretained: an event lives for one dispatch
@@ -122,6 +123,7 @@ reader! {
     scrolling_delta_x -> CGFloat { |e| e.delta.x * e.scrolling_unit() },
     scrolling_delta_y -> CGFloat { |e| e.delta.y * e.scrolling_unit() },
     has_precise_scrolling_deltas -> u8 { |e| e.precise as u8 },
+    is_direction_inverted_from_device -> u8 { |e| e.inverted as u8 },
     magnification -> CGFloat { |e| e.magnification },
     phase -> u64 { |e| e.phase },
     characters -> Id { |e| e.characters },
@@ -245,6 +247,8 @@ pub struct Fields {
     pub delta: NSPoint,
     /// Whether a scroll was a distance rather than a wheel's notches.
     pub precise: bool,
+    /// Whether natural scrolling inverted the scroll deltas on the host.
+    pub inverted: bool,
     pub magnification: CGFloat,
     pub phase: u64,
     pub window: Id,
@@ -275,6 +279,7 @@ pub fn make(fields: Fields) -> Id {
         (*event).location = fields.location;
         (*event).delta = fields.delta;
         (*event).precise = fields.precise;
+        (*event).inverted = fields.inverted;
         (*event).magnification = fields.magnification;
         (*event).phase = fields.phase;
         (*event).window = fields.window;
@@ -355,6 +360,7 @@ pub fn fields_of(event: Id) -> Option<Fields> {
         location: e.location,
         delta: e.delta,
         precise: e.precise,
+        inverted: e.inverted,
         magnification: e.magnification,
         phase: e.phase,
         window: e.window,
@@ -720,7 +726,7 @@ pub(crate) fn install() {
         "phase" => phase, c"Q16@0:8";
         "momentumPhase" => no_phase, c"Q16@0:8";
         "hasPreciseScrollingDeltas" => has_precise_scrolling_deltas, c"c16@0:8";
-        "isDirectionInvertedFromDevice" => no, c"c16@0:8";
+        "isDirectionInvertedFromDevice" => is_direction_inverted_from_device, c"c16@0:8";
         "pressure" => pressure, c"f16@0:8";
         "windowNumber" => window_number, c"q16@0:8";
         // An event number counts *tracking* sequences on a Mac, and nothing
@@ -983,17 +989,37 @@ mod tests {
     }
 
     #[test]
-    fn mouse_wheels_have_no_gesture_phase_or_magnification() {
+    fn scroll_events_report_natural_direction_and_phase() {
         crate::bootstrap();
         let event = make(Fields {
+            kind: kind::SCROLL_WHEEL,
+            precise: true,
+            inverted: true,
+            phase: phase::BEGAN,
+            ..Fields::default()
+        });
+        // SAFETY: an event this test made, with the readers' declared signatures.
+        unsafe {
+            assert_eq!(
+                objc::msg_send!(event, objc::sel::get("isDirectionInvertedFromDevice"); u8),
+                1
+            );
+            assert_eq!(super::phase(event, objc::sel::get("phase")), phase::BEGAN);
+        }
+
+        let plain = make(Fields {
             kind: kind::SCROLL_WHEEL,
             ..Fields::default()
         });
         // SAFETY: an event this test made, with the readers' declared signatures.
         unsafe {
-            assert_eq!(super::phase(event, objc::sel::get("phase")), 0);
             assert_eq!(
-                super::magnification(event, objc::sel::get("magnification")),
+                objc::msg_send!(plain, objc::sel::get("isDirectionInvertedFromDevice"); u8),
+                0
+            );
+            assert_eq!(super::phase(plain, objc::sel::get("phase")), 0);
+            assert_eq!(
+                super::magnification(plain, objc::sel::get("magnification")),
                 0.0
             );
         }

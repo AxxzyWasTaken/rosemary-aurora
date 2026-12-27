@@ -9,11 +9,33 @@
 //! display's default queue, which SDL dispatches while pumping events.
 //!
 //! The same pointers say which surface the pointer is over and where, whether a
-//! scroll came from a wheel (see [`scroll_is_precise`]), and can be warped
-//! through a momentary pointer lock (see [`warp_through_lock`]).
+//! scroll came from a wheel and which gesture phase it is in (see
+//! [`take_scroll_meta`]), and can be warped through a momentary pointer lock
+//! (see [`warp_through_lock`]).
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
+
+/// Where a scroll event sits in a touchpad's gesture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollPhase {
+    /// A wheel notch, or a scroll outside any tracked gesture.
+    #[default]
+    None,
+    Began,
+    Changed,
+    Ended,
+}
+
+/// What Wayland's `wl_pointer` said of one scroll event that SDL drops.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollMeta {
+    /// Whether the scroll came from fingers or another continuous surface
+    /// rather than a wheel's notches.
+    pub precise: bool,
+    pub phase: ScrollPhase,
+}
 
 /// What a pointer did that SDL may not report.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -324,27 +346,83 @@ const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_AXIS_SOURCE_VERSION: u32 = 5;
 const WL_POINTER_AXIS_SOURCE_FINGER: u32 = 1;
 const WL_POINTER_AXIS_SOURCE_CONTINUOUS: u32 = 2;
+const AXIS_VERTICAL: u8 = 1 << 0;
+const AXIS_HORIZONTAL: u8 = 1 << 1;
+const MAX_QUEUED_SCROLLS: usize = 64;
 const BTN_LEFT: u32 = 0x110;
 const PRESSED: u32 = 1;
+
+fn axis_bit(axis: u32) -> u8 {
+    match axis {
+        0 => AXIS_VERTICAL,
+        1 => AXIS_HORIZONTAL,
+        _ => 0,
+    }
+}
 
 /// What a pointer's events up to its next `frame` say of a scroll.
 #[derive(Default)]
 struct ScrollGroup {
     source: Option<u32>,
-    /// Whether there is a distance. The end of a scroll has a source too.
-    scrolls: bool,
+    /// Axes that carried a non-zero scroll distance in this frame.
+    nonzero_axes: u8,
+    /// Axes whose scroll ended in this frame (`wl_pointer.axis_stop`).
+    stopped_axes: u8,
 }
 
 impl ScrollGroup {
-    /// Add an event, which may name the source after the distance. The answer
-    /// is whether the scroll is precise, once there is one.
-    fn note(&mut self, source: Option<u32>, scrolls: bool) -> Option<bool> {
-        self.source = source.or(self.source);
-        self.scrolls |= scrolls;
-        self.scrolls.then_some(matches!(
-            self.source,
-            Some(WL_POINTER_AXIS_SOURCE_FINGER | WL_POINTER_AXIS_SOURCE_CONTINUOUS)
-        ))
+    fn note_axis(&mut self, axis: u32, value: i32) {
+        if value != 0 {
+            self.nonzero_axes |= axis_bit(axis);
+        }
+    }
+
+    fn note_source(&mut self, source: u32) {
+        self.source = Some(source);
+    }
+
+    fn note_stop(&mut self, axis: u32) {
+        self.stopped_axes |= axis_bit(axis);
+    }
+
+    /// Commit one `wl_pointer.frame` against `active_axes`.
+    ///
+    /// Returns the metadata for the scroll event SDL will emit for this frame
+    /// (only when a non-zero axis moved, matching `SDL_SendMouseWheel`), and
+    /// whether a precise scroll gesture ended on this frame.
+    fn finish(&mut self, active_axes: &mut u8) -> (Option<ScrollMeta>, bool) {
+        let group = std::mem::take(self);
+        if group.nonzero_axes != 0 {
+            let precise = matches!(
+                group.source,
+                Some(WL_POINTER_AXIS_SOURCE_FINGER | WL_POINTER_AXIS_SOURCE_CONTINUOUS)
+            );
+            if precise {
+                let was_active = *active_axes != 0;
+                *active_axes = (*active_axes | group.nonzero_axes) & !group.stopped_axes;
+                let phase = match was_active {
+                    true => ScrollPhase::Changed,
+                    false => ScrollPhase::Began,
+                };
+                let ended = *active_axes == 0;
+                (Some(ScrollMeta { precise: true, phase }), ended)
+            } else {
+                *active_axes = 0;
+                (
+                    Some(ScrollMeta {
+                        precise: false,
+                        phase: ScrollPhase::None,
+                    }),
+                    false,
+                )
+            }
+        } else if group.stopped_axes != 0 {
+            let was_active = *active_axes != 0;
+            *active_axes &= !group.stopped_axes;
+            (None, was_active && *active_axes == 0)
+        } else {
+            (None, false)
+        }
     }
 }
 
@@ -353,6 +431,8 @@ struct Pointer {
     seat: usize,
     proxy: usize,
     scroll: ScrollGroup,
+    /// Axes currently inside an active precise (finger/continuous) scroll.
+    active_axes: u8,
 }
 
 #[derive(Default)]
@@ -361,8 +441,12 @@ struct State {
     focus: Vec<(usize, usize, f32, f32)>,
     /// The pointer of each seat which has one.
     pointers: Vec<Pointer>,
-    /// Whether the last scroll was precise.
-    precise: bool,
+    /// Per-event scroll metadata queued 1:1 with SDL's non-zero wheel events.
+    scrolls: VecDeque<ScrollMeta>,
+    /// Fallback metadata when SDL delivers a wheel event with no queued entry.
+    last_scroll: ScrollMeta,
+    /// Whether a precise scroll gesture ended after the last queued scroll.
+    scroll_ended: bool,
     /// The display's `zwp_pointer_constraints_v1`, once bound.
     constraints: usize,
     /// The display's `wl_compositor`, once bound.
@@ -421,13 +505,19 @@ pub fn take_entered() -> Vec<usize> {
     with_state(|state| std::mem::take(&mut state.entered))
 }
 
-/// Whether the last scroll was a distance, from a touchpad or the like, rather
-/// than a wheel's notches. SDL's events do not say.
+/// Metadata for the next Wayland scroll event, in arrival order.
 ///
-/// FIXME (ACCURACY): scrolls of both kinds pumped together all read as the
-/// last one's.
-pub fn scroll_is_precise() -> bool {
-    with_state(|state| state.precise)
+/// Each non-zero `wl_pointer.frame` pushes one entry matching the
+/// `SDL_EVENT_MOUSE_WHEEL` SDL queues for it, so mixed wheel and touchpad
+/// scrolls pumped together keep their own precision and gesture phase.
+pub fn take_scroll_meta() -> ScrollMeta {
+    with_state(|state| state.scrolls.pop_front().unwrap_or(state.last_scroll))
+}
+
+/// Whether a precise scroll gesture ended once every queued scroll from it has
+/// been taken by [`take_scroll_meta`].
+pub fn take_scroll_end() -> bool {
+    with_state(|state| state.scrolls.is_empty() && std::mem::replace(&mut state.scroll_ended, false))
 }
 
 /// Where a pointer is on `surface`, surface-local, or `None` when none is
@@ -889,6 +979,7 @@ unsafe extern "C" fn capabilities(_data: *mut c_void, seat: *mut c_void, capabil
                     seat: seat as usize,
                     proxy: pointer as usize,
                     scroll: ScrollGroup::default(),
+                    active_axes: 0,
                 })
             });
         }
@@ -944,6 +1035,19 @@ unsafe extern "C" fn leave(
     _surface: *mut c_void,
 ) {
     set_focus(pointer, 0, 0.0, 0.0);
+    with_state(|state| {
+        if let Some(known) = state
+            .pointers
+            .iter_mut()
+            .find(|known| known.proxy == pointer as usize)
+        {
+            known.scroll = ScrollGroup::default();
+            if known.active_axes != 0 {
+                known.active_axes = 0;
+                state.scroll_ended = true;
+            }
+        }
+    });
 }
 
 unsafe extern "C" fn motion(_data: *mut c_void, pointer: *mut c_void, _time: u32, x: i32, y: i32) {
@@ -985,14 +1089,40 @@ unsafe extern "C" fn button(
     });
 }
 
-/// `event` on the scroll `pointer` is receiving.
-fn scroll_event(pointer: *mut c_void, event: impl FnOnce(&mut ScrollGroup) -> Option<bool>) {
-    with_state(|state| {
-        let mut pointers = state.pointers.iter_mut();
-        let group = pointers.find(|known| known.proxy == pointer as usize);
-        if let Some(precise) = group.and_then(|known| event(&mut known.scroll)) {
-            state.precise = precise;
+fn push_scroll_frame(state: &mut State, meta: Option<ScrollMeta>, ended: bool) {
+    if let Some(meta) = meta {
+        if state.scrolls.len() >= MAX_QUEUED_SCROLLS {
+            state.scrolls.pop_front();
         }
+        state.scrolls.push_back(meta);
+        state.last_scroll = ScrollMeta {
+            precise: meta.precise,
+            phase: match meta.precise {
+                true => ScrollPhase::Changed,
+                false => ScrollPhase::None,
+            },
+        };
+        state.scroll_ended = ended;
+    } else if ended {
+        state.scroll_ended = true;
+    }
+}
+
+/// Update the scroll state for `pointer`.
+fn with_pointer(pointer: *mut c_void, f: impl FnOnce(&mut Pointer, &mut State)) {
+    with_state(|state| {
+        let Some(index) = state
+            .pointers
+            .iter()
+            .position(|known| known.proxy == pointer as usize)
+        else {
+            return;
+        };
+        let mut known = state.pointers.swap_remove(index);
+        f(&mut known, state);
+        state.pointers.push(known);
+        let last = state.pointers.len() - 1;
+        state.pointers.swap(index, last);
     });
 }
 
@@ -1000,24 +1130,26 @@ unsafe extern "C" fn axis(
     _data: *mut c_void,
     pointer: *mut c_void,
     _time: u32,
-    _axis: u32,
-    _value: i32,
+    axis: u32,
+    value: i32,
 ) {
-    scroll_event(pointer, |group| group.note(None, true));
+    with_pointer(pointer, |known, _| known.scroll.note_axis(axis, value));
 }
 
 unsafe extern "C" fn frame(_data: *mut c_void, pointer: *mut c_void) {
-    scroll_event(pointer, |group| {
-        *group = ScrollGroup::default();
-        None
+    with_pointer(pointer, |known, state| {
+        let (meta, ended) = known.scroll.finish(&mut known.active_axes);
+        push_scroll_frame(state, meta, ended);
     });
 }
 
 unsafe extern "C" fn axis_source(_data: *mut c_void, pointer: *mut c_void, source: u32) {
-    scroll_event(pointer, |group| group.note(Some(source), false));
+    with_pointer(pointer, |known, _| known.scroll.note_source(source));
 }
 
-unsafe extern "C" fn axis_stop(_data: *mut c_void, _pointer: *mut c_void, _time: u32, _axis: u32) {}
+unsafe extern "C" fn axis_stop(_data: *mut c_void, pointer: *mut c_void, _time: u32, axis: u32) {
+    with_pointer(pointer, |known, _| known.scroll.note_stop(axis));
+}
 
 unsafe extern "C" fn axis_discrete(
     _data: *mut c_void,
@@ -1192,23 +1324,167 @@ mod tests {
 
     #[test]
     fn a_scroll_is_precise_when_its_own_group_names_fingers() {
-        const WHEEL: Option<u32> = Some(0);
-        const FINGER: Option<u32> = Some(WL_POINTER_AXIS_SOURCE_FINGER);
-        const CONTINUOUS: Option<u32> = Some(WL_POINTER_AXIS_SOURCE_CONTINUOUS);
-        const SCROLL: (Option<u32>, bool) = (None, true);
-        let precise = |events: &[(Option<u32>, bool)]| {
-            let mut group = ScrollGroup::default();
-            events
-                .iter()
-                .filter_map(|&(source, scrolls)| group.note(source, scrolls))
-                .last()
-        };
-        assert_eq!(precise(&[(FINGER, false), SCROLL]), Some(true));
-        assert_eq!(precise(&[(WHEEL, false), SCROLL]), Some(false));
-        let named_after = [SCROLL, (CONTINUOUS, false)];
-        assert_eq!(precise(&named_after), Some(true));
-        assert_eq!(precise(&[SCROLL]), Some(false), "no source need be named");
-        assert_eq!(precise(&[(FINGER, false)]), None, "a scroll's end");
+        const WHEEL: u32 = 0;
+        const FINGER: u32 = WL_POINTER_AXIS_SOURCE_FINGER;
+        const CONTINUOUS: u32 = WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+
+        let mut active = 0u8;
+        let mut group = ScrollGroup::default();
+        group.note_source(FINGER);
+        group.note_axis(0, -256);
+        assert_eq!(
+            group.finish(&mut active),
+            (
+                Some(ScrollMeta {
+                    precise: true,
+                    phase: ScrollPhase::Began,
+                }),
+                false
+            )
+        );
+
+        group.note_axis(0, -256);
+        group.note_source(CONTINUOUS);
+        assert_eq!(
+            group.finish(&mut active),
+            (
+                Some(ScrollMeta {
+                    precise: true,
+                    phase: ScrollPhase::Changed,
+                }),
+                false
+            )
+        );
+
+        // Zero-distance axis + stop emits no scroll metadata, only the gesture end.
+        group.note_source(FINGER);
+        group.note_axis(0, 0);
+        group.note_stop(0);
+        assert_eq!(group.finish(&mut active), (None, true));
+        assert_eq!(active, 0);
+
+        // A wheel frame has no precision or phase.
+        group.note_source(WHEEL);
+        group.note_axis(0, 2560);
+        assert_eq!(
+            group.finish(&mut active),
+            (
+                Some(ScrollMeta {
+                    precise: false,
+                    phase: ScrollPhase::None,
+                }),
+                false
+            )
+        );
+
+        // No source named defaults to non-precise wheel.
+        group.note_axis(0, 2560);
+        assert_eq!(
+            group.finish(&mut active),
+            (
+                Some(ScrollMeta {
+                    precise: false,
+                    phase: ScrollPhase::None,
+                }),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn diagonal_scroll_only_ends_once_every_active_axis_stops() {
+        let mut active = 0u8;
+        let mut group = ScrollGroup::default();
+        group.note_source(WL_POINTER_AXIS_SOURCE_FINGER);
+        group.note_axis(0, -256);
+        group.note_axis(1, 128);
+        assert_eq!(
+            group.finish(&mut active),
+            (
+                Some(ScrollMeta {
+                    precise: true,
+                    phase: ScrollPhase::Began,
+                }),
+                false
+            )
+        );
+
+        // Horizontal axis stops while vertical continues: still active.
+        group.note_source(WL_POINTER_AXIS_SOURCE_FINGER);
+        group.note_axis(0, -256);
+        group.note_stop(1);
+        assert_eq!(
+            group.finish(&mut active),
+            (
+                Some(ScrollMeta {
+                    precise: true,
+                    phase: ScrollPhase::Changed,
+                }),
+                false
+            )
+        );
+
+        // Now vertical stops too: gesture ends.
+        group.note_source(WL_POINTER_AXIS_SOURCE_FINGER);
+        group.note_stop(0);
+        assert_eq!(group.finish(&mut active), (None, true));
+
+        // Next touch starts a fresh Began phase.
+        group.note_source(WL_POINTER_AXIS_SOURCE_FINGER);
+        group.note_axis(0, 256);
+        assert_eq!(
+            group.finish(&mut active),
+            (
+                Some(ScrollMeta {
+                    precise: true,
+                    phase: ScrollPhase::Began,
+                }),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn queued_scrolls_keep_per_event_precision_and_end_after_drain() {
+        let mut state = State::default();
+        let mut active = 0u8;
+        let mut group = ScrollGroup::default();
+
+        group.note_source(0);
+        group.note_axis(0, 2560);
+        let (meta, ended) = group.finish(&mut active);
+        push_scroll_frame(&mut state, meta, ended);
+
+        group.note_source(WL_POINTER_AXIS_SOURCE_FINGER);
+        group.note_axis(0, -256);
+        let (meta, ended) = group.finish(&mut active);
+        push_scroll_frame(&mut state, meta, ended);
+
+        group.note_source(WL_POINTER_AXIS_SOURCE_FINGER);
+        group.note_stop(0);
+        let (meta, ended) = group.finish(&mut active);
+        push_scroll_frame(&mut state, meta, ended);
+
+        assert_eq!(
+            state.scrolls.pop_front(),
+            Some(ScrollMeta {
+                precise: false,
+                phase: ScrollPhase::None,
+            })
+        );
+        assert!(
+            !state.scrolls.is_empty(),
+            "gesture end waits until queued scrolls are consumed"
+        );
+        assert_eq!(
+            state.scrolls.pop_front(),
+            Some(ScrollMeta {
+                precise: true,
+                phase: ScrollPhase::Began,
+            })
+        );
+        assert!(state.scrolls.is_empty());
+        assert!(state.scroll_ended);
     }
 
     #[test]

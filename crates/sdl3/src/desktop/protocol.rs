@@ -12,10 +12,10 @@ use server::codec::{Decoder, Encoder, Malformed, Wire};
 
 use super::scene::WindowId;
 use crate::Rect;
-use crate::video::{Event, HitTestResult, PinchPhase};
+use crate::video::{Event, HitTestResult, PinchPhase, ScrollPhase};
 
 /// Both ends are this crate; a host of another build is refused.
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 /// `Wire` for an enum of struct-like and unit variants, each under its tag.
 macro_rules! wire_enum {
@@ -465,6 +465,13 @@ wire_enum!(PinchPhase {
     2 => Ended,
 });
 
+wire_enum!(ScrollPhase {
+    0 => None,
+    1 => Began,
+    2 => Changed,
+    3 => Ended,
+});
+
 /// `Event::Other` is SDL's own business and never crosses.
 const EVENT_OTHER: u8 = u8::MAX;
 
@@ -572,8 +579,16 @@ impl Wire for Event {
                 x,
                 y,
                 precise,
+                inverted,
+                phase,
             } => {
-                out.put(&16u8).put(window).put(x).put(y).put(precise);
+                out.put(&16u8)
+                    .put(window)
+                    .put(x)
+                    .put(y)
+                    .put(precise)
+                    .put(inverted)
+                    .put(phase);
             }
             Event::Pinch {
                 window,
@@ -667,6 +682,8 @@ impl Wire for Event {
                 x: input.take()?,
                 y: input.take()?,
                 precise: input.take()?,
+                inverted: input.take()?,
+                phase: input.take()?,
             },
             17 => Event::Pinch {
                 window: input.take()?,
@@ -845,6 +862,8 @@ mod tests {
                 x: -0.5,
                 y: 1.25,
                 precise: true,
+                inverted: true,
+                phase: ScrollPhase::Began,
             },
             Event::Pinch {
                 window: 1,

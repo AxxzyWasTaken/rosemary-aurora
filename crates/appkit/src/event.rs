@@ -727,8 +727,6 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if take_warp_echo(x, y) {
                 return;
             }
-            // The first real motion after a warp is the one that reports it.
-            let warped = take_warp_delta();
             crate::screen::note_recentring_motion();
             // Ending puts the physical cursor where the guest's pointer is,
             // so that is where this motion is reported; while it lasts, SDL's
@@ -778,18 +776,6 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // pointer on every move rather than only when a rectangle changes.
             crate::cursor::apply();
             crate::cursor::update_tracking(object_for(id), held.is_some());
-            let fields = |window, location| Fields {
-                kind: crate::button::dragged_kind(held),
-                modifiers: current_modifiers(),
-                location,
-                delta: NSPoint {
-                    x: dx as f64 + warped.0,
-                    y: dy as f64 + warped.1,
-                },
-                button: held.map_or(0, crate::button::number),
-                window,
-                ..Fields::default()
-            };
             // One move is one event through the monitors and the application,
             // however many tracking areas then hand it to their owners.
             let areas = match held {
@@ -807,6 +793,21 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 }
                 return;
             }
+            // The first delivered motion after a warp is the one that reports
+            // it; dropped moves above must not silently consume the jump.
+            let warped = take_warp_delta();
+            let fields = |window, location| Fields {
+                kind: crate::button::dragged_kind(held),
+                modifiers: current_modifiers(),
+                location,
+                delta: NSPoint {
+                    x: dx as f64 + warped.0,
+                    y: dy as f64 + warped.1,
+                },
+                button: held.map_or(0, crate::button::number),
+                window,
+                ..Fields::default()
+            };
             send(id, Some((x, y)), fields);
         }
         Event::MouseButton {
@@ -878,21 +879,33 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             x,
             y,
             precise,
+            inverted,
+            phase,
         } => {
+            use sdl3::video::ScrollPhase;
             let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
             if !mouse_inside_logical_window(id, at.0, at.1) {
                 return;
             }
+            let scale = scroll_scale();
+            let phase = match phase {
+                ScrollPhase::None => 0,
+                ScrollPhase::Began => nsevent::phase::BEGAN,
+                ScrollPhase::Changed => nsevent::phase::CHANGED,
+                ScrollPhase::Ended => nsevent::phase::ENDED,
+            };
             send(id, Some(at), |window, location| Fields {
                 kind: kind::SCROLL_WHEEL,
                 modifiers: current_modifiers(),
                 location,
                 // SDL's are positive to the right, AppKit's to the left.
                 delta: NSPoint {
-                    x: -f64::from(x),
-                    y: f64::from(y),
+                    x: -f64::from(x) * scale,
+                    y: f64::from(y) * scale,
                 },
                 precise,
+                inverted,
+                phase,
                 window,
                 ..Fields::default()
             });
@@ -1778,6 +1791,31 @@ fn take_warp_echo(x: f32, y: f32) -> bool {
     hit
 }
 
+/// `ROSEMARY_SCROLL_SCALE=<factor>`: multiply scroll wheel and touchpad scroll
+/// deltas by a finite non-zero factor (negative values invert scroll direction).
+pub const SCROLL_SCALE_ENV: &str = "ROSEMARY_SCROLL_SCALE";
+
+fn parse_scroll_scale(value: Option<&str>) -> f64 {
+    let Some(value) = value else {
+        return 1.0;
+    };
+    match value.trim().parse::<f64>() {
+        Ok(scale) if scale.is_finite() && scale != 0.0 => scale,
+        _ => {
+            eprintln!("rosemary: invalid {SCROLL_SCALE_ENV} {value:?} - ignoring.");
+            1.0
+        }
+    }
+}
+
+fn scroll_scale() -> f64 {
+    static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let value = std::env::var(SCROLL_SCALE_ENV).ok();
+        parse_scroll_scale(value.as_deref())
+    })
+}
+
 /// How far guest warps have moved the cursor since the last motion event.
 ///
 /// A warp posts no event, but the window server folds its jump into the next
@@ -2456,28 +2494,46 @@ mod tests {
         if !sdl3::isolated::run_here_with_dummy_video() {
             return;
         }
-        use sdl3::video::Event;
-        static SEEN: std::sync::Mutex<Vec<(NSPoint, bool)>> = std::sync::Mutex::new(Vec::new());
+        use sdl3::video::{Event, ScrollPhase};
+        static SEEN: std::sync::Mutex<Vec<(NSPoint, bool, bool, u64)>> =
+            std::sync::Mutex::new(Vec::new());
         unsafe extern "C" fn record(_receiver: Id, _sel: objc::sel::Sel, event: Id) {
             let fields = nsevent::fields_of(event).unwrap();
-            SEEN.lock().unwrap().push((fields.delta, fields.precise));
+            SEEN.lock().unwrap().push((
+                fields.delta,
+                fields.precise,
+                fields.inverted,
+                fields.phase,
+            ));
         }
         let (object, parent, child) = window_under_pointer("scrollWheel:", record);
         // SAFETY: the SDL window belongs to the window made above.
         let id = sdl3::video::window_id(unsafe { window::sdl_window(object) });
-        for (x, y, precise) in [(1.0, 2.0, false), (-0.5, -0.25, true)] {
+        for (x, y, precise, inverted, phase) in [
+            (1.0, 2.0, false, false, ScrollPhase::None),
+            (-0.5, -0.25, true, true, ScrollPhase::Began),
+            (0.0, 0.0, true, true, ScrollPhase::Ended),
+        ] {
             deliver(Event::MouseWheel {
                 window: id,
                 x,
                 y,
                 precise,
+                inverted,
+                phase,
             });
         }
         assert_eq!(
             *SEEN.lock().unwrap(),
             [
-                (NSPoint { x: -1.0, y: 2.0 }, false),
-                (NSPoint { x: 0.5, y: -0.25 }, true),
+                (NSPoint { x: -1.0, y: 2.0 }, false, false, 0),
+                (
+                    NSPoint { x: 0.5, y: -0.25 },
+                    true,
+                    true,
+                    nsevent::phase::BEGAN
+                ),
+                (NSPoint { x: 0.0, y: 0.0 }, true, true, nsevent::phase::ENDED),
             ]
         );
         objc::arc::release(child);
@@ -2669,12 +2725,56 @@ mod tests {
     }
 
     #[test]
+    fn scroll_scale_accepts_finite_nonzero_factors_and_falls_back_to_one() {
+        assert_eq!(parse_scroll_scale(None), 1.0);
+        assert_eq!(parse_scroll_scale(Some("0.5")), 0.5);
+        assert_eq!(parse_scroll_scale(Some(" -2.25 ")), -2.25);
+        for invalid in ["0", "-0.0", "NaN", "inf", "abc", ""] {
+            assert_eq!(parse_scroll_scale(Some(invalid)), 1.0, "{invalid}");
+        }
+    }
+
+    #[test]
     fn warps_add_up_until_a_motion_event_takes_them() {
         take_warp_delta();
         note_warp_delta(120.0, -80.0);
         note_warp_delta(-20.0, 5.0);
         assert_eq!(take_warp_delta(), (100.0, -75.0));
         assert_eq!(take_warp_delta(), (0.0, 0.0));
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn dropped_motion_does_not_consume_pending_warp_delta() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        use sdl3::video::Event;
+        let (object, parent, child) = window_under_pointer("scrollWheel:", {
+            unsafe extern "C" fn noop(_receiver: Id, _sel: objc::sel::Sel, _event: Id) {}
+            noop
+        });
+        // SAFETY: the SDL window belongs to the window made above.
+        let id = sdl3::video::window_id(unsafe { window::sdl_window(object) });
+        take_warp_delta();
+        note_warp_delta(42.0, -18.0);
+        // Window does not accept `-mouseMoved:` and no tracking area is active,
+        // so this motion is dropped and must leave `WARP_DELTA` intact.
+        deliver(Event::MouseMotion {
+            window: id,
+            x: 10.0,
+            y: 10.0,
+            dx: 1.0,
+            dy: 2.0,
+            buttons: 0,
+        });
+        assert_eq!(take_warp_delta(), (42.0, -18.0));
+        objc::arc::release(child);
+        objc::arc::release(parent);
+        objc::arc::release(object);
     }
 
     /// Every name this crate publishes has a delegate method, so a notification

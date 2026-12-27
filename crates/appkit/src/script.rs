@@ -392,6 +392,8 @@ fn perform(action: &Action) {
             x: *dx,
             y: *dy,
             precise: false,
+            inverted: false,
+            phase: sdl3::video::ScrollPhase::None,
         }),
         Action::Key {
             scancode,

@@ -1155,13 +1155,22 @@ impl Host {
                         .button(button, down, clicks, HitTestResult::Normal),
                 }
             }
-            Event::MouseWheel { x, y, precise, .. } => {
+            Event::MouseWheel {
+                x,
+                y,
+                precise,
+                inverted,
+                phase,
+                ..
+            } => {
                 if let Some(window) = self.scene.pointer_window() {
                     self.scene.push(Event::MouseWheel {
                         window,
                         x,
                         y,
                         precise,
+                        inverted,
+                        phase,
                     });
                 }
             }

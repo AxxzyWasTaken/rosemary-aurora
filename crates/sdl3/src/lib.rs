@@ -2111,10 +2111,16 @@ pub mod video {
         // `SDL_MouseWheelEvent` grew `integer_x`/`integer_y` in 3.2.12, which is
         // why this one is shorter than SDL's: the head is what is read.
         assert!(std::mem::offset_of!(MouseWheelEvent, y) == 0x1c);
+        assert!(std::mem::offset_of!(MouseWheelEvent, direction) == 0x20);
         assert!(std::mem::offset_of!(PinchFingerEvent, scale) == 0x10);
         assert!(std::mem::offset_of!(PinchFingerEvent, window) == 0x14);
         assert!(size_of::<PinchFingerEvent>() == 0x18);
     };
+
+    /// `SDL_MOUSEWHEEL_FLIPPED`: host natural scrolling inverted the deltas.
+    const MOUSEWHEEL_FLIPPED: u32 = 1;
+
+    pub use crate::wayland::ScrollPhase;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum PinchPhase {
@@ -2224,6 +2230,10 @@ pub mod video {
             /// Whether the lines are [`POINTS_PER_LINE`] of a distance rather
             /// than a wheel's notches.
             precise: bool,
+            /// Whether the host flipped the scroll direction for natural scrolling.
+            inverted: bool,
+            /// Where a precise scroll sits in a touchpad's gesture.
+            phase: ScrollPhase,
         },
         Pinch {
             window: u32,
@@ -2300,10 +2310,60 @@ pub mod video {
     /// all of a second presenting, and input must not wait for a gap.
     const READ_WAITS_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 
+    fn parse_flag(value: Option<&str>, default: bool) -> bool {
+        let Some(value) = value else {
+            return default;
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => false,
+            "1" | "true" | "on" | "yes" => true,
+            _ => default,
+        }
+    }
+
+    /// `ROSEMARY_PRECISE_SCROLL=0` reports touchpad scrolls as wheel notches
+    /// (`hasPreciseScrollingDeltas = NO`, no gesture phase), matching games
+    /// that expect wheel zoom rather than macOS trackpad gesture mode.
+    fn precise_scroll_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let value = std::env::var("ROSEMARY_PRECISE_SCROLL").ok();
+            parse_flag(value.as_deref(), true)
+        })
+    }
+
+    /// `ROSEMARY_PINCH_GESTURES=0` suppresses touchpad pinch-to-zoom events so
+    /// accidental finger spread during two-finger scrolling does not fight zoom.
+    fn pinch_gestures_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let value = std::env::var("ROSEMARY_PINCH_GESTURES").ok();
+            parse_flag(value.as_deref(), true)
+        })
+    }
+
     thread_local! {
         static LAST_READ: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
         /// Whether the queue was filled since [`poll`] last found it empty.
         static FILLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Window and natural-scroll flag of the last active precise scroll,
+        /// used to emit `ScrollPhase::Ended` when Wayland reports `axis_stop`.
+        static LAST_PRECISE_SCROLL: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn take_wayland_scroll_end() -> Option<Event> {
+        if !host_is_wayland() || !crate::wayland::take_scroll_end() {
+            return None;
+        }
+        let (window, inverted) = LAST_PRECISE_SCROLL.take()?;
+        precise_scroll_enabled().then_some(Event::MouseWheel {
+            window,
+            x: 0.0,
+            y: 0.0,
+            precise: true,
+            inverted,
+            phase: ScrollPhase::Ended,
+        })
     }
 
     /// Have SDL queue what the window system sent, answering whether it did.
@@ -2355,6 +2415,12 @@ pub mod video {
                 // An event about the desktop's host window is read back above
                 // as the events it made for the windows on it.
                 if let Some(event) = crate::desktop::route(translate(&raw)) {
+                    return Some(event);
+                }
+                continue;
+            }
+            if let Some(event) = take_wayland_scroll_end() {
+                if let Some(event) = crate::desktop::route(event) {
                     return Some(event);
                 }
                 continue;
@@ -2596,16 +2662,36 @@ pub mod video {
                 }
                 event_type::MOUSE_WHEEL => {
                     let e: MouseWheelEvent = decode(&raw);
+                    let inverted = e.direction == MOUSEWHEEL_FLIPPED;
+                    // FIXME (ACCURACY): only Wayland tells the two apart,
+                    // so a touchpad scrolls as a wheel elsewhere.
+                    let meta = match host_is_wayland() {
+                        true => crate::wayland::take_scroll_meta(),
+                        false => crate::wayland::ScrollMeta::default(),
+                    };
+                    let (precise, phase) = match precise_scroll_enabled() && meta.precise {
+                        true => {
+                            LAST_PRECISE_SCROLL.set(Some((e.window, inverted)));
+                            (true, meta.phase)
+                        }
+                        false => {
+                            LAST_PRECISE_SCROLL.set(None);
+                            (false, ScrollPhase::None)
+                        }
+                    };
                     Event::MouseWheel {
                         window: e.window,
                         x: e.x,
                         y: e.y,
-                        // FIXME (ACCURACY): only Wayland tells the two apart,
-                        // so a touchpad scrolls as a wheel elsewhere.
-                        precise: host_is_wayland() && crate::wayland::scroll_is_precise(),
+                        precise,
+                        inverted,
+                        phase,
                     }
                 }
                 event_type::PINCH_BEGIN | event_type::PINCH_UPDATE | event_type::PINCH_END => {
+                    if !pinch_gestures_enabled() {
+                        return Event::Other(tag);
+                    }
                     let e: PinchFingerEvent = decode(&raw);
                     let phase = match tag {
                         event_type::PINCH_BEGIN => PinchPhase::Began,
@@ -2712,6 +2798,49 @@ pub mod video {
             presenting.wait();
             assert!(fill_queue(pump), "overdue, so it waits the present out");
         });
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn flag_env_parsing_respects_defaults_and_boolean_words() {
+        assert!(parse_flag(None, true));
+        assert!(!parse_flag(None, false));
+        for off in ["0", "false", "OFF", " no "] {
+            assert!(!parse_flag(Some(off), true));
+        }
+        for on in ["1", "true", "ON", " yes "] {
+            assert!(parse_flag(Some(on), false));
+        }
+        assert!(parse_flag(Some("bogus"), true));
+        assert!(!parse_flag(Some("bogus"), false));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn wheel_events_decode_natural_direction_flag() {
+        if !crate::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        assert!(init_video());
+        for (direction, inverted) in [(0u32, false), (MOUSEWHEEL_FLIPPED, true)] {
+            let mut raw = super::Event::default();
+            raw.bytes[0..4].copy_from_slice(&event_type::MOUSE_WHEEL.to_ne_bytes());
+            raw.bytes[16..20].copy_from_slice(&7_u32.to_ne_bytes());
+            raw.bytes[24..28].copy_from_slice(&(-0.5_f32).to_ne_bytes());
+            raw.bytes[28..32].copy_from_slice(&1.25_f32.to_ne_bytes());
+            raw.bytes[32..36].copy_from_slice(&direction.to_ne_bytes());
+            assert_eq!(
+                translate(&raw),
+                Event::MouseWheel {
+                    window: 7,
+                    x: -0.5,
+                    y: 1.25,
+                    precise: false,
+                    inverted,
+                    phase: ScrollPhase::None,
+                }
+            );
+        }
     }
 
     #[cfg(test)]
