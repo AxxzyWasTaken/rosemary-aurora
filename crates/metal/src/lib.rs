@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+mod accel;
 mod argument;
 mod capture;
 mod compile;
@@ -76,10 +77,11 @@ struct Library {
     device: Id,
 }
 
-struct Function {
+pub(crate) struct Function {
     library: Id,
-    name: String,
-    stage: metal_translate::ir::Stage,
+    pub(crate) name: String,
+    label: Id,
+    pub(crate) stage: metal_translate::ir::Stage,
     base_entry: Option<usize>,
     /// Only the library constants this entry point uses.
     constants: Vec<metal_translate::FunctionConstantInfo>,
@@ -222,7 +224,15 @@ pub fn bootstrap() {
             "argumentBuffersTier" => argument_buffers_tier, c"Q16@0:8";
             "supportsShaderBarycentricCoordinates" => no, c"B16@0:8";
             "areBarycentricCoordsSupported" => no, c"B16@0:8";
-            "supportsRaytracing" => no, c"B16@0:8";
+            "supportsRaytracing" => supports_raytracing, c"B16@0:8";
+            "accelerationStructureSizesWithDescriptor:"
+                => accel::device_acceleration_structure_sizes,
+                c"{MTLAccelerationStructureSizes=QQQ}24@0:8@16";
+            "newAccelerationStructureWithSize:" => accel::device_new_acceleration_structure,
+                c"@24@0:8Q16";
+            "newAccelerationStructureWithDescriptor:"
+                => accel::device_new_acceleration_structure_with_descriptor,
+                c"@24@0:8@16";
             "supportsFunctionPointers" => no, c"B16@0:8";
             "supportsDynamicLibraries" => no, c"B16@0:8";
             "supports32BitFloatFiltering" => yes, c"B16@0:8";
@@ -332,7 +342,8 @@ pub fn bootstrap() {
             "patchControlPointCount" => zero, c"q16@0:8";
             "functionConstantsDictionary" => function_constants_dictionary, c"@16@0:8";
             "device" => function_device, c"@16@0:8";
-            "setLabel:" => no_op, c"v24@0:8@16";
+            "label" => function_label, c"@16@0:8";
+            "setLabel:" => function_set_label, c"v24@0:8@16";
         });
         methods!(constant_values_class, {
             "init" => constant_values_init, c"@16@0:8";
@@ -346,6 +357,7 @@ pub fn bootstrap() {
 
         argument::install();
         resource::install();
+        accel::install();
         encoder::install();
         pipeline::install();
         present::install();
@@ -359,12 +371,6 @@ pub fn bootstrap() {
 
 unsafe extern "C" fn stub_init(receiver: Id, _sel: Sel) -> Id {
     receiver
-}
-
-unsafe extern "C" fn new_linked_functions(_class: Id, _sel: Sel) -> Id {
-    let object = object::make(c"MTLLinkedFunctions", ());
-    // SAFETY: a fresh object this call owns.
-    unsafe { corefoundation::api::CFAutorelease(object as CFTypeRef) as Id }
 }
 
 unsafe extern "C" fn shared_capture_manager(_class: Id, _sel: Sel) -> Id {
@@ -417,22 +423,6 @@ fn install_stubs() {
         "setLabel:" => no_op, c"v24@0:8@16";
     });
 
-    let linked_functions = object::register::<()>(c"MTLLinkedFunctions");
-    methods!(linked_functions.metaclass(), {
-        "linkedFunctions" => new_linked_functions, c"@16@0:8";
-    });
-    methods!(linked_functions, {
-        "init" => stub_init, c"@16@0:8";
-        "functions" => nil, c"@16@0:8";
-        "binaryFunctions" => nil, c"@16@0:8";
-        "groups" => nil, c"@16@0:8";
-        "privateFunctions" => nil, c"@16@0:8";
-        "setFunctions:" => no_op, c"v24@0:8@16";
-        "setBinaryFunctions:" => no_op, c"v24@0:8@16";
-        "setGroups:" => no_op, c"v24@0:8@16";
-        "setPrivateFunctions:" => no_op, c"v24@0:8@16";
-    });
-
     let capture_manager = object::register::<()>(c"MTLCaptureManager");
     methods!(capture_manager.metaclass(), {
         "sharedCaptureManager" => shared_capture_manager, c"@16@0:8";
@@ -461,7 +451,7 @@ fn install_stubs() {
 /// Every Metal object and descriptor answers `-label` and `-setLabel:`. A
 /// label is a debugging aid nothing here displays, so it is not kept.
 fn install_labels() {
-    let names: [&std::ffi::CStr; 29] = [
+    let names: [&std::ffi::CStr; 28] = [
         c"RosemaryMTLFence",
         c"RosemaryMTLEvent",
         c"RosemaryMTLSharedEvent",
@@ -484,7 +474,6 @@ fn install_labels() {
         c"RosemaryMTLComputePipelineState",
         c"RosemaryMTLDepthStencilState",
         c"RosemaryMTLDevice",
-        c"RosemaryMTLFunction",
         c"RosemaryMTLLibrary",
         c"RosemaryMTLRenderPassAttachmentDescriptor",
         c"RosemaryMTLRenderPipelineState",

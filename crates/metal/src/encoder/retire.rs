@@ -129,6 +129,9 @@ pub(crate) struct Submission {
     /// The parallel render sub-encoders' command buffers this one executed.
     pub(super) secondaries: Vec<gpu::SecondaryContext>,
     pub(super) captures: Vec<crate::capture::Capture>,
+    pub(super) rt_buffers: Vec<GpuBuffer>,
+    pub(super) rt_query_pools: Vec<vk::QueryPool>,
+    pub(super) rt_accel_structures: Vec<vk::AccelerationStructureKHR>,
     pub(super) completed_handlers: Vec<OwnedBlock>,
     pub(super) presents: Vec<OwnedObjcRef>,
     pub(super) object: OwnedObjcRef,
@@ -159,6 +162,7 @@ impl Submission {
         self.uploads
             .iter()
             .chain(&self.staging)
+            .chain(&self.rt_buffers)
             .map(|buffer| buffer.length)
             .chain(self.captures.iter().map(|capture| capture.buffer.length))
             .sum()
@@ -231,6 +235,19 @@ impl Submission {
         // The work has completed, so everything the recording referred to and every
         // transient object it created can go.
         crate::capture::finish(self.gpu, std::mem::take(&mut self.captures));
+        if let Some(rt) = &self.gpu.raytracing {
+            for handle in self.rt_accel_structures.drain(..) {
+                // SAFETY: the submission finished before this point.
+                unsafe { rt.accel.destroy_acceleration_structure(handle, None) };
+            }
+        }
+        for buffer in self.rt_buffers.drain(..) {
+            self.gpu.destroy_buffer(buffer);
+        }
+        for pool in self.rt_query_pools.drain(..) {
+            // SAFETY: the submission finished before this point.
+            unsafe { self.gpu.device.destroy_query_pool(pool, None) };
+        }
         for framebuffer in self.framebuffers.drain(..) {
             // SAFETY: the submission finished before this point.
             unsafe { self.gpu.device.destroy_framebuffer(framebuffer, None) };

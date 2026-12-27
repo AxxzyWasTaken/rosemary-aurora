@@ -1,3 +1,4 @@
+mod accel;
 mod bind;
 mod blit;
 mod command_buffer;
@@ -296,6 +297,14 @@ pub(crate) struct CommandBuffer {
     secondary_closed: bool,
     /// `ROSEMARY_PASS_OUT`: attachment readbacks written once the work is done.
     captures: Vec<crate::capture::Capture>,
+    /// Transient ray-tracing buffers (converted instance buffers, BLAS address
+    /// tables, retired wrapper TLAS storage) destroyed when this submission retires.
+    rt_buffers: Vec<GpuBuffer>,
+    /// Transient compacted-size query pools destroyed when this submission retires.
+    rt_query_pools: Vec<vk::QueryPool>,
+    /// Replaced or invalidated `VkAccelerationStructureKHR` handles retired
+    /// after this submission completes.
+    rt_accel_structures: Vec<vk::AccelerationStructureKHR>,
     completion: Arc<CommandCompletion>,
     recording: bool,
     /// The encoder open on it, while the recorder thread has it.
@@ -905,6 +914,7 @@ fn install_attachment_methods(attachment: &'static objc::class::Class) {
 
 pub(crate) fn install() {
     parallel::install();
+    accel::install();
     object::register::<CommandQueue>(c"RosemaryMTLCommandQueue");
     object::register::<CommandObject>(c"RosemaryMTLCommandBuffer");
     object::register::<EncoderHandle>(c"RosemaryMTLCommandEncoder");
@@ -1105,6 +1115,7 @@ pub(crate) fn install() {
         "computeCommandEncoderWithDescriptor:" => new_compute_encoder_with_descriptor,
             c"@24@0:8@16";
         "blitCommandEncoder" => new_blit_encoder, c"@16@0:8";
+        "accelerationStructureCommandEncoder" => accel::new_accel_encoder, c"@16@0:8";
         "renderCommandEncoderWithDescriptor:" => new_render_encoder, c"@24@0:8@16";
         "parallelRenderCommandEncoderWithDescriptor:" => new_parallel_encoder,
             c"@24@0:8@16";

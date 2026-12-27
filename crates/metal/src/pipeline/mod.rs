@@ -9,6 +9,7 @@ pub(crate) use compute_descriptor::{
 mod descriptor;
 mod enums;
 mod link;
+pub(crate) mod raytracing;
 mod render;
 
 use std::sync::Mutex;
@@ -480,6 +481,7 @@ unsafe extern "C" fn set_compile_language_version(receiver: Id, _sel: Sel, value
 pub(crate) fn install() {
     buffer_descriptor::install();
     compute_descriptor::install();
+    raytracing::install();
     let descriptor = object::register::<RenderPipelineDescriptor>(c"MTLRenderPipelineDescriptor");
     let color = object::register::<ColorElement>(c"RosemaryMTLColorAttachmentDescriptor");
     // Of `MTLCompileOptions` only the preprocessor macros change what a
@@ -612,6 +614,9 @@ pub(crate) fn install() {
         "device" => compute_pipeline_device, c"@16@0:8";
         "threadExecutionWidth" => compute_pipeline_thread_width, c"Q16@0:8";
         "maxTotalThreadsPerThreadgroup" => compute_pipeline_max_threads, c"Q16@0:8";
+        "newIntersectionFunctionTableWithDescriptor:" => raytracing::new_intersection_function_table,
+            c"@24@0:8@16";
+        "functionHandleWithFunction:" => raytracing::function_handle_with_function, c"@24@0:8@16";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
     });
     let render = objc::class::lookup(c"RosemaryMTLRenderPipelineState").expect("registered first");

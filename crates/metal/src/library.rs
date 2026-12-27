@@ -374,6 +374,7 @@ pub(super) unsafe extern "C" fn new_function_with_name(receiver: Id, _sel: Sel, 
         Function {
             library: objc::arc::retain(receiver),
             name: definition.name,
+            label: std::ptr::null_mut(),
             stage: definition.stage,
             base_entry: definition.entry,
             constants: definition.constants,
@@ -513,6 +514,7 @@ pub(super) unsafe fn function_with_constants(
         Function {
             library: objc::arc::retain(receiver),
             name: definition.name,
+            label: std::ptr::null_mut(),
             stage: definition.stage,
             base_entry,
             constants: Vec::new(),
@@ -646,6 +648,20 @@ pub(super) unsafe extern "C" fn function_device(receiver: Id, _sel: Sel) -> Id {
     unsafe { object::body::<Library>(function.library) }.device
 }
 
+pub(super) unsafe extern "C" fn function_label(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an `RosemaryMTLFunction`.
+    unsafe { object::body_ref::<Function>(receiver) }.label
+}
+
+pub(super) unsafe extern "C" fn function_set_label(receiver: Id, _sel: Sel, value: Id) {
+    // SAFETY: an `RosemaryMTLFunction`.
+    let function = unsafe { object::body::<Function>(receiver) };
+    objc::arc::release(std::mem::replace(
+        &mut function.label,
+        objc::arc::retain(value),
+    ));
+}
+
 /// `MTLVertexAttribute`: one stage input a vertex function reads.
 pub(super) struct VertexAttributeReflection {
     name: Id,
@@ -750,6 +766,10 @@ pub(super) unsafe extern "C" fn library_dealloc(receiver: Id, _sel: Sel) {
 pub(super) unsafe extern "C" fn function_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a function of this crate's.
     let function = unsafe { object::body::<Function>(receiver) };
+    objc::arc::release(std::mem::replace(
+        &mut function.label,
+        std::ptr::null_mut(),
+    ));
     objc::arc::release(std::mem::replace(
         &mut function.library,
         std::ptr::null_mut(),
@@ -858,11 +878,11 @@ impl FunctionDescriptor {
     }
 }
 
-unsafe extern "C" fn function_descriptor_factory(_class: Id, _sel: Sel) -> Id {
-    objc::arc::autorelease(object::make(
-        c"MTLFunctionDescriptor",
-        FunctionDescriptor::empty(),
-    ))
+unsafe extern "C" fn function_descriptor_factory(class: Id, _sel: Sel) -> Id {
+    // SAFETY: `class` is `MTLFunctionDescriptor` or `MTLIntersectionFunctionDescriptor`.
+    let cls = unsafe { objc::class::from_ptr(class.cast()) }.expect("registered descriptor class");
+    let name = unsafe { std::ffi::CStr::from_ptr(cls.name()) };
+    objc::arc::autorelease(object::make(name, FunctionDescriptor::empty()))
 }
 
 unsafe extern "C" fn function_descriptor_init(receiver: Id, _sel: Sel) -> Id {
@@ -895,10 +915,12 @@ unsafe extern "C" fn function_descriptor_copy(
     _sel: Sel,
     _zone: *mut std::ffi::c_void,
 ) -> Id {
-    // SAFETY: an `MTLFunctionDescriptor` of this crate's.
+    // SAFETY: an `MTLFunctionDescriptor` (or subclass) of this crate's.
     let desc = unsafe { object::body_ref::<FunctionDescriptor>(receiver) };
+    let cls = unsafe { objc::object::class_of(receiver) }.expect("descriptor class");
+    let name = unsafe { std::ffi::CStr::from_ptr(cls.name()) };
     object::make(
-        c"MTLFunctionDescriptor",
+        name,
         FunctionDescriptor {
             name: objc::arc::retain(desc.name),
             specialized_name: objc::arc::retain(desc.specialized_name),
@@ -965,6 +987,11 @@ pub(super) fn install_function_descriptor() {
         "setOptions:" => function_descriptor_set_options, c"v24@0:8Q16";
         "binaryArchives" => function_descriptor_object, c"@16@0:8";
         "setBinaryArchives:" => function_descriptor_set_object, c"v24@0:8@16";
+    });
+    let intersection =
+        object::register_subclass::<FunctionDescriptor>(c"MTLIntersectionFunctionDescriptor", class);
+    methods!(intersection.metaclass(), {
+        "functionDescriptor" => function_descriptor_factory, c"@16@0:8";
     });
 }
 

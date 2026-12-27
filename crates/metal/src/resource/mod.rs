@@ -21,6 +21,7 @@ use texture::*;
 use vertex::*;
 
 pub(crate) use buffer::leaking;
+pub(crate) use common::install as install_common_resource_methods;
 
 pub(crate) use buffer::{new_buffer, take_modified};
 pub(crate) use depth_stencil::{DepthStencilState, StencilState, new_depth_stencil_state};

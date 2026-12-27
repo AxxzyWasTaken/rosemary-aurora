@@ -106,6 +106,17 @@ struct DeviceCapabilities {
     dynamic_rendering: bool,
     dynamic_raster: bool,
     host_image_copy: bool,
+    raytracing: bool,
+    update_after_bind_accel: bool,
+}
+
+/// Vulkan ray tracing extensions and device limits (`VK_KHR_acceleration_structure`
+/// + `VK_KHR_ray_query`).
+pub struct RaytracingState {
+    pub accel: ash::khr::acceleration_structure::Device,
+    pub min_as_scratch_offset_alignment: u64,
+    pub update_after_bind_accel: bool,
+    pub(crate) instance_converter: OnceLock<Result<crate::accel::InstanceConverter, String>>,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -325,6 +336,9 @@ pub struct Gpu {
     /// Global bindless sampled-image and static-sampler set (Set 0 for PSB
     /// compute pipelines), when `bindless_textures` is enabled.
     bindless: Option<bindless::BindlessTable>,
+    /// Vulkan ray tracing support (`VK_KHR_acceleration_structure` +
+    /// `VK_KHR_ray_query`), or `None` on GPUs without RT.
+    pub raytracing: Option<RaytracingState>,
 }
 
 /// What importing a dma-buf as an image takes.
@@ -577,6 +591,17 @@ fn create_device(
         host_image_copy: capabilities.host_image_copy.into(),
         ..Default::default()
     };
+    let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR {
+        acceleration_structure: capabilities.raytracing.into(),
+        descriptor_binding_acceleration_structure_update_after_bind: capabilities
+            .update_after_bind_accel
+            .into(),
+        ..Default::default()
+    };
+    let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR {
+        ray_query: capabilities.raytracing.into(),
+        ..Default::default()
+    };
 
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(queues)
@@ -634,6 +659,11 @@ fn create_device(
     }
     if capabilities.atomic_float_add {
         create_info = create_info.push_next(&mut atomic_float);
+    }
+    if capabilities.raytracing {
+        create_info = create_info
+            .push_next(&mut accel_features)
+            .push_next(&mut ray_query_features);
     }
     // SAFETY: all feature structures and borrowed create-info data live
     // across the call, and every enabled bit came from the adapter query.
@@ -900,6 +930,50 @@ impl Gpu {
         if atomic_float_add {
             enabled.push(SHADER_ATOMIC_FLOAT_EXT.as_ptr());
         }
+        let (raytracing_supported, update_after_bind_accel, min_as_scratch_offset_alignment) =
+            if buffer_device_address
+                && has(ash::khr::acceleration_structure::NAME)
+                && has(ash::khr::deferred_host_operations::NAME)
+                && has(ash::khr::ray_query::NAME)
+            {
+                let mut accel_features =
+                    vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                let mut features2 = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut accel_features)
+                    .push_next(&mut ray_query_features);
+                // SAFETY: all three RT extensions are advertised and all
+                // structures live across the query.
+                unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+                if accel_features.acceleration_structure == vk::TRUE
+                    && ray_query_features.ray_query == vk::TRUE
+                {
+                    let mut accel_props =
+                        vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+                    let mut props2 =
+                        vk::PhysicalDeviceProperties2::default().push_next(&mut accel_props);
+                    // SAFETY: `VK_KHR_acceleration_structure` is advertised and
+                    // both structures live across the query.
+                    unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+                    let scratch_align = match accel_props.min_acceleration_structure_scratch_offset_alignment {
+                        0 => 128,
+                        value => u64::from(value),
+                    };
+                    enabled.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                    enabled.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+                    enabled.push(ash::khr::ray_query::NAME.as_ptr());
+                    (
+                        true,
+                        accel_features.descriptor_binding_acceleration_structure_update_after_bind
+                            == vk::TRUE,
+                        scratch_align,
+                    )
+                } else {
+                    (false, false, 128)
+                }
+            } else {
+                (false, false, 128)
+            };
         let (mirror_clamp_feature, mirror_clamp_extension) = mirror_clamp_support(
             mirror_clamp_feature,
             has(ash::khr::sampler_mirror_clamp_to_edge::NAME),
@@ -1182,6 +1256,8 @@ impl Gpu {
                 dynamic_rendering,
                 dynamic_raster,
                 host_image_copy,
+                raytracing: raytracing_supported,
+                update_after_bind_accel,
             },
         )?;
         // SAFETY: the family was requested above with one queue.
@@ -1270,6 +1346,12 @@ impl Gpu {
             None
         };
         let bindless_textures = bindless.is_some();
+        let raytracing = raytracing_supported.then(|| RaytracingState {
+            accel: ash::khr::acceleration_structure::Device::new(instance, &device),
+            min_as_scratch_offset_alignment,
+            update_after_bind_accel,
+            instance_converter: OnceLock::new(),
+        });
 
         let gpu = Self {
             device,
@@ -1347,16 +1429,24 @@ impl Gpu {
             subgroup_size_32,
             atomic_float_add,
             bindless,
+            raytracing,
             calibration,
         };
         trace(format!(
-            "metal3 capabilities: bda={} scalar={} memory_model={} bindless={} subgroup32={} atomic_f32_add={}",
+            "metal3 capabilities: bda={} scalar={} memory_model={} bindless={} subgroup32={} atomic_f32_add={} rt={} rt_scratch_align={} rt_uab={}",
             gpu.buffer_device_address,
             gpu.scalar_block_layout,
             gpu.vulkan_memory_model,
             gpu.bindless_textures,
             gpu.subgroup_size_32,
             gpu.atomic_float_add,
+            gpu.raytracing.is_some(),
+            gpu.raytracing
+                .as_ref()
+                .map_or(0, |rt| rt.min_as_scratch_offset_alignment),
+            gpu.raytracing
+                .as_ref()
+                .is_some_and(|rt| rt.update_after_bind_accel),
         ));
         Ok(gpu)
     }

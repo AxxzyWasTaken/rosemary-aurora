@@ -76,6 +76,8 @@ pub(crate) struct ComputePipeline {
     variants: Mutex<crate::hash::FastMap<([u32; 3], u32), vk::Pipeline>>,
     /// `ROSEMARY_METAL_PROFILE`: what its dispatches are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
+    /// Pipeline-local 1-based function IDs for linked intersection functions.
+    linked_functions: Mutex<super::raytracing::LinkedFunctionTable>,
 }
 
 impl ComputePipeline {
@@ -99,6 +101,7 @@ impl ComputePipeline {
             inline_samplers: inline_samplers(gpu, &entry.resources),
             variants: Mutex::new(Default::default()),
             profile_label: crate::profile::pipeline_label(&[entry]),
+            linked_functions: Mutex::new(Default::default()),
         })
     }
 
@@ -155,7 +158,24 @@ impl ComputePipeline {
             inline_samplers: Vec::new(),
             variants: Mutex::new(Default::default()),
             profile_label,
+            linked_functions: Mutex::new(Default::default()),
         })
+    }
+
+    /// Seed deterministic 1-based function IDs from `MTLLinkedFunctions`.
+    pub(crate) fn seed_linked_functions(&self, linked: objc::object::Id) {
+        self.linked_functions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seed_from_linked(linked);
+    }
+
+    /// Pipeline-local 1-based function ID for `name`.
+    pub(crate) fn function_id(&self, name: &str) -> u32 {
+        self.linked_functions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .assign(name)
     }
 
     /// The Vulkan pipeline for one Metal threadgroup size (zero dynamic
