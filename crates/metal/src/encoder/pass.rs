@@ -225,10 +225,28 @@ const MTL_STORE_ACTION_STORE: u64 = 1;
 const MTL_STORE_ACTION_MULTISAMPLE_RESOLVE: u64 = 2;
 const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: u64 = 3;
 
-pub(super) fn load_op(metal: u64) -> vk::AttachmentLoadOp {
-    match metal {
+/// Map a Metal load action to Vulkan `VkAttachmentLoadOp`, accounting for
+/// `MTLGPUFamilyMac2` immediate-mode semantics.
+///
+/// Because `store_op` preserves `STORE` on non-memoryless attachments even
+/// when the guest sets `MTLStoreActionDontCare`, leaving
+/// `MTLLoadActionDontCare` as `VK_ATTACHMENT_LOAD_OP_DONT_CARE` pairs
+/// `DONT_CARE` load with `STORE`: on TBDR Vulkan drivers that both marks
+/// untouched pixels undefined and lets the driver drop a preceding pass's
+/// depth/stencil store as dead (for example a zero-draw MSAA colour-resolve
+/// pass that leaves the MSAA depth attachment bound with `DontCare/DontCare`,
+/// killing the opaque pass's depth store and freezing SSAO). Upgrading
+/// `(DontCare, DontCare)` on non-memoryless attachments to `LOAD` preserves
+/// Mac2 semantics while letting Mesa's ZLS elision drop untouched planes at
+/// zero bandwidth cost. Explicit `(DontCare, Store)` passes (such as
+/// fullscreen post-processing) keep `DONT_CARE`.
+pub(super) fn load_op(metal_load: u64, metal_store: u64, memoryless: bool) -> vk::AttachmentLoadOp {
+    match metal_load {
         MTL_LOAD_ACTION_LOAD => vk::AttachmentLoadOp::LOAD,
         MTL_LOAD_ACTION_CLEAR => vk::AttachmentLoadOp::CLEAR,
+        _ if !memoryless && metal_store == MTL_STORE_ACTION_DONT_CARE => {
+            vk::AttachmentLoadOp::LOAD
+        }
         _ => vk::AttachmentLoadOp::DONT_CARE,
     }
 }
@@ -259,11 +277,14 @@ pub(super) fn store_op(memoryless: bool) -> vk::AttachmentStoreOp {
 }
 
 fn is_memoryless_texture(texture: &Texture) -> bool {
-    texture.descriptor.storage_mode == crate::constants::MTL_STORAGE_MODE_MEMORYLESS
-        || texture
-            .image
-            .usage
-            .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+    // Only attachments actually backed as Vulkan transient attachments are
+    // memoryless; textures created with `MTLStorageModeMemoryless` plus
+    // `ShaderRead`/`ShaderWrite` drop `TRANSIENT_ATTACHMENT` in `memory.rs`
+    // and have real DRAM backing that shaders can sample across passes.
+    texture
+        .image
+        .usage
+        .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
 }
 
 /// Where one colour attachment is resolved to, when the store action asks for
@@ -763,8 +784,11 @@ fn gather_attachments(
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC);
         let color_store = store_op(memoryless);
-        key.colors
-            .push((format, load_op(color.load_action), color_store));
+        key.colors.push((
+            format,
+            load_op(color.load_action, color.store_action, memoryless),
+            color_store,
+        ));
         key.color_resolves
             .push(subpass_resolve.map(|target| target.format));
         if let Some(target) = &resolve {
@@ -950,7 +974,11 @@ fn gather_attachments(
                 aspect: vk::ImageAspectFlags::DEPTH,
                 bytes_per_texel: depth_bytes,
                 staging: vk::Buffer::null(),
-                load: load_op(descriptor.depth.load_action) == vk::AttachmentLoadOp::LOAD
+                load: load_op(
+                    descriptor.depth.load_action,
+                    descriptor.depth.store_action,
+                    depth_memoryless,
+                ) == vk::AttachmentLoadOp::LOAD
                     && depth
                         .image
                         .usage
@@ -967,7 +995,11 @@ fn gather_attachments(
                 aspect: vk::ImageAspectFlags::STENCIL,
                 bytes_per_texel: 1,
                 staging: vk::Buffer::null(),
-                load: load_op(descriptor.stencil.load_action) == vk::AttachmentLoadOp::LOAD
+                load: load_op(
+                    descriptor.stencil.load_action,
+                    descriptor.stencil.store_action,
+                    stencil_memoryless,
+                ) == vk::AttachmentLoadOp::LOAD
                     && stencil
                         .image
                         .usage
@@ -1017,7 +1049,11 @@ fn gather_attachments(
         let depth_store = store_op(depth_memoryless);
         key.depth = Some((
             pass_texture.image.format,
-            load_op(attachment.load_action),
+            load_op(
+                attachment.load_action,
+                attachment.store_action,
+                depth_memoryless,
+            ),
             depth_store,
         ));
         if let Some(resolve) = resolve {
@@ -1246,7 +1282,11 @@ fn gather_attachments(
         let stencil_store = store_op(stencil_memoryless);
         key.stencil = Some((
             pass_texture.image.format,
-            load_op(attachment.load_action),
+            load_op(
+                attachment.load_action,
+                attachment.store_action,
+                stencil_memoryless,
+            ),
             stencil_store,
         ));
         width = width.min(level_extent(texture.image.width, level));
@@ -2019,13 +2059,32 @@ mod tests {
     }
 
     #[test]
-    fn load_op_preserves_load_clear_and_dont_care() {
+    fn load_op_preserves_mac2_dont_care_dont_care_on_non_memoryless() {
+        // Explicit DontCare + Store (e.g. fullscreen post-processing) stays DONT_CARE.
         assert_eq!(
-            load_op(MTL_LOAD_ACTION_DONT_CARE),
+            load_op(MTL_LOAD_ACTION_DONT_CARE, MTL_STORE_ACTION_STORE, false),
             vk::AttachmentLoadOp::DONT_CARE
         );
-        assert_eq!(load_op(MTL_LOAD_ACTION_LOAD), vk::AttachmentLoadOp::LOAD);
-        assert_eq!(load_op(MTL_LOAD_ACTION_CLEAR), vk::AttachmentLoadOp::CLEAR);
+        // Non-memoryless DontCare + DontCare preserves existing contents as LOAD
+        // so upgrading store_op to STORE does not clobber untouched pixels or
+        // kill a prior pass's pending depth/stencil store.
+        assert_eq!(
+            load_op(MTL_LOAD_ACTION_DONT_CARE, MTL_STORE_ACTION_DONT_CARE, false),
+            vk::AttachmentLoadOp::LOAD
+        );
+        // True memoryless transient attachments still discard load/store.
+        assert_eq!(
+            load_op(MTL_LOAD_ACTION_DONT_CARE, MTL_STORE_ACTION_DONT_CARE, true),
+            vk::AttachmentLoadOp::DONT_CARE
+        );
+        assert_eq!(
+            load_op(MTL_LOAD_ACTION_LOAD, MTL_STORE_ACTION_DONT_CARE, false),
+            vk::AttachmentLoadOp::LOAD
+        );
+        assert_eq!(
+            load_op(MTL_LOAD_ACTION_CLEAR, MTL_STORE_ACTION_DONT_CARE, false),
+            vk::AttachmentLoadOp::CLEAR
+        );
     }
 
     #[test]
