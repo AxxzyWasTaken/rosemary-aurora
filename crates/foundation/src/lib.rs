@@ -256,9 +256,26 @@ pub fn class_data() -> Vec<(String, u64)> {
 /// Only classes a guest in this tree has been seen to subclass. AppKit's -
 /// `NSView`, `NSWindow`, `NSApplication` - belong to AppKit and arrive with it.
 fn declare_abstract() {
-    for name in [c"NSFormatter", c"NSLock", c"NSRecursiveLock"] {
+    let formatter = corefoundation::base::abstract_class(c"NSFormatter", None);
+    for name in [
+        c"NSLock",
+        c"NSRecursiveLock",
+        c"NSCache",
+        c"NSCondition",
+        c"NSScanner",
+        c"NSRegularExpression",
+        c"NSProgress",
+        c"NSURLCredential",
+        c"NSUnarchiver",
+    ] {
         corefoundation::base::abstract_class(name, None);
     }
+    let ordered_set = corefoundation::base::abstract_class(c"NSOrderedSet", None);
+    corefoundation::base::abstract_class(c"NSMutableOrderedSet", Some(ordered_set));
+    corefoundation::base::abstract_class(c"NSISO8601DateFormatter", Some(formatter));
+    corefoundation::base::abstract_class(c"NSRelativeDateTimeFormatter", Some(formatter));
+    let char_set = objc::class::lookup(c"NSCharacterSet");
+    corefoundation::base::abstract_class(c"NSMutableCharacterSet", char_set);
     // Not subclassed, but looked up by name: a bridge wraps CoreFoundation
     // objects that have no Foundation class of their own as this one.
     corefoundation::base::abstract_class(c"NSCFType", None);
@@ -270,6 +287,7 @@ pub const CLASSES: &[&str] = &[
     "NSAttributedString",
     "NSMutableAttributedString",
     "NSCharacterSet",
+    "NSMutableCharacterSet",
     "NSIndexSet",
     "NSMutableIndexSet",
     "NSURLComponents",
@@ -314,6 +332,18 @@ pub const CLASSES: &[&str] = &[
     "NSFileManager",
     "NSLocale",
     "NSException",
+    "NSAssertionHandler",
+    "NSOrderedSet",
+    "NSMutableOrderedSet",
+    "NSCache",
+    "NSCondition",
+    "NSScanner",
+    "NSRegularExpression",
+    "NSProgress",
+    "NSISO8601DateFormatter",
+    "NSRelativeDateTimeFormatter",
+    "NSURLCredential",
+    "NSUnarchiver",
     "NSRunLoop",
     "NSTimer",
     "NSTimeZone",
@@ -488,11 +518,8 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSURLVolumeAvailableCapacityForImportantUsageKey",
         "NSURLVolumeAvailableCapacityForImportantUsageKey",
     ),
-    ("_NSURLVolumeIsLocalKey", "NSURLVolumeIsLocalKey"),
     ("_NSURLVolumeIsRemovableKey", "NSURLVolumeIsRemovableKey"),
     ("_NSURLVolumeLocalizedNameKey", "NSURLVolumeLocalizedNameKey"),
-    ("_NSURLVolumeNameKey", "NSURLVolumeNameKey"),
-    ("_NSURLVolumeIsInternalKey", "NSURLVolumeIsInternalKey"),
     ("_NSURLVolumeIsBrowsableKey", "NSURLVolumeIsBrowsableKey"),
     ("_NSURLVolumeIsEjectableKey", "NSURLVolumeIsEjectableKey"),
     // Apple moved the exception names to CoreFoundation; a guest built

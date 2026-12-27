@@ -1327,6 +1327,40 @@ unsafe extern "C" fn capture(
     }
 }
 
+/// `OSStatus AudioHardwareCreateAggregateDevice(CFDictionaryRef, AudioObjectID *)`.
+pub unsafe extern "C" fn AudioHardwareCreateAggregateDevice(
+    _description: *const c_void,
+    out_device_id: *mut ObjectId,
+) -> i32 {
+    if !out_device_id.is_null() {
+        // SAFETY: writable out-parameter, set to `kAudioObjectUnknown`.
+        unsafe { out_device_id.write(0) };
+    }
+    UNSUPPORTED
+}
+
+/// `OSStatus AudioHardwareDestroyAggregateDevice(AudioObjectID)`.
+pub unsafe extern "C" fn AudioHardwareDestroyAggregateDevice(_device_id: ObjectId) -> i32 {
+    BAD_OBJECT
+}
+
+/// `OSStatus AudioHardwareCreateProcessTap(CATapDescription *, AudioObjectID *)`.
+pub unsafe extern "C" fn AudioHardwareCreateProcessTap(
+    _description: *const c_void,
+    out_tap_id: *mut ObjectId,
+) -> i32 {
+    if !out_tap_id.is_null() {
+        // SAFETY: writable out-parameter, set to `kAudioObjectUnknown`.
+        unsafe { out_tap_id.write(0) };
+    }
+    UNSUPPORTED
+}
+
+/// `OSStatus AudioHardwareDestroyProcessTap(AudioObjectID)`.
+pub unsafe extern "C" fn AudioHardwareDestroyProcessTap(_tap_id: ObjectId) -> i32 {
+    BAD_OBJECT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1646,5 +1680,26 @@ mod tests {
                 (&default as *const u32).cast(),
             )
         };
+    }
+
+    #[test]
+    fn aggregate_device_and_process_tap_fail_cleanly() {
+        let mut out_id: ObjectId = 99;
+        unsafe {
+            assert_eq!(
+                AudioHardwareCreateAggregateDevice(std::ptr::null(), &mut out_id),
+                UNSUPPORTED
+            );
+            assert_eq!(out_id, 0);
+            assert_eq!(AudioHardwareDestroyAggregateDevice(1), BAD_OBJECT);
+
+            out_id = 77;
+            assert_eq!(
+                AudioHardwareCreateProcessTap(std::ptr::null(), &mut out_id),
+                UNSUPPORTED
+            );
+            assert_eq!(out_id, 0);
+            assert_eq!(AudioHardwareDestroyProcessTap(1), BAD_OBJECT);
+        }
     }
 }

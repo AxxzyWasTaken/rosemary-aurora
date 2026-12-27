@@ -201,6 +201,21 @@ exports::exports! {
         "CGGetDisplayTransferByTable" => screen::CGGetDisplayTransferByTable,
         "CGSetDisplayTransferByTable" => screen::CGSetDisplayTransferByTable,
         "CGDisplayRestoreColorSyncSettings" => screen::CGDisplayRestoreColorSyncSettings,
+        "CGRestorePermanentDisplayConfiguration" => screen::CGRestorePermanentDisplayConfiguration,
+        "CGDisplayIsInMirrorSet" => screen::CGDisplayIsInMirrorSet,
+        "CGSMainConnectionID" => screen::CGSMainConnectionID,
+        "CGSSetWindowBackgroundBlurRadius" => screen::CGSSetWindowBackgroundBlurRadius,
+        "CGDisplayCreateImage" => screen::CGDisplayCreateImage,
+        "CGDisplayStreamCreate" => screen::CGDisplayStreamCreate,
+        "CGDisplayStreamGetRunLoopSource" => screen::CGDisplayStreamGetRunLoopSource,
+        "CGDisplayStreamStart" => screen::CGDisplayStreamStart,
+        "CGDisplayStreamStop" => screen::CGDisplayStreamStop,
+        "CGDisplayStreamUpdateGetRects" => screen::CGDisplayStreamUpdateGetRects,
+        "CGWindowListCopyWindowInfo" => screen::CGWindowListCopyWindowInfo,
+        "CGWindowListCreateDescriptionFromArray" => screen::CGWindowListCreateDescriptionFromArray,
+        "CGWindowListCreateImage" => screen::CGWindowListCreateImage,
+        "CGWindowListCreateImageFromArray" => screen::CGWindowListCreateImageFromArray,
+        "ColorSyncIterateDeviceProfiles" => screen::ColorSyncIterateDeviceProfiles,
         "CGDisplayScreenSize" => screen::CGDisplayScreenSize,
         "CGDisplayIsMain" => screen::CGDisplayIsMain,
         "CGDisplayPixelsWide" => screen::CGDisplayPixelsWide,
@@ -263,6 +278,7 @@ exports::exports! {
         "CGEventSourceCreate" => cgevent::source::CGEventSourceCreate,
         "CGEventSourceSetLocalEventsSuppressionInterval" => cgevent::source::CGEventSourceSetLocalEventsSuppressionInterval,
         "CGEventCreate" => cgevent::CGEventCreate,
+        "CGEventCreateCopy" => cgevent::CGEventCreateCopy,
         "CGEventGetLocation" => cgevent::CGEventGetLocation,
         "CGEventCreateMouseEvent" => cgevent::CGEventCreateMouseEvent,
         "CGEventSetType" => cgevent::CGEventSetType,
@@ -272,6 +288,8 @@ exports::exports! {
         "CGEventSetFlags" => cgevent::CGEventSetFlags,
         "CGEventGetIntegerValueField" => cgevent::CGEventGetIntegerValueField,
         "CGEventSetIntegerValueField" => cgevent::CGEventSetIntegerValueField,
+        "CGEventGetDoubleValueField" => cgevent::CGEventGetDoubleValueField,
+        "CGEventSetDoubleValueField" => cgevent::CGEventSetDoubleValueField,
         "CGEventPost" => cgevent::CGEventPost,
         "CGGetLastMouseDelta" => cgevent::CGGetLastMouseDelta,
         "CGEventSourceFlagsState" => cgevent::CGEventSourceFlagsState,
@@ -288,8 +306,10 @@ exports::exports! {
         "CGColorSpaceGetName" => graphics::CGColorSpaceGetName,
         "CGColorSpaceCopyName" => graphics::CGColorSpaceCopyName,
         "CGColorSpaceCopyPropertyList" => graphics::CGColorSpaceCopyPropertyList,
+        "CGColorSpaceCopyICCData" => graphics::CGColorSpaceCopyICCData,
         "CGDataProviderCreateWithCFData" => graphics::CGDataProviderCreateWithCFData,
         "CGDataProviderCreateWithData" => graphics::CGDataProviderCreateWithData,
+        "CGDataProviderCopyData" => graphics::CGDataProviderCopyData,
         "CGDataProviderRelease" => graphics::CGDataProviderRelease,
         "CGImageCreate" => graphics::CGImageCreate,
         "CGImageMaskCreate" => graphics::CGImageMaskCreate,
@@ -301,9 +321,16 @@ exports::exports! {
         "CGImageGetWidth" => graphics::CGImageGetWidth,
         "CGImageGetHeight" => graphics::CGImageGetHeight,
         "CGImageGetBitsPerComponent" => graphics::CGImageGetBitsPerComponent,
+        "CGImageGetBitsPerPixel" => graphics::CGImageGetBitsPerPixel,
+        "CGImageGetBytesPerRow" => graphics::CGImageGetBytesPerRow,
+        "CGImageGetBitmapInfo" => graphics::CGImageGetBitmapInfo,
+        "CGImageGetDataProvider" => graphics::CGImageGetDataProvider,
         "CGImageGetAlphaInfo" => graphics::CGImageGetAlphaInfo,
         "CGImageGetColorSpace" => graphics::CGImageGetColorSpace,
         "CGImageSourceCreateWithData" => graphics::CGImageSourceCreateWithData,
+        "CGImageSourceCreateWithURL" => graphics::CGImageSourceCreateWithURL,
+        "CGImageSourceCopyPropertiesAtIndex" => graphics::CGImageSourceCopyPropertiesAtIndex,
+        "CGImageSourceCreateThumbnailAtIndex" => graphics::CGImageSourceCreateThumbnailAtIndex,
         "CGImageSourceCopyTypeIdentifiers" => graphics::CGImageSourceCopyTypeIdentifiers,
         "CGImageDestinationCopyTypeIdentifiers" => graphics::CGImageDestinationCopyTypeIdentifiers,
         "CGImageDestinationCreateWithData" => graphics::CGImageDestinationCreateWithData,
@@ -339,6 +366,10 @@ exports::exports! {
         "CGRectIntegral" => geometry::CGRectIntegral,
         "CGRectIsEmpty" => geometry::CGRectIsEmpty,
         "CGRectIntersection" => geometry::CGRectIntersection,
+        "CGRectIntersectsRect" => geometry::CGRectIntersectsRect,
+        "CGRectStandardize" => geometry::CGRectStandardize,
+        "CGRectMakeWithDictionaryRepresentation" => geometry::CGRectMakeWithDictionaryRepresentation,
+        "CGRectCreateDictionaryRepresentation" => geometry::CGRectCreateDictionaryRepresentation,
         "CGRectContainsPoint" => geometry::CGRectContainsPoint,
         "CGRectContainsRect" => geometry::CGRectContainsRect,
         "NSContainsRect" => geometry::NSContainsRect,
@@ -434,6 +465,10 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.push((
         "_CGRectInfinite".to_string(),
         CG_RECT_INFINITE.as_ptr() as usize as u64,
+    ));
+    out.push((
+        "_CGRectNull".to_string(),
+        &geometry::CG_RECT_NULL as *const foundation::geometry::NSRect as usize as u64,
     ));
     let srgb = foundation::notification::name_object("kCGColorSpaceSRGB");
     out.push((
@@ -571,6 +606,9 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSMenuDidChangeItemNotification",
     "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
     "NSTextInputReplacementRangeAttributeName",
+    "NSScreenColorSpaceDidChangeNotification",
+    "NSScrollViewDidLiveScrollNotification",
+    "NSTableViewColumnDidResizeNotification",
 ];
 
 /// The other AppKit string globals a program reads.
@@ -626,6 +664,40 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_kCATransactionAnimationDuration", "animationDuration"),
     ("_kCATransactionDisableActions", "disableActions"),
     ("_kCGColorSpaceGenericRGB", "kCGColorSpaceGenericRGB"),
+    ("_kCGColorSpaceDisplayP3", "kCGColorSpaceDisplayP3"),
+    ("_kCGColorSpaceDisplayP3_HLG", "kCGColorSpaceDisplayP3_HLG"),
+    ("_kCGColorSpaceDisplayP3_PQ", "kCGColorSpaceDisplayP3_PQ"),
+    ("_kCGColorSpaceITUR_2020", "kCGColorSpaceITUR_2020"),
+    ("_kCGColorSpaceITUR_2100_HLG", "kCGColorSpaceITUR_2100_HLG"),
+    ("_kCGDisplayStreamShowCursor", "kCGDisplayStreamShowCursor"),
+    ("_kCGWindowBounds", "kCGWindowBounds"),
+    ("_kCGWindowIsOnscreen", "kCGWindowIsOnscreen"),
+    ("_kCGWindowLayer", "kCGWindowLayer"),
+    ("_kCGWindowName", "kCGWindowName"),
+    ("_kCGWindowNumber", "kCGWindowNumber"),
+    ("_kCGWindowOwnerName", "kCGWindowOwnerName"),
+    ("_kCGWindowOwnerPID", "kCGWindowOwnerPID"),
+    ("_kCGImagePropertyPixelWidth", "PixelWidth"),
+    ("_kCGImagePropertyPixelHeight", "PixelHeight"),
+    (
+        "_kCGImageSourceCreateThumbnailFromImageAlways",
+        "kCGImageSourceCreateThumbnailFromImageAlways",
+    ),
+    (
+        "_kCGImageSourceCreateThumbnailWithTransform",
+        "kCGImageSourceCreateThumbnailWithTransform",
+    ),
+    (
+        "_kCGImageSourceThumbnailMaxPixelSize",
+        "kCGImageSourceThumbnailMaxPixelSize",
+    ),
+    ("_kCAContentsFormatRGBA16Float", "RGBAh"),
+    ("_kCATransition", "transition"),
+    ("_kCATransitionFromLeft", "fromLeft"),
+    ("_kCATransitionFromRight", "fromRight"),
+    ("_kCATransitionPush", "push"),
+    ("_NSImageCompressionFactor", "NSImageCompressionFactor"),
+    ("_NSTextEncodingNameDocumentOption", "TextEncodingName"),
     (
         "_kCGImageSourceShouldAllowFloat",
         "kCGImageSourceShouldAllowFloat",
@@ -950,6 +1022,16 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "AXStrikethrough",
     ),
     ("_NSAccessibilityUnderlineTextAttribute", "AXUnderline"),
+    (
+        "_NSAccessibilityUnderlineColorTextAttribute",
+        "AXUnderlineColor",
+    ),
+    (
+        "_NSAccessibilityStrikethroughColorTextAttribute",
+        "AXStrikethroughColor",
+    ),
+    ("_NSAccessibilityLanguageTextAttribute", "AXLanguage"),
+    ("_NSAccessibilityTextAlignmentAttribute", "AXTextAlignment"),
     ("_NSAccessibilityFontFamilyKey", "AXFontFamily"),
     ("_NSAccessibilityFontNameKey", "AXFontName"),
     ("_NSAccessibilityFontSizeKey", "AXFontSize"),
@@ -1102,10 +1184,66 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSToolbarFlexibleSpaceItemIdentifier",
         "NSToolbarFlexibleSpaceItem",
     ),
+    ("_NSToolbarSpaceItemIdentifier", "NSToolbarSpaceItem"),
+    (
+        "_NSTouchBarItemIdentifierFixedSpaceLarge",
+        "NSTouchBarItemIdentifierFixedSpaceLarge",
+    ),
+    (
+        "_NSImageNameTouchBarExitFullScreenTemplate",
+        "NSTouchBarExitFullScreenTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarFastForwardTemplate",
+        "NSTouchBarFastForwardTemplate",
+    ),
+    ("_NSImageNameTouchBarPauseTemplate", "NSTouchBarPauseTemplate"),
+    ("_NSImageNameTouchBarPlayTemplate", "NSTouchBarPlayTemplate"),
+    (
+        "_NSImageNameTouchBarRewindTemplate",
+        "NSTouchBarRewindTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarSkipAhead15SecondsTemplate",
+        "NSTouchBarSkipAhead15SecondsTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarSkipAhead30SecondsTemplate",
+        "NSTouchBarSkipAhead30SecondsTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarSkipAheadTemplate",
+        "NSTouchBarSkipAheadTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarSkipBack15SecondsTemplate",
+        "NSTouchBarSkipBack15SecondsTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarSkipBack30SecondsTemplate",
+        "NSTouchBarSkipBack30SecondsTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarSkipBackTemplate",
+        "NSTouchBarSkipBackTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarVolumeDownTemplate",
+        "NSTouchBarVolumeDownTemplate",
+    ),
+    (
+        "_NSImageNameTouchBarVolumeUpTemplate",
+        "NSTouchBarVolumeUpTemplate",
+    ),
     // Cocoa bindings' names and options.
     ("_NSValueBinding", "value"),
     ("_NSContentBinding", "content"),
+    ("_NSContentArrayBinding", "contentArray"),
     ("_NSContentValuesBinding", "contentValues"),
+    ("_NSFilterPredicateBinding", "filterPredicate"),
+    ("_NSPredicateBinding", "predicate"),
+    ("_NSPredicateFormatBindingOption", "NSPredicateFormat"),
+    ("_NSSelectedObjectBinding", "selectedObject"),
     ("_NSSelectedValueBinding", "selectedValue"),
     ("_NSSelectedIndexBinding", "selectedIndex"),
     ("_NSSelectedTagBinding", "selectedTag"),
@@ -1215,5 +1353,123 @@ mod tests {
         // SAFETY: the symbol points at the six-double static above.
         let fields = unsafe { std::slice::from_raw_parts(*identity as *const f64, 6) };
         assert_eq!(fields, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+        let (_, null_rect) = symbols
+            .iter()
+            .find(|(name, _)| name == "_CGRectNull")
+            .expect("_CGRectNull published");
+        let rect = unsafe { *(*null_rect as *const foundation::geometry::NSRect) };
+        assert!(rect.origin.x.is_infinite() && rect.origin.y.is_infinite());
+        assert_eq!(rect.size.width, 0.0);
+        assert_eq!(rect.size.height, 0.0);
+    }
+
+    #[test]
+    fn appkit_ootb_classes_constants_and_graphics_apis_work() {
+        bootstrap();
+        let symbols = data_symbols();
+        for expected in [
+            "_OBJC_CLASS_$_NSWindowTabGroup",
+            "_OBJC_CLASS_$_NSDocumentController",
+            "_OBJC_CLASS_$_NSDraggingItem",
+            "_OBJC_CLASS_$_NSDraggingImageComponent",
+            "_OBJC_CLASS_$_NSPopover",
+            "_OBJC_CLASS_$_NSToolbar",
+            "_OBJC_CLASS_$_NSTouchBar",
+            "_OBJC_CLASS_$_CAGradientLayer",
+            "_NSScreenColorSpaceDidChangeNotification",
+            "_kCGColorSpaceDisplayP3",
+            "_kCGImagePropertyPixelWidth",
+            "_kCAFilterLinear",
+            "_NSImageNameTouchBarPlayTemplate",
+        ] {
+            assert!(
+                symbols.iter().any(|(name, _)| name == expected),
+                "missing data symbol {expected}"
+            );
+        }
+
+        // Document controller recent URLs lifecycle.
+        unsafe {
+            let dc_cls = objc::class::lookup(c"NSDocumentController").unwrap();
+            let dc = objc::msg_send!(
+                objc::class::ptr(dc_cls) as objc::object::Id,
+                objc::sel::get("sharedDocumentController");
+                objc::object::Id
+            );
+            assert!(!dc.is_null());
+            let url = corefoundation::url::new_file_url("/tmp/rosemary-recent-test", false);
+            objc::msg_send!(
+                dc,
+                objc::sel::get("noteNewRecentDocumentURL:"),
+                url as objc::object::Id => objc::object::Id;
+                ()
+            );
+            let recents = objc::msg_send!(
+                dc,
+                objc::sel::get("recentDocumentURLs");
+                objc::object::Id
+            );
+            assert!(!recents.is_null());
+            assert!(corefoundation::api::CFArrayGetCount(recents as _) >= 1);
+            objc::msg_send!(
+                dc,
+                objc::sel::get("clearRecentDocuments:"),
+                std::ptr::null_mut::<std::ffi::c_void>() => objc::object::Id;
+                ()
+            );
+            let after = objc::msg_send!(
+                dc,
+                objc::sel::get("recentDocumentURLs");
+                objc::object::Id
+            );
+            assert_eq!(corefoundation::api::CFArrayGetCount(after as _), 0);
+            corefoundation::api::CFRelease(url);
+
+            // Graphics / ImageIO / Screen / ColorSync checks.
+            let cs = graphics::CGColorSpaceCreateDeviceRGB();
+            assert!(!cs.is_null());
+            let icc = graphics::CGColorSpaceCopyICCData(cs);
+            assert!(!icc.is_null());
+            assert!(corefoundation::api::CFDataGetLength(icc) > 0);
+            corefoundation::api::CFRelease(icc);
+
+            let img = raster::Bitmap {
+                width: 2,
+                height: 2,
+                pixels: vec![0xffu8; 16],
+            };
+            let png = raster::encode_png(&img);
+            let cf_png = corefoundation::collections::new_data(png);
+            let src = graphics::CGImageSourceCreateWithData(cf_png, std::ptr::null());
+            assert!(!src.is_null());
+            let props = graphics::CGImageSourceCopyPropertiesAtIndex(src, 0, std::ptr::null());
+            assert!(!props.is_null());
+            let thumb = graphics::CGImageSourceCreateThumbnailAtIndex(src, 0, std::ptr::null());
+            assert!(!thumb.is_null());
+            assert_eq!(graphics::CGImageGetBitsPerPixel(thumb), 32);
+            assert_eq!(graphics::CGImageGetBytesPerRow(thumb), 8);
+            assert_ne!(graphics::CGImageGetBitmapInfo(thumb), 0);
+            let provider = graphics::CGImageGetDataProvider(thumb);
+            assert!(!provider.is_null());
+            let raw = graphics::CGDataProviderCopyData(provider);
+            assert!(!raw.is_null());
+            assert_eq!(corefoundation::api::CFDataGetLength(raw), 16);
+            for obj in [raw, thumb, props, src, cf_png, cs] {
+                corefoundation::api::CFRelease(obj);
+            }
+
+            let win_list = screen::CGWindowListCopyWindowInfo(0, 0);
+            assert!(!win_list.is_null());
+            corefoundation::api::CFRelease(win_list);
+            assert_eq!(screen::CGDisplayIsInMirrorSet(0), 0);
+            screen::CGRestorePermanentDisplayConfiguration();
+            assert_ne!(screen::CGSMainConnectionID(), 0);
+            assert_eq!(screen::CGSSetWindowBackgroundBlurRadius(1, 1, 12), 0);
+            assert_eq!(
+                screen::ColorSyncIterateDeviceProfiles(std::ptr::null(), std::ptr::null_mut()),
+                1
+            );
+        }
     }
 }

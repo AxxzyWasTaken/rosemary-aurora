@@ -723,6 +723,80 @@ pub unsafe extern "C" fn clonefile(from: *const c_char, to: *const c_char, flags
     unsafe { clonefileat(here, from, here, to, flags) }
 }
 
+/// `int fclonefileat(int srcfd, int dst_dirfd, const char *dst, uint32_t flags)`
+///
+/// Copies from an open source descriptor to a new destination path.
+///
+/// # Safety
+///
+/// `dst` is a NUL-terminated string and `dst_dirfd` is valid or Darwin's `AT_FDCWD`.
+pub unsafe extern "C" fn fclonefileat(
+    srcfd: c_int,
+    dst_dirfd: c_int,
+    dst: *const c_char,
+    flags: c_int,
+) -> c_int {
+    const CLONE_NOFOLLOW: c_int = 1;
+    const CLONE_NOOWNERCOPY: c_int = 2;
+    const CLONE_ACL: c_int = 4;
+    if flags & !(CLONE_NOFOLLOW | CLONE_NOOWNERCOPY | CLONE_ACL) != 0 {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    if flags & CLONE_ACL != 0 {
+        crate::errno::set(libc::ENOTSUP);
+        return -1;
+    }
+    if dst.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: validates `srcfd` and fills a local `stat`.
+    if unsafe { libc::fstat(srcfd, st.as_mut_ptr()) } != 0 {
+        return -1;
+    }
+    let dst_dirfd = match dst_dirfd {
+        crate::stat::DARWIN_AT_FDCWD => libc::AT_FDCWD,
+        fd => fd,
+    };
+    let Some(to) = host_at(dst_dirfd, dst) else {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    };
+    let src_path = format!("/proc/self/fd/{srcfd}");
+    let from_path = Path::new(&src_path);
+    with_host_fallback(&to, |destination| {
+        if !may_write(destination) {
+            return (-1, true);
+        }
+        let destination = Path::new(std::ffi::OsStr::from_bytes(
+            unsafe { CStr::from_ptr(destination) }.to_bytes(),
+        ));
+        match crate::clonecopy::clonefile(from_path, destination, false) {
+            Ok(()) => (0, true),
+            Err(error) => {
+                crate::errno::set(error.raw_os_error().unwrap_or(libc::EIO));
+                (-1, true)
+            }
+        }
+    })
+}
+
+/// `int renamex_np(const char *from, const char *to, unsigned int flags)`
+///
+/// # Safety
+///
+/// Both paths are NUL-terminated strings.
+pub unsafe extern "C" fn renamex_np(
+    from: *const c_char,
+    to: *const c_char,
+    flags: u32,
+) -> c_int {
+    let here = crate::stat::DARWIN_AT_FDCWD;
+    unsafe { renameatx_np(here, from, here, to, flags) }
+}
+
 /// `int renameatx_np(int, const char *, int, const char *, unsigned int)`
 ///
 /// `RENAME_SWAP` and `RENAME_EXCL` are Linux's `RENAME_EXCHANGE` and
@@ -1433,7 +1507,9 @@ exports::exports! {
         "linkat" => linkat,
         "clonefileat" => clonefileat,
         "clonefile" => clonefile,
+        "fclonefileat" => fclonefileat,
         "renameatx_np" => renameatx_np,
+        "renamex_np" => renamex_np,
         "rename" => rename,
         "renameat" => renameat,
         "symlink" => symlink,
@@ -1927,5 +2003,33 @@ mod tests {
         assert!(unsafe { _mktemp(buffer.as_mut_ptr().cast()) }.is_null());
         assert_eq!(crate::errno::get(), libc::EEXIST);
         crate::errno::set(0);
+    }
+
+    #[test]
+    fn renamex_np_and_fclonefileat_work_on_regular_files() {
+        let scratch = Scratch::new("renamex-fclone");
+        let a = scratch.0.join("a");
+        let b = scratch.0.join("b");
+        let c = scratch.0.join("c");
+        std::fs::write(&a, b"alpha").unwrap();
+        std::fs::write(&b, b"beta").unwrap();
+        let ca = scratch.c_path("a");
+        let cb = scratch.c_path("b");
+        let cc = scratch.c_path("c");
+        unsafe {
+            assert_eq!(renamex_np(ca.as_ptr(), cb.as_ptr(), 4), -1);
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(renamex_np(ca.as_ptr(), cb.as_ptr(), 2), 0);
+                assert_eq!(std::fs::read(&a).unwrap(), b"beta");
+                assert_eq!(std::fs::read(&b).unwrap(), b"alpha");
+            }
+            let src = std::fs::File::open(&a).unwrap();
+            assert_eq!(
+                fclonefileat(src.as_raw_fd(), crate::stat::DARWIN_AT_FDCWD, cc.as_ptr(), 0),
+                0
+            );
+            assert_eq!(std::fs::read(&c).unwrap(), std::fs::read(&a).unwrap());
+        }
     }
 }

@@ -279,6 +279,26 @@ pub unsafe extern "C" fn IORegistryEntryGetRegistryEntryID(
     }
 }
 
+/// `kern_return_t IORegistryEntryGetName(io_registry_entry_t entry, io_name_t name)`.
+///
+/// `io_name_t` is a 128-byte NUL-terminated buffer.
+pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_char) -> KernReturn {
+    if name.is_null() || entry == 0 {
+        return NO_DEVICE;
+    }
+    let text = crate::api::device_for_service(entry)
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "IOService".to_string());
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(127);
+    // SAFETY: `io_name_t` is `char[128]`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), name.cast::<u8>(), len);
+        *name.add(len) = 0;
+    }
+    SUCCESS
+}
+
 fn property(device: &crate::hid::Device, key: &[u8]) -> CFTypeRef {
     let number = |value: i64| collections::new_number(collections::Number::Integer(value));
     match key {
@@ -751,6 +771,7 @@ exports::exports! {
         "IORegistryEntryFromPath" => IORegistryEntryFromPath,
         "IORegistryEntryGetParentEntry" => IORegistryEntryGetParentEntry,
         "IORegistryEntryGetRegistryEntryID" => IORegistryEntryGetRegistryEntryID,
+        "IORegistryEntryGetName" => IORegistryEntryGetName,
         "IORegistryEntryCreateCFProperty" => IORegistryEntryCreateCFProperty,
         "IORegistryEntryCreateCFProperties" => IORegistryEntryCreateCFProperties,
         "IORegistryEntrySearchCFProperty" => IORegistryEntrySearchCFProperty,
@@ -771,5 +792,22 @@ exports::exports! {
         "IORegisterForSystemPower" => IORegisterForSystemPower,
         "IODeregisterForSystemPower" => IODeregisterForSystemPower,
         "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_entry_get_name_handles_valid_and_null_entries() {
+        let mut buf = [0i8; 128];
+        unsafe {
+            assert_eq!(IORegistryEntryGetName(0, buf.as_mut_ptr()), NO_DEVICE);
+            assert_eq!(IORegistryEntryGetName(1, std::ptr::null_mut()), NO_DEVICE);
+            assert_eq!(IORegistryEntryGetName(999, buf.as_mut_ptr()), SUCCESS);
+            let name = std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
+            assert_eq!(name, "IOService");
+        }
     }
 }

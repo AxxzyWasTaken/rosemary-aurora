@@ -31,6 +31,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_kSecAttrService", "svce"),
     ("_kSecAttrAccount", "acct"),
     ("_kSecAttrServer", "srvr"),
+    ("_kSecAttrPort", "port"),
     ("_kSecAttrProtocol", "ptcl"),
     ("_kSecAttrProtocolFTPProxy", "ftpx"),
     ("_kSecAttrProtocolHTTPProxy", "htpx"),

@@ -155,6 +155,124 @@ pub unsafe extern "C" fn CGImageSourceCreateWithData(
     source as CFTypeRef
 }
 
+/// `CGImageSourceRef CGImageSourceCreateWithURL(CFURLRef, CFDictionaryRef)`.
+pub unsafe extern "C" fn CGImageSourceCreateWithURL(
+    url: CFTypeRef,
+    options: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: null or a live `CFURL`.
+    let Some(path) = (unsafe { corefoundation::url::as_url(url) }).and_then(|u| u.file_path())
+    else {
+        return std::ptr::null();
+    };
+    let Ok(bytes) = std::fs::read(prefix::ns::existing_host_path(&path)) else {
+        return std::ptr::null();
+    };
+    let data = corefoundation::collections::new_data(bytes);
+    // SAFETY: `data` is a live CFData just allocated above.
+    let source = unsafe { CGImageSourceCreateWithData(data, options) };
+    // SAFETY: `source` retained `data` if non-null.
+    unsafe { corefoundation::api::CFRelease(data) };
+    source
+}
+
+/// `CFDictionaryRef CGImageSourceCopyPropertiesAtIndex(CGImageSourceRef, size_t, CFDictionaryRef)`.
+pub unsafe extern "C" fn CGImageSourceCopyPropertiesAtIndex(
+    source: CFTypeRef,
+    index: usize,
+    _options: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: delegates decoding to `CGImageSourceCreateImageAtIndex`.
+    let image = unsafe { CGImageSourceCreateImageAtIndex(source, index, std::ptr::null()) };
+    if image.is_null() {
+        return std::ptr::null();
+    }
+    let (w, h) = (
+        // SAFETY: `image` is a live CGImage just created above.
+        unsafe { CGImageGetWidth(image) } as i64,
+        unsafe { CGImageGetHeight(image) } as i64,
+    );
+    // SAFETY: release our temporary decoded image.
+    unsafe { CGImageRelease(image) };
+    let w_num = corefoundation::collections::new_number(
+        corefoundation::collections::Number::Integer(w),
+    );
+    let h_num = corefoundation::collections::new_number(
+        corefoundation::collections::Number::Integer(h),
+    );
+    let pairs = [
+        (
+            foundation::notification::name_object("PixelWidth") as CFTypeRef,
+            w_num,
+        ),
+        (
+            foundation::notification::name_object("PixelHeight") as CFTypeRef,
+            h_num,
+        ),
+    ];
+    let dict = corefoundation::collections::new_dictionary(
+        &pairs,
+        corefoundation::callbacks::Policy::from_key_callbacks(),
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: `dict` retained both numbers.
+    unsafe {
+        corefoundation::api::CFRelease(w_num);
+        corefoundation::api::CFRelease(h_num);
+    }
+    dict
+}
+
+/// `CGImageRef CGImageSourceCreateThumbnailAtIndex(CGImageSourceRef, size_t, CFDictionaryRef)`.
+pub unsafe extern "C" fn CGImageSourceCreateThumbnailAtIndex(
+    source: CFTypeRef,
+    index: usize,
+    options: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: decodes the full image first.
+    let image = unsafe { CGImageSourceCreateImageAtIndex(source, index, options) };
+    if image.is_null() || options.is_null() {
+        return image;
+    }
+    let key = foundation::notification::name_object("kCGImageSourceThumbnailMaxPixelSize")
+        as CFTypeRef;
+    // SAFETY: `options` is a live dictionary when non-null.
+    let max_val = unsafe { corefoundation::api::CFDictionaryGetValue(options, key) };
+    let mut max_px = 0.0f64;
+    let has_max = !max_val.is_null()
+        && unsafe {
+            corefoundation::api::CFNumberGetValue(max_val, 13, (&mut max_px as *mut f64).cast())
+        } != 0
+        && max_px >= 1.0;
+    if !has_max {
+        return image;
+    }
+    let Some((src_w, src_h, bgra)) = image_bgra(image) else {
+        return image;
+    };
+    let longest = src_w.max(src_h) as f64;
+    if longest <= max_px {
+        return image;
+    }
+    let scale = max_px / longest;
+    let dst_w = ((src_w as f64) * scale).round().max(1.0) as usize;
+    let dst_h = ((src_h as f64) * scale).round().max(1.0) as usize;
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    for y in 0..dst_h {
+        let sy = (y * src_h / dst_h).min(src_h - 1);
+        for x in 0..dst_w {
+            let sx = (x * src_w / dst_w).min(src_w - 1);
+            let s = (sy * src_w + sx) * 4;
+            let d = (y * dst_w + x) * 4;
+            out[d..d + 4].copy_from_slice(&bgra[s..s + 4]);
+        }
+    }
+    // SAFETY: release full image now that thumbnail pixels are built.
+    unsafe { CGImageRelease(image) };
+    image_from_pixels(out, dst_w, dst_h, dst_w * 4, PREMULTIPLIED_BGRA)
+}
+
 /// `CFArrayRef CGImageSourceCopyTypeIdentifiers(void)`: the formats
 /// [`CGImageSourceCreateImageAtIndex`] can decode.
 pub unsafe extern "C" fn CGImageSourceCopyTypeIdentifiers() -> CFTypeRef {
@@ -295,6 +413,24 @@ pub unsafe extern "C" fn CGDataProviderRelease(provider: CFTypeRef) {
     if !provider.is_null() {
         unsafe { corefoundation::api::CFRelease(provider) };
     }
+}
+
+/// `CFDataRef CGDataProviderCopyData(CGDataProviderRef)`: returns a retained
+/// copy of the provider's byte buffer, or NULL for an invalid provider.
+pub unsafe extern "C" fn CGDataProviderCopyData(provider: CFTypeRef) -> CFTypeRef {
+    match provider_bytes(provider) {
+        Some(bytes) => corefoundation::collections::new_data(bytes.to_vec()),
+        None => std::ptr::null(),
+    }
+}
+
+/// `CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef)`: returns a retained
+/// ICC v4 sRGB display profile matching this runtime's drawing space.
+pub unsafe extern "C" fn CGColorSpaceCopyICCData(space: CFTypeRef) -> CFTypeRef {
+    if space.is_null() {
+        return std::ptr::null();
+    }
+    corefoundation::collections::new_data(crate::icc::srgb_profile())
 }
 
 fn is_image(image: CFTypeRef) -> bool {
@@ -490,6 +626,22 @@ pub unsafe extern "C" fn CGImageGetHeight(image: CFTypeRef) -> usize {
 
 pub unsafe extern "C" fn CGImageGetBitsPerComponent(image: CFTypeRef) -> usize {
     image_of(image).map_or(0, |image| image.bits_per_component)
+}
+
+pub unsafe extern "C" fn CGImageGetBitsPerPixel(image: CFTypeRef) -> usize {
+    image_of(image).map_or(0, |image| image.bits_per_pixel)
+}
+
+pub unsafe extern "C" fn CGImageGetBytesPerRow(image: CFTypeRef) -> usize {
+    image_of(image).map_or(0, |image| image.bytes_per_row)
+}
+
+pub unsafe extern "C" fn CGImageGetBitmapInfo(image: CFTypeRef) -> u32 {
+    image_of(image).map_or(0, |image| image.bitmap_info)
+}
+
+pub unsafe extern "C" fn CGImageGetDataProvider(image: CFTypeRef) -> CFTypeRef {
+    image_of(image).map_or(std::ptr::null(), |image| image.provider)
 }
 
 pub unsafe extern "C" fn CGImageGetAlphaInfo(image: CFTypeRef) -> u32 {

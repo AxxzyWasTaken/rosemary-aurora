@@ -93,6 +93,15 @@ pub fn set_integer_of(receiver: Id, name: &str, value: usize) {
     objc::arc::set_associated_word(receiver, objc::sel::get(name) as *const c_void, value);
 }
 
+pub fn set_object_for(receiver: Id, name: &str, value: Id) {
+    objc::arc::set_associated_with_policy(
+        receiver,
+        objc::sel::get(name) as *const c_void,
+        value,
+        1,
+    );
+}
+
 /// Install the accessors of a list of properties.
 ///
 /// `object retained "textField", "setTextField:";` and so on; the kinds are

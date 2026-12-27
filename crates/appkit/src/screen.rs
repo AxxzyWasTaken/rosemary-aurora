@@ -609,6 +609,143 @@ pub unsafe extern "C" fn CGDisplayRestoreColorSyncSettings() {
     GAMMA.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// `void CGRestorePermanentDisplayConfiguration(void)`: restores display gamma
+/// and configuration state cleanly.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRestorePermanentDisplayConfiguration() {
+    // SAFETY: clears any stored display gamma overrides.
+    unsafe { CGDisplayRestoreColorSyncSettings() };
+}
+
+/// `CGSConnectionID CGSMainConnectionID(void)`: private WindowServer connection
+/// identifier queried by terminal/window utilities (e.g. winit/Alacritty).
+#[allow(non_snake_case)]
+pub extern "C" fn CGSMainConnectionID() -> u32 {
+    1
+}
+
+/// `CGError CGSSetWindowBackgroundBlurRadius(CGSConnectionID, NSInteger, int)`:
+/// no-op returning `kCGErrorSuccess` (0).
+#[allow(non_snake_case)]
+pub extern "C" fn CGSSetWindowBackgroundBlurRadius(_cid: u32, _wid: isize, _radius: i32) -> i32 {
+    0
+}
+
+/// `CGImageRef CGDisplayCreateImage(CGDirectDisplayID)`: returns NULL when
+/// desktop screen capture is not exposed to the guest.
+#[allow(non_snake_case)]
+pub extern "C" fn CGDisplayCreateImage(_display: u32) -> corefoundation::base::CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CGDisplayStreamRef CGDisplayStreamCreate(...)`: returns NULL (screen
+/// streaming unavailable on this host).
+#[allow(non_snake_case)]
+pub extern "C" fn CGDisplayStreamCreate(
+    _display: u32,
+    _output_width: usize,
+    _output_height: usize,
+    _pixel_format: i32,
+    _properties: corefoundation::base::CFTypeRef,
+    _handler: objc::object::Id,
+) -> corefoundation::base::CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CFRunLoopSourceRef CGDisplayStreamGetRunLoopSource(CGDisplayStreamRef)`.
+#[allow(non_snake_case)]
+pub extern "C" fn CGDisplayStreamGetRunLoopSource(
+    _stream: corefoundation::base::CFTypeRef,
+) -> corefoundation::base::CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CGError CGDisplayStreamStart(CGDisplayStreamRef)`: returns `kCGErrorFailure`
+/// for a null/unavailable stream.
+#[allow(non_snake_case)]
+pub extern "C" fn CGDisplayStreamStart(_stream: corefoundation::base::CFTypeRef) -> i32 {
+    1000
+}
+
+/// `CGError CGDisplayStreamStop(CGDisplayStreamRef)`.
+#[allow(non_snake_case)]
+pub extern "C" fn CGDisplayStreamStop(_stream: corefoundation::base::CFTypeRef) -> i32 {
+    0
+}
+
+/// `const CGRect *CGDisplayStreamUpdateGetRects(CGDisplayStreamUpdateRef,
+/// CGDisplayStreamUpdateRectType, size_t *rectCount)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGDisplayStreamUpdateGetRects(
+    _update: corefoundation::base::CFTypeRef,
+    _rect_type: i32,
+    rect_count: *mut usize,
+) -> *const NSRect {
+    if !rect_count.is_null() {
+        // SAFETY: optional writable count out-parameter.
+        unsafe { rect_count.write(0) };
+    }
+    std::ptr::null()
+}
+
+/// `CFArrayRef CGWindowListCopyWindowInfo(CGWindowListOption, CGWindowID)`:
+/// returns an empty immutable `CFArrayRef` when no cross-process window list is
+/// exposed.
+#[allow(non_snake_case)]
+pub extern "C" fn CGWindowListCopyWindowInfo(
+    _option: u32,
+    _relative_to_window: u32,
+) -> corefoundation::base::CFTypeRef {
+    corefoundation::collections::new_array(
+        &[],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    )
+}
+
+/// `CFArrayRef CGWindowListCreateDescriptionFromArray(CFArrayRef)`.
+#[allow(non_snake_case)]
+pub extern "C" fn CGWindowListCreateDescriptionFromArray(
+    _window_array: corefoundation::base::CFTypeRef,
+) -> corefoundation::base::CFTypeRef {
+    corefoundation::collections::new_array(
+        &[],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    )
+}
+
+/// `CGImageRef CGWindowListCreateImage(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption)`.
+#[allow(non_snake_case)]
+pub extern "C" fn CGWindowListCreateImage(
+    _bounds: NSRect,
+    _list_option: u32,
+    _window_id: u32,
+    _image_option: u32,
+) -> corefoundation::base::CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CGImageRef CGWindowListCreateImageFromArray(CGRect, CFArrayRef, CGWindowImageOption)`.
+#[allow(non_snake_case)]
+pub extern "C" fn CGWindowListCreateImageFromArray(
+    _bounds: NSRect,
+    _window_array: corefoundation::base::CFTypeRef,
+    _image_option: u32,
+) -> corefoundation::base::CFTypeRef {
+    std::ptr::null()
+}
+
+/// `bool ColorSyncIterateDeviceProfiles(ColorSyncDeviceProfileIterateCallback, void *)`:
+/// succeeds with zero custom device profiles enumerated on this host.
+#[allow(non_snake_case)]
+pub extern "C" fn ColorSyncIterateDeviceProfiles(
+    _callback: *const c_void,
+    _user_info: *mut c_void,
+) -> u8 {
+    1
+}
+
 /// `CGRect CGDisplayBounds(CGDirectDisplayID)`.
 ///
 /// CoreGraphics measures the global display space from the **top left** with y
@@ -830,6 +967,13 @@ pub unsafe extern "C" fn CGDisplayIsAsleep(_display: u32) -> u32 {
 /// display in it.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGDisplayMirrorsDisplay(_display: u32) -> u32 {
+    0
+}
+
+/// `boolean_t CGDisplayIsInMirrorSet(CGDirectDisplayID)`: displays here are not
+/// mirrored, so returns 0 (false).
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGDisplayIsInMirrorSet(_display: u32) -> u32 {
     0
 }
 

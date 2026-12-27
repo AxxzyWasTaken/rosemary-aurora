@@ -764,6 +764,114 @@ pub unsafe extern "C" fn host_info(
     }
 }
 
+const PROCESSOR_BASIC_INFO: i32 = 1;
+const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
+
+/// Read per-CPU tick counters in Darwin order (`user, system, idle, nice`) from
+/// `/proc/stat`, falling back to zeroes when unavailable.
+fn per_cpu_ticks(ncpu: usize) -> Vec<[u32; 4]> {
+    let mut rows = vec![[0u32; 4]; ncpu];
+    let Ok(stat) = std::fs::read_to_string("/proc/stat") else {
+        return rows;
+    };
+    for line in stat.lines() {
+        let Some(rest) = line.strip_prefix("cpu") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(index_str) = fields.next() else {
+            continue;
+        };
+        let Ok(index) = index_str.parse::<usize>() else {
+            continue;
+        };
+        if index >= ncpu {
+            continue;
+        }
+        let next_u32 = |it: &mut std::str::SplitWhitespace<'_>| {
+            it.next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0) as u32
+        };
+        // Linux `/proc/stat` order: user, nice, system, idle, ...
+        let user = next_u32(&mut fields);
+        let nice = next_u32(&mut fields);
+        let system = next_u32(&mut fields);
+        let idle = next_u32(&mut fields);
+        rows[index] = [user, system, idle, nice];
+    }
+    rows
+}
+
+/// `kern_return_t host_processor_info(host_t host, processor_flavor_t flavor,
+/// natural_t *out_processor_count, processor_info_array_t *out_processor_info,
+/// mach_msg_type_number_t *out_processor_infoCnt)`
+///
+/// Allocates `out_processor_info` with `vm_allocate` so the caller can free it
+/// with `vm_deallocate` as on macOS.
+///
+/// # Safety
+///
+/// All three out-pointers are non-null and writable.
+pub unsafe extern "C" fn host_processor_info(
+    host: Name,
+    flavor: i32,
+    out_processor_count: *mut u32,
+    out_processor_info: *mut *mut i32,
+    out_processor_info_cnt: *mut u32,
+) -> i32 {
+    if host != HOST_SELF
+        || out_processor_count.is_null()
+        || out_processor_info.is_null()
+        || out_processor_info_cnt.is_null()
+    {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let ncpu = crate::sysctl::ncpu().max(1) as usize;
+    let words: Vec<i32> = match flavor {
+        PROCESSOR_BASIC_INFO => {
+            let arch = crate::sysctl::guest_arch();
+            let mut out = Vec::with_capacity(ncpu * 5);
+            for slot in 0..ncpu {
+                out.push(arch.cpu_type());
+                out.push(arch.cpu_subtype());
+                out.push(1); // running
+                out.push(slot as i32);
+                out.push(i32::from(slot == 0)); // is_master
+            }
+            out
+        }
+        PROCESSOR_CPU_LOAD_INFO => {
+            let ticks = per_cpu_ticks(ncpu);
+            let mut out = Vec::with_capacity(ncpu * 4);
+            for row in ticks {
+                for tick in row {
+                    out.push(tick as i32);
+                }
+            }
+            out
+        }
+        _ => return KERN_INVALID_ARGUMENT,
+    };
+    let bytes = (words.len() * size_of::<i32>()) as u64;
+    let mut address: u64 = 0;
+    // `VM_FLAGS_ANYWHERE` is 1.
+    let rc = unsafe {
+        crate::mach::vm::vm_allocate(crate::mach::space::TASK_SELF, &raw mut address, bytes, 1)
+    };
+    if rc != KERN_SUCCESS {
+        return rc;
+    }
+    // SAFETY: `vm_allocate` returned a writable mapping of at least `bytes` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), address as usize as *mut i32, words.len());
+        *out_processor_count = ncpu as u32;
+        *out_processor_info = address as usize as *mut i32;
+        *out_processor_info_cnt = words.len() as u32;
+    }
+    KERN_SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,5 +1153,53 @@ mod tests {
             KERN_SUCCESS
         );
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn host_processor_info_returns_per_cpu_basic_and_load_info() {
+        let mut ncpu = 0u32;
+        let mut info: *mut i32 = std::ptr::null_mut();
+        let mut cnt = 0u32;
+        unsafe {
+            assert_eq!(
+                host_processor_info(
+                    HOST_SELF,
+                    PROCESSOR_CPU_LOAD_INFO,
+                    &raw mut ncpu,
+                    &raw mut info,
+                    &raw mut cnt
+                ),
+                KERN_SUCCESS
+            );
+            assert!(ncpu >= 1);
+            assert!(!info.is_null());
+            assert_eq!(cnt, ncpu * 4);
+            let rc = crate::mach::vm::vm_deallocate(
+                TASK_SELF,
+                info as usize as u64,
+                (cnt as usize * size_of::<i32>()) as u64,
+            );
+            assert_eq!(rc, KERN_SUCCESS);
+
+            assert_eq!(
+                host_processor_info(
+                    HOST_SELF,
+                    PROCESSOR_BASIC_INFO,
+                    &raw mut ncpu,
+                    &raw mut info,
+                    &raw mut cnt
+                ),
+                KERN_SUCCESS
+            );
+            assert_eq!(cnt, ncpu * 5);
+            assert_eq!(*info.add(2), 1, "CPU 0 running");
+            assert_eq!(*info.add(4), 1, "CPU 0 is master");
+            let rc = crate::mach::vm::vm_deallocate(
+                TASK_SELF,
+                info as usize as u64,
+                (cnt as usize * size_of::<i32>()) as u64,
+            );
+            assert_eq!(rc, KERN_SUCCESS);
+        }
     }
 }

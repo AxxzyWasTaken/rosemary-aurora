@@ -743,6 +743,9 @@ pub(crate) fn install() {
         // so which edges may be is not kept.
         "setEdgeAntialiasingMask:" => ignore_integer, c"v20@0:8I16";
     });
+    crate::props::properties!(class, {
+        copied "filters", "setFilters:";
+    });
     let metal = objc::class::lookup(c"CAMetalLayer").expect("declared before its methods");
     methods!(metal, {
         "setDevice:" => set_device, c"v24@0:8@16";

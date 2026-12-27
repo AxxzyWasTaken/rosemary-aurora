@@ -75,7 +75,7 @@ static FRAMEWORKS: &[Framework] = &[
     Framework {
         leaf: "CoreFoundation",
         version: 'A',
-        umbrellas: &[],
+        umbrellas: &["SystemConfiguration"],
         provide: Some(corefoundation::provide),
         data: Some(corefoundation_data),
         symbol: Some(corefoundation::symbol),
@@ -187,10 +187,13 @@ static FRAMEWORKS: &[Framework] = &[
     Framework {
         leaf: "AppKit",
         version: 'C',
-        // The Carbon keyboard symbols are implemented by AppKit.
+        // The Carbon keyboard, QuartzCore, ImageIO, and ColorSync symbols are implemented by AppKit.
         umbrellas: &[
             "Cocoa",
             "CoreGraphics",
+            "QuartzCore",
+            "ImageIO",
+            "ColorSync",
             "Carbon.framework/Versions/A/Frameworks/HIToolbox",
         ],
         provide: Some(appkit::provide),

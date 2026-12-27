@@ -725,6 +725,79 @@ unsafe extern "C" fn set_icon_for_file(
     0
 }
 
+/// `-selectFile:inFileViewerRootedAtPath:`: reveals the file's parent directory
+/// in the host file manager when possible.
+unsafe extern "C" fn select_file_in_viewer(
+    _receiver: Id,
+    _sel: Sel,
+    full_path: Id,
+    root_path: Id,
+) -> u8 {
+    let chosen = if !full_path.is_null() {
+        full_path
+    } else if !root_path.is_null() {
+        root_path
+    } else {
+        return 0;
+    };
+    // SAFETY: an `NSString`.
+    let bytes = unsafe { foundation::string::bytes(chosen) };
+    let Ok(guest) = std::str::from_utf8(&bytes) else {
+        return 0;
+    };
+    let host = prefix::ns::host_path(guest);
+    let dir = if host.is_dir() {
+        host.as_path()
+    } else {
+        host.parent().unwrap_or(host.as_path())
+    };
+    let url = corefoundation::url::new_file_url(&dir.to_string_lossy(), true);
+    let text = unsafe { corefoundation::url::as_url(url) }.map(|u| u.text.clone());
+    unsafe { corefoundation::api::CFRelease(url) };
+    text.is_some_and(|t| sdl3::open_url(&t)).into()
+}
+
+/// `-setDefaultApplicationAtURL:toOpenURLsWithScheme:completionHandler:`:
+/// invokes the completion block asynchronously with nil error (host default URL
+/// scheme registration is managed outside the guest).
+unsafe extern "C" fn set_default_application_for_scheme(
+    _receiver: Id,
+    _sel: Sel,
+    _app_url: Id,
+    _scheme: Id,
+    handler: Id,
+) {
+    if handler.is_null() {
+        return;
+    }
+    struct SchemeCompletion {
+        handler: Id,
+    }
+    unsafe extern "C" fn run_completion(context: *mut std::ffi::c_void) {
+        // SAFETY: box created below and consumed once.
+        let done = *unsafe { Box::from_raw(context.cast::<SchemeCompletion>()) };
+        if let Some(invoke) = unsafe { objc::block::invoke(done.handler) } {
+            // SAFETY: `void (^)(NSError * _Nullable error)`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Id) = std::mem::transmute(invoke);
+                darwin::call_as_darwin!(f(done.handler, std::ptr::null_mut()));
+            }
+        }
+        objc::block::release(done.handler);
+    }
+    let context = Box::into_raw(Box::new(SchemeCompletion {
+        handler: objc::block::copy(handler),
+    }));
+    // SAFETY: consumed once by `run_completion`.
+    unsafe {
+        darwin::dispatch::queue::async_f(
+            darwin::dispatch::queue::get_global_queue(0, 0),
+            context as u64,
+            run_completion as *const () as u64,
+        );
+    }
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSWorkspace").expect("declared before its methods");
     class_methods!(class, {
@@ -758,6 +831,9 @@ pub(crate) fn install() {
         "iconForContentType:" => icon_for_file_type, c"@24@0:8@16";
         "isFilePackageAtPath:" => is_file_package, c"c24@0:8@16";
         "setIcon:forFile:options:" => set_icon_for_file, c"c40@0:8@16@24Q32";
+        "selectFile:inFileViewerRootedAtPath:" => select_file_in_viewer, c"c32@0:8@16@24";
+        "setDefaultApplicationAtURL:toOpenURLsWithScheme:completionHandler:" =>
+            set_default_application_for_scheme, c"v40@0:8@16@24@?32";
     });
 
     let configuration =

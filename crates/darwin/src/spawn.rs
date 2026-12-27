@@ -1421,6 +1421,28 @@ pub unsafe extern "C" fn attr_setarchpref_np(
     unsafe { attr_setbinpref_np(at, count, prefs, taken) }
 }
 
+/// `int posix_spawnattr_setexceptionports_np(posix_spawnattr_t *,
+/// exception_mask_t, mach_port_t, exception_behavior_t, thread_state_flavor_t)`
+///
+/// Accepted after validating the attribute handle: exception ports are not
+/// delivered across `posix_spawn` here.
+///
+/// # Safety
+///
+/// `at` holds this module's attribute object.
+pub unsafe extern "C" fn attr_setexceptionports_np(
+    at: *mut c_void,
+    _mask: u32,
+    _new_port: u32,
+    _behavior: i32,
+    _new_flavor: i32,
+) -> c_int {
+    match unsafe { object::<Attributes>(at) } {
+        Some(_) => 0,
+        None => libc::EINVAL,
+    }
+}
+
 /// Spawn a child for a framework's process API, such as `NSTask`.
 ///
 /// Launched as the guest's own `posix_spawn` would launch it, so `path` and
@@ -1557,6 +1579,7 @@ exports::exports! {
         "posix_spawnattr_setsigdefault" => attr_setsigdefault,
         "posix_spawnattr_setbinpref_np" => attr_setbinpref_np,
         "posix_spawnattr_setarchpref_np" => attr_setarchpref_np,
+        "posix_spawnattr_setexceptionports_np" => attr_setexceptionports_np,
     }
 }
 
@@ -1806,5 +1829,17 @@ mod tests {
         assert_eq!(unsafe { libc::sigismember(&set, libc::SIGINT) }, 1);
         // SAFETY: as above; nothing else was asked for.
         assert_eq!(unsafe { libc::sigismember(&set, libc::SIGQUIT) }, 0);
+    }
+
+    #[test]
+    fn spawnattr_setexceptionports_np_validates_attr_handle() {
+        let mut slot: *mut c_void = std::ptr::null_mut();
+        let at = &mut slot as *mut _ as *mut c_void;
+        unsafe {
+            assert_eq!(attr_setexceptionports_np(at, 1, 0, 1, 0), libc::EINVAL);
+            assert_eq!(attr_init(at), 0);
+            assert_eq!(attr_setexceptionports_np(at, 1, 0, 1, 0), 0);
+            assert_eq!(attr_destroy(at), 0);
+        }
     }
 }

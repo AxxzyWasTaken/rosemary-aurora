@@ -3984,6 +3984,124 @@ unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
 unsafe extern "C" fn ignored_integer(_receiver: Id, _sel: Sel, _value: isize) {}
 
+unsafe extern "C" fn begin_dragging_session(
+    _receiver: Id,
+    _sel: Sel,
+    _items: Id,
+    _event: Id,
+    _source: Id,
+) -> Id {
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn dragging_item_init_with_writer(receiver: Id, _sel: Sel, writer: Id) -> Id {
+    crate::props::set_object_for(receiver, "item", writer);
+    receiver
+}
+
+unsafe extern "C" fn dragging_item_set_frame_contents(
+    receiver: Id,
+    _sel: Sel,
+    _frame: NSRect,
+    contents: Id,
+) {
+    crate::props::set_object_for(receiver, "contents", contents);
+}
+
+unsafe extern "C" fn dragging_item_set_frame(_receiver: Id, _sel: Sel, _frame: NSRect) {}
+
+unsafe extern "C" fn dragging_image_component_with_key(class: Id, _sel: Sel, key: Id) -> Id {
+    // SAFETY: `class` is `NSDraggingImageComponent` or a subclass.
+    let obj = unsafe {
+        objc::object::create_instance(
+            objc::class::from_ptr(class as *const objc::class::Class).expect("a class"),
+            0,
+        )
+    };
+    crate::props::set_object_for(obj, "key", key);
+    objc::arc::autorelease(obj)
+}
+
+unsafe extern "C" fn dragging_image_component_init_with_key(receiver: Id, _sel: Sel, key: Id) -> Id {
+    crate::props::set_object_for(receiver, "key", key);
+    receiver
+}
+
+static SHARED_DOCUMENT_CONTROLLER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static RECENT_DOCUMENT_URLS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "C" fn shared_document_controller(class: Id, _sel: Sel) -> Id {
+    *SHARED_DOCUMENT_CONTROLLER.get_or_init(|| {
+        // SAFETY: `class` is `NSDocumentController`.
+        let obj = unsafe {
+            objc::object::create_instance(
+                objc::class::from_ptr(class as *const objc::class::Class).expect("a class"),
+                0,
+            )
+        };
+        objc::arc::retain(obj);
+        obj as usize
+    }) as Id
+}
+
+unsafe extern "C" fn note_new_recent_document_url(_receiver: Id, _sel: Sel, url: Id) {
+    if url.is_null() {
+        return;
+    }
+    let mut recents = RECENT_DOCUMENT_URLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let retained = objc::arc::retain(url) as usize;
+    recents.retain(|&u| {
+        if u == retained {
+            objc::arc::release(u as Id);
+            false
+        } else {
+            true
+        }
+    });
+    recents.insert(0, retained);
+}
+
+unsafe extern "C" fn recent_document_urls(_receiver: Id, _sel: Sel) -> Id {
+    let values: Vec<*const c_void> = RECENT_DOCUMENT_URLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&u| u as *const c_void)
+        .collect();
+    let array = corefoundation::collections::new_array(
+        &values,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: a fresh immutable CFArray.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+}
+
+unsafe extern "C" fn clear_recent_documents(_receiver: Id, _sel: Sel, _sender: Id) {
+    let mut recents = RECENT_DOCUMENT_URLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for u in recents.drain(..) {
+        objc::arc::release(u as Id);
+    }
+}
+
+unsafe extern "C" fn empty_documents(_receiver: Id, _sel: Sel) -> Id {
+    let array = corefoundation::collections::new_array(
+        &[],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: a fresh immutable CFArray.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+}
+
+unsafe extern "C" fn current_document(_receiver: Id, _sel: Sel) -> Id {
+    std::ptr::null_mut()
+}
+
 /// `-addCursorRect:cursor:`, which is only ever called from inside a view's own
 /// `-resetCursorRects`: the rectangle it records lasts until the next
 /// `-discardCursorRects`, and [`crate::cursor`] decides from the whole set
@@ -4172,6 +4290,8 @@ pub(crate) fn install() {
         // no observable result other than which future drag messages arrive.
         "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
         "unregisterDraggedTypes" => ignored, c"v16@0:8";
+        "beginDraggingSessionWithItems:event:source:" => begin_dragging_session,
+            c"@40@0:8@16@24@32";
         "setAutoresizingMask:" => set_autoresizing_mask, c"v24@0:8Q16";
         "autoresizingMask" => autoresizing_mask, c"Q16@0:8";
         "setAutoresizesSubviews:" => set_autoresizes_subviews, c"v20@0:8c16";
@@ -4218,6 +4338,46 @@ pub(crate) fn install() {
         "allowedTouchTypes" => allowed_touch_types, c"Q16@0:8";
         "setClipsToBounds:" => set_clips_to_bounds, c"v20@0:8c16";
         "clipsToBounds" => clips_to_bounds, c"c16@0:8";
+    });
+
+    let drag_item = objc::class::lookup(c"NSDraggingItem").expect("declared before its methods");
+    methods!(drag_item, {
+        "initWithPasteboardWriter:" => dragging_item_init_with_writer, c"@24@0:8@16";
+        "setDraggingFrame:" => dragging_item_set_frame,
+            c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "setDraggingFrame:contents:" => dragging_item_set_frame_contents,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+    });
+    crate::props::properties!(drag_item, {
+        retained "item", "setItem:";
+        copied "imageComponentsProvider", "setImageComponentsProvider:";
+    });
+
+    let drag_comp =
+        objc::class::lookup(c"NSDraggingImageComponent").expect("declared before its methods");
+    crate::define::class_methods!(drag_comp, {
+        "draggingImageComponentWithKey:" => dragging_image_component_with_key, c"@24@0:8@16";
+    });
+    methods!(drag_comp, {
+        "initWithKey:" => dragging_image_component_init_with_key, c"@24@0:8@16";
+        "setFrame:" => dragging_item_set_frame, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+    });
+    crate::props::properties!(drag_comp, {
+        copied "key", "setKey:";
+        retained "contents", "setContents:";
+    });
+
+    let doc_ctrl =
+        objc::class::lookup(c"NSDocumentController").expect("declared before its methods");
+    crate::define::class_methods!(doc_ctrl, {
+        "sharedDocumentController" => shared_document_controller, c"@16@0:8";
+    });
+    methods!(doc_ctrl, {
+        "noteNewRecentDocumentURL:" => note_new_recent_document_url, c"v24@0:8@16";
+        "recentDocumentURLs" => recent_document_urls, c"@16@0:8";
+        "clearRecentDocuments:" => clear_recent_documents, c"v24@0:8@16";
+        "documents" => empty_documents, c"@16@0:8";
+        "currentDocument" => current_document, c"@16@0:8";
     });
 }
 

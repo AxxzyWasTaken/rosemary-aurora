@@ -224,8 +224,13 @@ unsafe fn fire_held(object: Id) {
         )
     };
     if !block.is_null() {
-        // SAFETY: a copied `void (^)(NSTimer *)`.
-        unsafe { crate::block::call_with(block, object) };
+        if passes_timer != 0 {
+            // SAFETY: a copied `void (^)(NSTimer *)`.
+            unsafe { crate::block::call_with(block, object) };
+        } else {
+            // SAFETY: a copied `void (^)(void)`.
+            unsafe { crate::block::call(block) };
+        }
         if repeats == 0 {
             // SAFETY: `-invalidate` is `void (id, SEL)`.
             unsafe { invalidate(object, objc::sel::get("invalidate")) };
@@ -580,6 +585,35 @@ unsafe extern "C" fn run_until_date(receiver: Id, sel: Sel, limit: Id) {
     unsafe { run_mode_before_date(receiver, sel, std::ptr::null_mut(), limit) };
 }
 
+/// `-performInModes:block:` — schedule a `void (^)(void)` on the run loop.
+unsafe extern "C" fn perform_in_modes_block(
+    _receiver: Id,
+    _sel: Sel,
+    _modes: Id,
+    block: Id,
+) {
+    if block.is_null() {
+        return;
+    }
+    let object = make(
+        0.0,
+        std::ptr::null_mut(),
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        false,
+        false,
+        false,
+    );
+    timer_of(object).block = objc::block::copy(block);
+    add_to_main_loop(object);
+}
+
+/// `-performBlock:` — schedule a `void (^)(void)` on the run loop in the default mode.
+unsafe extern "C" fn perform_block(receiver: Id, sel: Sel, block: Id) {
+    // SAFETY: delegates to `-performInModes:block:` with nil modes.
+    unsafe { perform_in_modes_block(receiver, sel, std::ptr::null_mut(), block) };
+}
+
 pub(crate) fn install() {
     let nsobject = objc::class::lookup(c"NSObject").expect("the runtime's own NSObject");
     methods!(nsobject, {
@@ -648,6 +682,8 @@ pub(crate) fn install() {
         "addTimer:forMode:" => add_timer_for_mode, c"v32@0:8@16@24";
         "runMode:beforeDate:" => run_mode_before_date, c"B32@0:8@16@24";
         "runUntilDate:" => run_until_date, c"v24@0:8@16";
+        "performInModes:block:" => perform_in_modes_block, c"v32@0:8@16@?24";
+        "performBlock:" => perform_block, c"v24@0:8@?16";
         "getCFRunLoop" => get_cf_run_loop, c"^v16@0:8";
         "currentMode" => current_mode, c"@16@0:8";
     });
@@ -936,5 +972,37 @@ mod tests {
                 0.0
             );
         }
+    }
+
+    #[test]
+    fn run_loop_perform_in_modes_block_fires_void_block() {
+        static FIRED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn bump(_block: Id) {
+            FIRED.fetch_add(1, Ordering::SeqCst);
+        }
+        crate::bootstrap();
+        FIRED.store(0, Ordering::SeqCst);
+        let block = crate::block::fake::block(bump as *const c_void);
+        let rl_class = objc::class::lookup(c"NSRunLoop").expect("NSRunLoop");
+        unsafe {
+            let rl = current_run_loop(objc::class::ptr(rl_class) as Id, objc::sel::get("mainRunLoop"));
+            perform_in_modes_block(
+                rl,
+                objc::sel::get("performInModes:block:"),
+                std::ptr::null_mut(),
+                block.id(),
+            );
+        }
+        for _ in 0..5 {
+            corefoundation::runloop::main().run_in_mode(
+                corefoundation::runloop::DEFAULT_MODE,
+                0.02,
+                true,
+            );
+            if FIRED.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+        }
+        assert_eq!(FIRED.load(Ordering::SeqCst), 1);
     }
 }

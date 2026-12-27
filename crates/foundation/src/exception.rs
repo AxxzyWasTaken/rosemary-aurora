@@ -81,6 +81,59 @@ unsafe extern "C" fn exception_with(
     objc::arc::autorelease(exception)
 }
 
+static ASSERTION_HANDLER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+unsafe extern "C" fn current_handler(class: Id, _sel: Sel) -> Id {
+    *ASSERTION_HANDLER.get_or_init(|| {
+        // SAFETY: `class` is `NSAssertionHandler`, registered in `install()`.
+        let object = unsafe {
+            objc::object::create_instance(
+                objc::class::from_ptr(class as *const objc::class::Class).expect("a class"),
+                0,
+            )
+        };
+        objc::arc::retain(object);
+        object as usize
+    }) as Id
+}
+
+unsafe extern "C" fn handle_failure_in_method(
+    _receiver: Id,
+    _sel: Sel,
+    selector: Sel,
+    _object: Id,
+    file: Id,
+    line: isize,
+    description: Id,
+) {
+    let sel_name = if selector.is_null() {
+        "<unknown>".to_string()
+    } else {
+        // SAFETY: `selector` is a live ObjC selector.
+        unsafe { std::ffi::CStr::from_ptr(objc::sel::name(selector)) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let file_name = String::from_utf8_lossy(&unsafe { crate::string::bytes(file) }).into_owned();
+    let desc = String::from_utf8_lossy(&unsafe { crate::string::bytes(description) }).into_owned();
+    eprintln!("NSAssertionHandler: failure in method {sel_name} at {file_name}:{line}: {desc}");
+}
+
+unsafe extern "C" fn handle_failure_in_function(
+    _receiver: Id,
+    _sel: Sel,
+    function_name: Id,
+    file: Id,
+    line: isize,
+    description: Id,
+) {
+    let func =
+        String::from_utf8_lossy(&unsafe { crate::string::bytes(function_name) }).into_owned();
+    let file_name = String::from_utf8_lossy(&unsafe { crate::string::bytes(file) }).into_owned();
+    let desc = String::from_utf8_lossy(&unsafe { crate::string::bytes(description) }).into_owned();
+    eprintln!("NSAssertionHandler: failure in function {func} at {file_name}:{line}: {desc}");
+}
+
 pub(crate) fn install() {
     let class = corefoundation::base::register(c"NSException", None, INSTANCE_SIZE, false);
     class_methods!(class, {
@@ -91,6 +144,18 @@ pub(crate) fn install() {
         "name" => name, c"@16@0:8";
         "reason" => reason, c"@16@0:8";
         "userInfo" => user_info, c"@16@0:8";
+    });
+
+    let handler =
+        corefoundation::base::register(c"NSAssertionHandler", None, size_of::<usize>(), false);
+    class_methods!(handler, {
+        "currentHandler" => current_handler, c"@16@0:8";
+    });
+    methods!(handler, {
+        "handleFailureInMethod:object:file:lineNumber:description:"
+            => handle_failure_in_method, c"v56@0:8:16@24@32q40@48";
+        "handleFailureInFunction:file:lineNumber:description:"
+            => handle_failure_in_function, c"v48@0:8@16@24q32@40";
     });
 }
 
@@ -116,6 +181,38 @@ mod tests {
             assert_eq!(name(e, objc::sel::get("name")), text);
             assert_eq!(reason(e, objc::sel::get("reason")), why);
             assert!(user_info(e, objc::sel::get("userInfo")).is_null());
+        }
+    }
+
+    #[test]
+    fn assertion_handler_is_a_singleton_and_handles_failures() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSAssertionHandler").expect("NSAssertionHandler");
+        let file = crate::string::from_str("test.m");
+        let desc = crate::string::from_str("invariant check");
+        let func = crate::string::from_str("my_func");
+        unsafe {
+            let h1 = current_handler(objc::class::ptr(class) as Id, objc::sel::get("currentHandler"));
+            let h2 = current_handler(objc::class::ptr(class) as Id, objc::sel::get("currentHandler"));
+            assert!(!h1.is_null());
+            assert_eq!(h1, h2);
+            handle_failure_in_method(
+                h1,
+                objc::sel::get("handleFailureInMethod:object:file:lineNumber:description:"),
+                objc::sel::get("foo"),
+                std::ptr::null_mut(),
+                file,
+                42,
+                desc,
+            );
+            handle_failure_in_function(
+                h1,
+                objc::sel::get("handleFailureInFunction:file:lineNumber:description:"),
+                func,
+                file,
+                43,
+                desc,
+            );
         }
     }
 }

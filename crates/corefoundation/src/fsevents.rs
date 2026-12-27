@@ -19,18 +19,15 @@ pub struct Stream {
     _callback: Option<Callback>,
     info: *const c_void,
     release: Option<unsafe extern "C" fn(*const c_void)>,
+    device: i32,
     valid: AtomicBool,
     started: AtomicBool,
 }
 
-pub unsafe extern "C" fn create(
-    _allocator: CFTypeRef,
+fn create_with_device(
     callback: Option<Callback>,
     context: *const Context,
-    _paths: CFTypeRef,
-    _since_when: u64,
-    _latency: f64,
-    _flags: u32,
+    device: i32,
 ) -> *const Stream {
     let (info, release) = if context.is_null() {
         (std::ptr::null(), None)
@@ -48,30 +45,52 @@ pub unsafe extern "C" fn create(
         _callback: callback,
         info,
         release,
+        device,
         valid: AtomicBool::new(true),
         started: AtomicBool::new(false),
     }))
+}
+
+pub unsafe extern "C" fn create(
+    _allocator: CFTypeRef,
+    callback: Option<Callback>,
+    context: *const Context,
+    _paths: CFTypeRef,
+    _since_when: u64,
+    _latency: f64,
+    _flags: u32,
+) -> *const Stream {
+    create_with_device(callback, context, 0)
 }
 
 /// `FSEventStreamCreateRelativeToDevice`: as [`create`], with paths relative
 /// to a device's root.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn create_relative_to_device(
-    allocator: CFTypeRef,
+    _allocator: CFTypeRef,
     callback: Option<Callback>,
     context: *const Context,
-    _device: i32,
-    paths: CFTypeRef,
-    since_when: u64,
-    latency: f64,
-    flags: u32,
+    device: i32,
+    _paths: CFTypeRef,
+    _since_when: u64,
+    _latency: f64,
+    _flags: u32,
 ) -> *const Stream {
-    // SAFETY: the caller's obligations are `create`'s.
-    unsafe {
-        create(
-            allocator, callback, context, paths, since_when, latency, flags,
-        )
-    }
+    create_with_device(callback, context, device)
+}
+
+/// `dev_t FSEventStreamGetDeviceBeingWatched(ConstFSEventStreamRef)`: the
+/// device passed to `FSEventStreamCreateRelativeToDevice`, or `0` for a
+/// host-wide stream.
+pub unsafe extern "C" fn get_device_being_watched(stream: *const Stream) -> i32 {
+    // SAFETY: null or a live stream returned by `create*`.
+    unsafe { stream.as_ref() }.map_or(0, |s| s.device)
+}
+
+/// `Boolean FSEventsPurgeEventsForDeviceUpToEventId(dev_t, FSEventStreamEventId)`:
+/// no historical event log is stored on this host, so purging succeeds immediately.
+pub extern "C" fn purge_events_for_device_up_to_event_id(_device: i32, _event_id: u64) -> u8 {
+    1
 }
 
 /// `FSEventStreamScheduleWithRunLoop`: where the callback would be called.
@@ -138,6 +157,8 @@ exports::exports! {
     functions {
         "FSEventStreamCreate" => create,
         "FSEventStreamCreateRelativeToDevice" => create_relative_to_device,
+        "FSEventStreamGetDeviceBeingWatched" => get_device_being_watched,
+        "FSEventsPurgeEventsForDeviceUpToEventId" => purge_events_for_device_up_to_event_id,
         "FSEventStreamScheduleWithRunLoop" => schedule_with_run_loop,
         "FSEventStreamUnscheduleFromRunLoop" => schedule_with_run_loop,
         "FSEventsGetCurrentEventId" => get_current_event_id,
@@ -197,5 +218,26 @@ mod tests {
             release(stream);
         }
         assert_eq!(RELEASES.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn device_stream_reports_device_and_purge_succeeds() {
+        unsafe {
+            assert_eq!(get_device_being_watched(std::ptr::null()), 0);
+            let stream = create_relative_to_device(
+                std::ptr::null(),
+                None,
+                std::ptr::null(),
+                42,
+                std::ptr::null(),
+                0,
+                0.1,
+                0,
+            );
+            assert!(!stream.is_null());
+            assert_eq!(get_device_being_watched(stream), 42);
+            assert_eq!(purge_events_for_device_up_to_event_id(42, 100), 1);
+            release(stream);
+        }
     }
 }

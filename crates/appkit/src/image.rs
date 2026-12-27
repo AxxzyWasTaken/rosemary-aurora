@@ -1861,25 +1861,76 @@ pub mod bitmap {
         };
     }
 
-    unsafe extern "C" fn tiff_representation(receiver: Id, _sel: Sel) -> Id {
+    fn bitmap_snapshot(receiver: Id) -> Option<crate::raster::Bitmap> {
         let rep = rep_of(receiver);
         // SAFETY: `-bitmapData` is `void * (id, SEL)` and this module's own.
         let data = unsafe { bitmap_data(receiver, objc::sel::get("bitmapData")) };
-        if data.is_null() || rep.samples != 4 {
-            return std::ptr::null_mut();
+        if data.is_null() || rep.width == 0 || rep.height == 0 {
+            return None;
         }
+        let raw_len = rep.bytes_per_row.checked_mul(rep.height)?;
         // SAFETY: the buffer is `bytes_per_row * height` bytes, which is what
-        // both initialisers established.
-        let pixels =
-            unsafe { std::slice::from_raw_parts(data, rep.bytes_per_row * rep.height) }.to_vec();
-        let bitmap = crate::raster::Bitmap {
+        // the initialisers established.
+        let src = unsafe { std::slice::from_raw_parts(data, raw_len) };
+        let mut pixels = Vec::with_capacity(rep.width * rep.height * 4);
+        match rep.samples {
+            4 => {
+                for row in 0..rep.height {
+                    let row_start = row * rep.bytes_per_row;
+                    let row_end = row_start + rep.width * 4;
+                    pixels.extend_from_slice(src.get(row_start..row_end)?);
+                }
+            }
+            3 => {
+                for row in 0..rep.height {
+                    let row_start = row * rep.bytes_per_row;
+                    let row_end = row_start + rep.width * 3;
+                    for rgb in src.get(row_start..row_end)?.chunks_exact(3) {
+                        pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0xff]);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(crate::raster::Bitmap {
             width: rep.width as u32,
             height: rep.height as u32,
             pixels,
+        })
+    }
+
+    unsafe extern "C" fn tiff_representation(receiver: Id, _sel: Sel) -> Id {
+        let Some(bitmap) = bitmap_snapshot(receiver) else {
+            return std::ptr::null_mut();
         };
         let tiff = corefoundation::collections::new_data(crate::raster::encode_tiff(&bitmap));
         // SAFETY: a fresh object.
         unsafe { corefoundation::api::CFAutorelease(tiff) as Id }
+    }
+
+    /// `-[NSBitmapImageRep representationUsingType:properties:]`.
+    /// Encodes `NSBitmapImageFileType` TIFF (0), BMP (1), and PNG (4).
+    unsafe extern "C" fn representation_using_type(
+        receiver: Id,
+        _sel: Sel,
+        storage_type: usize,
+        _properties: Id,
+    ) -> Id {
+        let Some(bitmap) = bitmap_snapshot(receiver) else {
+            return std::ptr::null_mut();
+        };
+        let encoded = match storage_type {
+            0 => crate::raster::encode_tiff(&bitmap), // NSBitmapImageFileTypeTIFF
+            1 => crate::raster::encode_bmp(&bitmap),  // NSBitmapImageFileTypeBMP
+            4 => crate::raster::encode_png(&bitmap),  // NSBitmapImageFileTypePNG
+            _ => return std::ptr::null_mut(),
+        };
+        if encoded.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let data = corefoundation::collections::new_data(encoded);
+        // SAFETY: a fresh object.
+        unsafe { corefoundation::api::CFAutorelease(data) as Id }
     }
 
     pub(crate) fn install() {
@@ -1908,6 +1959,7 @@ pub mod bitmap {
             "size" => rep_size, c"{CGSize=dd}16@0:8";
             "setSize:" => set_rep_size, c"v32@0:8{CGSize=dd}16";
             "TIFFRepresentation" => tiff_representation, c"@16@0:8";
+            "representationUsingType:properties:" => representation_using_type, c"@32@0:8Q16@24";
         });
     }
 
