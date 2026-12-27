@@ -699,8 +699,9 @@ impl Encoder {
                 }
             }
             let (mut next_buffer, mut next_image, mut next_texel) = (0, 0, 0);
-            let mut writes =
-                InlineWrites::with_capacity(buffer_infos.len() + image_infos.len() + texel_views.len());
+            let mut writes = InlineWrites::with_capacity(
+                buffer_infos.len() + image_infos.len() + texel_views.len(),
+            );
             for index in (0..SETS).filter(|index| fresh[*index]) {
                 for entry in &self.set_cache[index].entries {
                     let write = vk::WriteDescriptorSet::default()
@@ -1102,14 +1103,20 @@ const INLINE_DESCRIPTOR_WRITES: usize = 32;
 /// for the common `<= 32` descriptor case while spilling cleanly to `Vec` for
 /// larger updates.
 enum InlineWrites<'a> {
-    Stack([vk::WriteDescriptorSet<'a>; INLINE_DESCRIPTOR_WRITES], usize),
+    Stack(
+        [vk::WriteDescriptorSet<'a>; INLINE_DESCRIPTOR_WRITES],
+        usize,
+    ),
     Heap(Vec<vk::WriteDescriptorSet<'a>>),
 }
 
 impl<'a> InlineWrites<'a> {
     fn with_capacity(capacity: usize) -> Self {
         if capacity <= INLINE_DESCRIPTOR_WRITES {
-            Self::Stack([vk::WriteDescriptorSet::default(); INLINE_DESCRIPTOR_WRITES], 0)
+            Self::Stack(
+                [vk::WriteDescriptorSet::default(); INLINE_DESCRIPTOR_WRITES],
+                0,
+            )
         } else {
             Self::Heap(Vec::with_capacity(capacity))
         }

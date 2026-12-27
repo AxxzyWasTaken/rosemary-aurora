@@ -94,6 +94,7 @@ struct DeviceCapabilities {
     extended_dynamic_state: bool,
     dynamic_rendering: bool,
     dynamic_raster: bool,
+    host_image_copy: bool,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -282,6 +283,14 @@ pub struct Gpu {
     /// Importing host memory, where the device can: large shared buffers are
     /// then lazily committed pages, as Metal's are. See `host`.
     host_import: Option<host::HostImport>,
+    /// `VK_EXT_host_image_copy`, where the device supports host-side layout
+    /// transitions and host-to-image copies in `GENERAL`. Used for shared
+    /// placement heap textures (when `Placement::admits` accepts the
+    /// `HOST_TRANSFER_EXT` memory requirements) so creation and
+    /// `-replaceRegion:` complete synchronously on the CPU without touching the
+    /// Vulkan queue (preventing deadlocks behind `MTLSharedEvent` waits and
+    /// avoiding per-call GPU stalls).
+    pub(crate) host_image_copy: Option<ash::ext::host_image_copy::Device>,
     /// Bytes of host pages imported, for `ROSEMARY_METAL_STATS`.
     host_imported: std::sync::atomic::AtomicU64,
 }
@@ -411,6 +420,12 @@ pub(crate) static TEST_WITHOUT_UNIFIED_MEMORY: AtomicBool = AtomicBool::new(fals
 #[cfg(test)]
 pub(crate) static TEST_TBDR_DISCARD: AtomicBool = AtomicBool::new(false);
 
+/// Disables `VK_EXT_host_image_copy` on the next device so the queue-based
+/// fallback paths for shared placement heaps are exercised on a device that
+/// supports host image copies.
+#[cfg(test)]
+pub(crate) static TEST_WITHOUT_HOST_IMAGE_COPY: AtomicBool = AtomicBool::new(false);
+
 /// How many occlusion queries one pool holds; a command buffer which needs
 /// more takes another pool.
 pub const OCCLUSION_QUERIES: u32 = 256;
@@ -511,6 +526,10 @@ fn create_device(
         swapchain_maintenance1: capabilities.swapchain_maintenance1.into(),
         ..Default::default()
     };
+    let mut host_image_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT {
+        host_image_copy: capabilities.host_image_copy.into(),
+        ..Default::default()
+    };
 
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(queues)
@@ -562,6 +581,9 @@ fn create_device(
     }
     if capabilities.dynamic_raster {
         create_info = create_info.push_next(&mut dynamic_raster);
+    }
+    if capabilities.host_image_copy {
+        create_info = create_info.push_next(&mut host_image_copy);
     }
     // SAFETY: all feature structures and borrowed create-info data live
     // across the call, and every enabled bit came from the adapter query.
@@ -891,6 +913,45 @@ impl Gpu {
         if host_import {
             enabled.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        let host_image_copy =
+            target.vulkan_version >= (1, 3) && has(ash::ext::host_image_copy::NAME) && {
+                let mut hic_features = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
+                let mut features2 =
+                    vk::PhysicalDeviceFeatures2::default().push_next(&mut hic_features);
+                // SAFETY: Vulkan 1.3 and `VK_EXT_host_image_copy` is advertised,
+                // and both structures live across the query.
+                unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+                if hic_features.host_image_copy == vk::TRUE {
+                    let mut hic_props = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
+                    let mut props2 =
+                        vk::PhysicalDeviceProperties2::default().push_next(&mut hic_props);
+                    // SAFETY: first pass queries `copy_dst_layout_count`.
+                    unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+                    if hic_props.copy_dst_layout_count > 0 {
+                        let mut dst_layouts = vec![
+                            vk::ImageLayout::UNDEFINED;
+                            hic_props.copy_dst_layout_count as usize
+                        ];
+                        let mut hic_props = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default()
+                            .copy_dst_layouts(&mut dst_layouts);
+                        let mut props2 =
+                            vk::PhysicalDeviceProperties2::default().push_next(&mut hic_props);
+                        // SAFETY: second pass fills `dst_layouts`.
+                        unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+                        dst_layouts.contains(&vk::ImageLayout::GENERAL)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+        #[cfg(test)]
+        let host_image_copy = host_image_copy
+            && !TEST_WITHOUT_HOST_IMAGE_COPY.load(std::sync::atomic::Ordering::Acquire);
+        if host_image_copy {
+            enabled.push(ash::ext::host_image_copy::NAME.as_ptr());
+        }
         let memory_budget = has(ash::ext::memory_budget::NAME);
         if memory_budget {
             enabled.push(ash::ext::memory_budget::NAME.as_ptr());
@@ -980,6 +1041,7 @@ impl Gpu {
                 extended_dynamic_state,
                 dynamic_rendering,
                 dynamic_raster,
+                host_image_copy,
             },
         )?;
         // SAFETY: the family was requested above with one queue.
@@ -1031,6 +1093,8 @@ impl Gpu {
         let host_import = host_import
             .then(|| host::HostImport::new(instance, physical, &device))
             .flatten();
+        let host_image_copy =
+            host_image_copy.then(|| ash::ext::host_image_copy::Device::new(instance, &device));
         #[cfg(test)]
         let pushes =
             pushes && !TEST_WITHOUT_PUSH_DESCRIPTORS.load(std::sync::atomic::Ordering::Acquire);
@@ -1122,6 +1186,7 @@ impl Gpu {
             depth_stencil_resolve,
             dmabuf,
             host_import,
+            host_image_copy,
             host_imported: std::sync::atomic::AtomicU64::new(0),
             calibration,
         })

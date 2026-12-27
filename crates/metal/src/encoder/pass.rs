@@ -1465,8 +1465,7 @@ pub(crate) fn begin_render_pass(
         || !descriptor.visibility_result_buffer.is_null()
         || !copies.is_empty()
         || !bridges.is_empty();
-    command.writes_host_visible |=
-        secondary || !descriptor.visibility_result_buffer.is_null();
+    command.writes_host_visible |= secondary || !descriptor.visibility_result_buffer.is_null();
     encoder.visibility = VisibilityTarget::of(descriptor);
     let area = vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
@@ -2094,7 +2093,10 @@ mod tests {
 
     #[test]
     fn load_op_preserves_load_clear_and_dont_care() {
-        assert_eq!(load_op(MTL_LOAD_ACTION_DONT_CARE), vk::AttachmentLoadOp::DONT_CARE);
+        assert_eq!(
+            load_op(MTL_LOAD_ACTION_DONT_CARE),
+            vk::AttachmentLoadOp::DONT_CARE
+        );
         assert_eq!(load_op(MTL_LOAD_ACTION_LOAD), vk::AttachmentLoadOp::LOAD);
         assert_eq!(load_op(MTL_LOAD_ACTION_CLEAR), vk::AttachmentLoadOp::CLEAR);
     }
@@ -2107,14 +2109,32 @@ mod tests {
         // Unified-memory TBDR (Apple Silicon): DontCare and MSAA subpass
         // resolve discard tile memory; Store/StoreAndResolve/Unknown/1x resolve
         // preserve STORE.
-        assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, true), dont_care);
-        assert_eq!(store_op(MTL_STORE_ACTION_STORE, false, false, false, true), store);
         assert_eq!(
-            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, false, false, true),
+            store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, true),
             dont_care
         );
         assert_eq!(
-            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, false, false, false, true),
+            store_op(MTL_STORE_ACTION_STORE, false, false, false, true),
+            store
+        );
+        assert_eq!(
+            store_op(
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                true,
+                false,
+                false,
+                true
+            ),
+            dont_care
+        );
+        assert_eq!(
+            store_op(
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                false,
+                false,
+                false,
+                true
+            ),
             store
         );
         assert_eq!(
@@ -2127,9 +2147,18 @@ mod tests {
             ),
             store
         );
-        assert_eq!(store_op(MTL_STORE_ACTION_UNKNOWN, false, false, false, true), store);
         assert_eq!(
-            store_op(MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE, false, false, false, true),
+            store_op(MTL_STORE_ACTION_UNKNOWN, false, false, false, true),
+            store
+        );
+        assert_eq!(
+            store_op(
+                MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE,
+                false,
+                false,
+                false,
+                true
+            ),
             store
         );
 
@@ -2137,28 +2166,64 @@ mod tests {
         // all non-memoryless attachments (including DontCare and
         // MultisampleResolve) to preserve compatibility with guests that sample
         // or reload attachments after discarding.
-        assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, false), store);
         assert_eq!(
-            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, false, false, false),
+            store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, false),
             store
         );
         assert_eq!(
-            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, false, false, false, false),
+            store_op(
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                true,
+                false,
+                false,
+                false
+            ),
+            store
+        );
+        assert_eq!(
+            store_op(
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                false,
+                false,
+                false,
+                false
+            ),
             store
         );
 
         // Pass capture requires STORE for non-memoryless attachments.
-        assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, true, false, true), store);
         assert_eq!(
-            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, true, false, true),
+            store_op(MTL_STORE_ACTION_DONT_CARE, false, true, false, true),
+            store
+        );
+        assert_eq!(
+            store_op(
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                true,
+                true,
+                false,
+                true
+            ),
             store
         );
 
         // Memoryless attachments always discard regardless of capture or GPU class.
-        assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, false, true, false), dont_care);
-        assert_eq!(store_op(MTL_STORE_ACTION_STORE, false, true, true, false), dont_care);
         assert_eq!(
-            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, false, true, true),
+            store_op(MTL_STORE_ACTION_DONT_CARE, false, false, true, false),
+            dont_care
+        );
+        assert_eq!(
+            store_op(MTL_STORE_ACTION_STORE, false, true, true, false),
+            dont_care
+        );
+        assert_eq!(
+            store_op(
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                true,
+                false,
+                true,
+                true
+            ),
             dont_care
         );
     }

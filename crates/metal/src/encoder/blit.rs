@@ -711,9 +711,7 @@ fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
         .usage
         .contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
     {
-        return gpu::trace(
-            "generateMipmapsForTexture: of a memoryless texture is not supported",
-        );
+        return gpu::trace("generateMipmapsForTexture: of a memoryless texture is not supported");
     }
     let whole = Operand::Texture(texture, image.image.image, Texels::all(&image.image));
     encoder.track_copy(whole, whole);

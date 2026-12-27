@@ -136,9 +136,15 @@ fn device_buffer_quote(gpu: Option<&Gpu>, length: u64) -> SizeAndAlign {
 /// As `device_buffer_quote`, for a texture.
 fn device_texture_quote(gpu: Option<&Gpu>, descriptor: &TextureDescriptor) -> Option<SizeAndAlign> {
     let description = texture::image_description(descriptor)?;
-    gpu.and_then(|gpu| gpu.image_requirements(&description).ok())
-        .map(quote)
-        .or_else(|| texture_quote(descriptor))
+    gpu.and_then(|gpu| {
+        if descriptor.storage_mode == MTL_STORAGE_MODE_SHARED && gpu.unified_memory {
+            gpu.shared_placement_image_requirements(&description).ok()
+        } else {
+            gpu.image_requirements(&description).ok()
+        }
+    })
+    .map(quote)
+    .or_else(|| texture_quote(descriptor))
 }
 
 /// `-[MTLDevice heapBufferSizeAndAlignWithLength:options:]`.

@@ -7071,8 +7071,8 @@ fn msaa_multisample_resolve_and_store_and_resolve_preserve_expected_pixels() {
     };
     let gpu = gpu_of(device).expect("a Vulkan device");
     assert!(gpu.tbdr_discard);
-    let supported = gpu.limits.framebuffer_color_sample_counts
-        & gpu.limits.framebuffer_depth_sample_counts;
+    let supported =
+        gpu.limits.framebuffer_color_sample_counts & gpu.limits.framebuffer_depth_sample_counts;
     if !supported.contains(ash::vk::SampleCountFlags::TYPE_4) {
         return;
     }
@@ -7101,7 +7101,11 @@ fn msaa_multisample_resolve_and_store_and_resolve_preserve_expected_pixels() {
         )
     };
     let msaa_discard = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 4, MTL_STORAGE_MODE_MEMORYLESS);
-    let depth_memoryless = make_tex(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, 4, MTL_STORAGE_MODE_MEMORYLESS);
+    let depth_memoryless = make_tex(
+        MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+        4,
+        MTL_STORAGE_MODE_MEMORYLESS,
+    );
     let msaa_stored = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 4, MTL_STORAGE_MODE_PRIVATE);
     let resolved_a = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 1, MTL_STORAGE_MODE_PRIVATE);
     let resolved_b = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 1, MTL_STORAGE_MODE_PRIVATE);
@@ -7404,7 +7408,12 @@ fn pure_graphics_command_buffer_skips_host_flush_while_buffer_writes_keep_it() {
 
         // Blit-to-buffer readback sets writes_host_visible, emits the host
         // flush at commit, and sees the rendered red pixels on the CPU.
-        let readback = new_buffer(device, std::ptr::null(), (HAZARD_SIZE * HAZARD_SIZE * 4) as usize, 0);
+        let readback = new_buffer(
+            device,
+            std::ptr::null(),
+            (HAZARD_SIZE * HAZARD_SIZE * 4) as usize,
+            0,
+        );
         let command = send(fixture.queue, "commandBuffer");
         let blit = send(command, "blitCommandEncoder");
         copy_texture_to_buffer(blit, target, readback, HAZARD_SIZE);
@@ -7418,14 +7427,16 @@ fn pure_graphics_command_buffer_skips_host_flush_while_buffer_writes_keep_it() {
             "blit-to-buffer commit must emit the host-visibility flush"
         );
         let contents = object::body::<resource::Buffer>(readback).inner.contents;
-        let pixels: Vec<[u8; 4]> = std::slice::from_raw_parts(
-            contents,
-            (HAZARD_SIZE * HAZARD_SIZE * 4) as usize,
-        )
-        .chunks(4)
-        .map(|px| px.try_into().expect("four bytes"))
-        .collect();
-        assert_all(&pixels, RED_PIXEL, "rendered pixels read back after pure-graphics commit");
+        let pixels: Vec<[u8; 4]> =
+            std::slice::from_raw_parts(contents, (HAZARD_SIZE * HAZARD_SIZE * 4) as usize)
+                .chunks(4)
+                .map(|px| px.try_into().expect("four bytes"))
+                .collect();
+        assert_all(
+            &pixels,
+            RED_PIXEL,
+            "rendered pixels read back after pure-graphics commit",
+        );
         objc::arc::release(readback);
 
         // Compute dispatch also preserves host visibility and writes 42.
@@ -7760,7 +7771,9 @@ fn shared_placement_heap_texture_transition_does_not_clobber_aliasing_buffer_wri
             0,
         );
         assert!(!aliasing_buf.is_null());
-        let ptr = object::body::<resource::Buffer>(aliasing_buf).inner.contents as *mut u32;
+        let ptr = object::body::<resource::Buffer>(aliasing_buf)
+            .inner
+            .contents as *mut u32;
         assert!(!ptr.is_null());
         let expected = [0x11223344u32, 0x55667788, 0x99aabbcc, 0xddeeff00];
         std::slice::from_raw_parts_mut(ptr, 4).copy_from_slice(&expected);
@@ -7920,15 +7933,7 @@ fn independent_tbdr_passes_with_dont_care_depth_record_no_barrier() {
     }
 }
 
-/// `-replaceRegion:` on a texture (or texture view) in a shared placement heap
-/// completes synchronously before returning, so subsequent CPU writes to an
-/// aliasing buffer at the same heap offset cannot be clobbered on commit.
-#[test]
-fn shared_placement_heap_replace_region_completes_before_aliasing_buffer_write() {
-    isolate_metal_fixture!();
-    let Some(device) = gpu_device() else {
-        return;
-    };
+fn check_shared_placement_heap_replace_region_completes_before_aliasing_buffer_write(device: Id) {
     let gpu = gpu_of(device).expect("a Vulkan device");
     if !gpu.unified_memory {
         return;
@@ -8007,7 +8012,9 @@ fn shared_placement_heap_replace_region_completes_before_aliasing_buffer_write()
             0,
         );
         assert!(!aliasing_buf.is_null());
-        let ptr = object::body::<resource::Buffer>(aliasing_buf).inner.contents as *mut u32;
+        let ptr = object::body::<resource::Buffer>(aliasing_buf)
+            .inner
+            .contents as *mut u32;
         assert!(!ptr.is_null());
         let expected = [0x11223344u32, 0x55667788, 0x99aabbcc, 0xddeeff00];
         std::slice::from_raw_parts_mut(ptr, 4).copy_from_slice(&expected);
@@ -8029,4 +8036,350 @@ fn shared_placement_heap_replace_region_completes_before_aliasing_buffer_write()
         objc::arc::release(tex_desc);
         objc::arc::release(heap);
     }
+}
+
+/// `-replaceRegion:` on a texture (or texture view) in a shared placement heap
+/// completes synchronously before returning, so subsequent CPU writes to an
+/// aliasing buffer at the same heap offset cannot be clobbered on commit.
+#[test]
+fn shared_placement_heap_replace_region_completes_before_aliasing_buffer_write() {
+    isolate_metal_fixture!();
+    if let Some(device) = gpu_device() {
+        check_shared_placement_heap_replace_region_completes_before_aliasing_buffer_write(device);
+    }
+}
+
+/// Same aliasing-buffer preservation check on the non-`VK_EXT_host_image_copy`
+/// queue fallback path.
+#[test]
+fn shared_placement_heap_replace_region_without_host_image_copy_preserves_aliasing_writes() {
+    isolate_metal_fixture!();
+    gpu::TEST_WITHOUT_HOST_IMAGE_COPY.store(true, Ordering::Release);
+    if let Some(device) = gpu_device() {
+        assert!(gpu_of(device).expect("a GPU").host_image_copy.is_none());
+        check_shared_placement_heap_replace_region_completes_before_aliasing_buffer_write(device);
+    }
+}
+
+/// Starts a background watchdog that aborts this isolated test process if
+/// `body` hangs past `timeout` (e.g. a deadlock behind an `MTLSharedEvent`).
+fn with_deadlock_watchdog(timeout: std::time::Duration, label: &'static str, body: impl FnOnce()) {
+    let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let worker_state = std::sync::Arc::clone(&state);
+    let watchdog = std::thread::spawn(move || {
+        let (lock, cv) = &*worker_state;
+        let done = lock.lock().expect("watchdog lock");
+        let (done, _) = cv
+            .wait_timeout_while(done, timeout, |done| !*done)
+            .expect("watchdog wait");
+        if !*done {
+            eprintln!("DEADLOCK WATCHDOG EXPIRED ({timeout:?}): {label}");
+            std::process::abort();
+        }
+    });
+    body();
+    {
+        let (lock, cv) = &*state;
+        *lock.lock().expect("watchdog lock") = true;
+        cv.notify_all();
+    }
+    watchdog.join().expect("watchdog thread");
+}
+
+/// With `VK_EXT_host_image_copy`, creating a texture in a shared placement heap
+/// and calling `-replaceRegion:` behind an in-flight `MTLSharedEvent` wait
+/// complete directly on the CPU without touching the Vulkan queue: no deadlock,
+/// no deferred batch, and queued GPU reads behind the event see the uploaded
+/// texels once the host signals the event. Also verifies non-placement shared
+/// textures do NOT receive `HOST_TRANSFER_EXT` (preserving GPU compression).
+#[test]
+fn shared_placement_heap_host_image_copy_behind_event_wait_completes_and_reads_back() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu.unified_memory || gpu.host_image_copy.is_none() {
+        return;
+    }
+    with_deadlock_watchdog(
+        std::time::Duration::from_secs(5),
+        "shared placement HIC behind MTLSharedEvent wait",
+        || {
+            // SAFETY: objects this test made, sent the selectors they implement.
+            unsafe {
+                const SIZE: u64 = 16;
+                // Regular shared textures must not carry HOST_TRANSFER_EXT so
+                // drivers keep lossless GPU compression on normal textures.
+                let regular_shared = resource::new_texture(
+                    gpu,
+                    resource::TextureDescriptor {
+                        texture_type: MTL_TEXTURE_TYPE_2D,
+                        pixel_format: MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                        width: SIZE,
+                        height: SIZE,
+                        depth: 1,
+                        mipmap_level_count: 1,
+                        sample_count: 1,
+                        array_length: 1,
+                        storage_mode: MTL_STORAGE_MODE_SHARED,
+                        usage: gpu::USAGE_SHADER_READ | gpu::USAGE_RENDER_TARGET,
+                    },
+                );
+                assert!(!regular_shared.is_null());
+                assert!(
+                    !object::body_ref::<resource::Texture>(regular_shared)
+                        .image
+                        .usage
+                        .contains(ash::vk::ImageUsageFlags::HOST_TRANSFER_EXT),
+                    "non-placement shared texture should not carry HOST_TRANSFER_EXT"
+                );
+                objc::arc::release(regular_shared);
+
+                let queue = new_command_queue(device, std::ptr::null());
+                let drain = send(queue, "commandBuffer");
+                send_void(drain, "commit");
+                send_void(drain, "waitUntilCompleted");
+                assert!(!gpu.has_pending_deferred());
+
+                let heap = make_shared_placement_heap(device);
+                assert!(!heap.is_null());
+                let tex_desc = object::make(
+                    c"MTLTextureDescriptor",
+                    resource::TextureDescriptor {
+                        texture_type: MTL_TEXTURE_TYPE_2D,
+                        pixel_format: MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                        width: SIZE,
+                        height: SIZE,
+                        depth: 1,
+                        mipmap_level_count: 1,
+                        sample_count: 1,
+                        array_length: 1,
+                        storage_mode: MTL_STORAGE_MODE_SHARED,
+                        usage: gpu::USAGE_SHADER_READ | gpu::USAGE_RENDER_TARGET,
+                    },
+                );
+                let (place_tex, tex_sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64) -> Id>(
+                    heap,
+                    "newTextureWithDescriptor:offset:",
+                );
+                let tex1 = place_tex(heap, tex_sel, tex_desc, 0);
+                assert!(!tex1.is_null());
+                assert!(
+                    object::body_ref::<resource::Texture>(tex1)
+                        .image
+                        .usage
+                        .contains(ash::vk::ImageUsageFlags::HOST_TRANSFER_EXT),
+                    "shared placement texture should use HOST_TRANSFER_EXT when supported"
+                );
+                assert!(!gpu.has_pending_deferred());
+
+                let event = send(device, "newSharedEvent");
+                assert!(!event.is_null());
+                let waiting = send(queue, "commandBuffer");
+                let (encode_wait, wait_sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(
+                    waiting,
+                    "encodeWaitForEvent:value:",
+                );
+                encode_wait(waiting, wait_sel, event, 1);
+                send_void(waiting, "commit");
+
+                // Queue a readback of tex1 BEHIND the event wait before calling
+                // replaceRegion: on tex1!
+                let readback1 = new_buffer(device, std::ptr::null(), (SIZE * SIZE * 4) as usize, 0);
+                let reader1 = send(queue, "commandBuffer");
+                let blit1 = send(reader1, "blitCommandEncoder");
+                copy_texture_to_buffer(blit1, tex1, readback1, SIZE);
+                send_void(blit1, "endEncoding");
+                send_void(reader1, "commit");
+
+                // While `waiting` is still blocked on the single Vulkan queue,
+                // create tex2 at offset 64 KiB, make an sRGB view of tex2, and
+                // upload through the sRGB view before overwriting via tex2: both
+                // must take the HIC path so tex2's later write is never
+                // overtaken by a deferred sRGB-view upload!
+                const MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB: u64 = 71;
+                let tex2 = place_tex(heap, tex_sel, tex_desc, 65536);
+                assert!(!tex2.is_null());
+                let (make_view, view_sel) = method::<unsafe extern "C" fn(Id, Sel, u64) -> Id>(
+                    tex2,
+                    "newTextureViewWithPixelFormat:",
+                );
+                let tex2_srgb = make_view(tex2, view_sel, MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB);
+                assert!(!tex2_srgb.is_null());
+                let (replace, replace_sel) =
+                    method::<unsafe extern "C" fn(Id, Sel, resource::Region, u64, *const u8, u64)>(
+                        tex1,
+                        "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+                    );
+                let region = resource::Region {
+                    origin: [0; 3],
+                    size: [SIZE, SIZE, 1],
+                };
+                let px1 = [0x11u8, 0x22, 0x33, 0xFF];
+                let px_stale = [0xAAu8, 0xBB, 0xCC, 0xFF];
+                let px2 = [0x44u8, 0x55, 0x66, 0xFF];
+                let fill1: Vec<u8> = px1.repeat((SIZE * SIZE) as usize);
+                let fill_stale: Vec<u8> = px_stale.repeat((SIZE * SIZE) as usize);
+                let fill2: Vec<u8> = px2.repeat((SIZE * SIZE) as usize);
+                replace(tex1, replace_sel, region, 0, fill1.as_ptr(), SIZE * 4);
+                replace(
+                    tex2_srgb,
+                    replace_sel,
+                    region,
+                    0,
+                    fill_stale.as_ptr(),
+                    SIZE * 4,
+                );
+                replace(tex2, replace_sel, region, 0, fill2.as_ptr(), SIZE * 4);
+                assert!(
+                    !gpu.has_pending_deferred(),
+                    "VK_EXT_host_image_copy operations (including sRGB views) must not enqueue deferred transfers"
+                );
+                objc::arc::release(tex2_srgb);
+
+                let readback2 = new_buffer(device, std::ptr::null(), (SIZE * SIZE * 4) as usize, 0);
+                let reader2 = send(queue, "commandBuffer");
+                let blit2 = send(reader2, "blitCommandEncoder");
+                copy_texture_to_buffer(blit2, tex2, readback2, SIZE);
+                send_void(blit2, "endEncoding");
+                send_void(reader2, "commit");
+
+                // Unblock the event wait and verify both textures read back intact.
+                let (set_value, set_sel) =
+                    method::<unsafe extern "C" fn(Id, Sel, u64)>(event, "setSignaledValue:");
+                set_value(event, set_sel, 1);
+                send_void(reader2, "waitUntilCompleted");
+                send_void(reader1, "waitUntilCompleted");
+                send_void(waiting, "waitUntilCompleted");
+                assert_eq!(gpu.event_waits_in_flight.load(Ordering::Acquire), 0);
+
+                let out1 = object::body::<resource::Buffer>(readback1)
+                    .inner
+                    .contents
+                    .cast::<[u8; 4]>()
+                    .read();
+                let out2 = object::body::<resource::Buffer>(readback2)
+                    .inner
+                    .contents
+                    .cast::<[u8; 4]>()
+                    .read();
+                assert_eq!(out1, px1, "tex1 uploaded behind event wait via HIC");
+                assert_eq!(
+                    out2, px2,
+                    "tex2 created and uploaded behind event wait via HIC"
+                );
+
+                objc::arc::release(readback1);
+                objc::arc::release(readback2);
+                objc::arc::release(tex2);
+                objc::arc::release(tex1);
+                objc::arc::release(tex_desc);
+                objc::arc::release(heap);
+            }
+        },
+    );
+}
+
+/// Without `VK_EXT_host_image_copy`, creating a texture in a shared placement
+/// heap and calling `-replaceRegion:` behind an in-flight `MTLSharedEvent` wait
+/// fall back to the deferred batch instead of deadlocking on the single queue.
+#[test]
+fn shared_placement_heap_without_host_image_copy_behind_event_wait_does_not_deadlock() {
+    isolate_metal_fixture!();
+    gpu::TEST_WITHOUT_HOST_IMAGE_COPY.store(true, Ordering::Release);
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu.unified_memory {
+        return;
+    }
+    assert!(gpu.host_image_copy.is_none());
+    with_deadlock_watchdog(
+        std::time::Duration::from_secs(5),
+        "shared placement fallback behind MTLSharedEvent wait",
+        || {
+            // SAFETY: objects this test made, sent the selectors they implement.
+            unsafe {
+                const SIZE: u64 = 16;
+                let queue = new_command_queue(device, std::ptr::null());
+                let heap = make_shared_placement_heap(device);
+                assert!(!heap.is_null());
+                let tex_desc = object::make(
+                    c"MTLTextureDescriptor",
+                    resource::TextureDescriptor {
+                        texture_type: MTL_TEXTURE_TYPE_2D,
+                        pixel_format: MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                        width: SIZE,
+                        height: SIZE,
+                        depth: 1,
+                        mipmap_level_count: 1,
+                        sample_count: 1,
+                        array_length: 1,
+                        storage_mode: MTL_STORAGE_MODE_SHARED,
+                        usage: gpu::USAGE_SHADER_READ | gpu::USAGE_RENDER_TARGET,
+                    },
+                );
+
+                let event = send(device, "newSharedEvent");
+                assert!(!event.is_null());
+                let waiting = send(queue, "commandBuffer");
+                let (encode_wait, wait_sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(
+                    waiting,
+                    "encodeWaitForEvent:value:",
+                );
+                encode_wait(waiting, wait_sel, event, 1);
+                send_void(waiting, "commit");
+
+                // Both entry points must return without waiting on the blocked
+                // queue so this thread reaches `setSignaledValue:1`.
+                let (place_tex, tex_sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64) -> Id>(
+                    heap,
+                    "newTextureWithDescriptor:offset:",
+                );
+                let placed_tex = place_tex(heap, tex_sel, tex_desc, 0);
+                assert!(!placed_tex.is_null());
+
+                let (replace, replace_sel) =
+                    method::<unsafe extern "C" fn(Id, Sel, resource::Region, u64, *const u8, u64)>(
+                        placed_tex,
+                        "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+                    );
+                let region = resource::Region {
+                    origin: [0; 3],
+                    size: [SIZE, SIZE, 1],
+                };
+                let px = [0x77u8, 0x88, 0x99, 0xFF];
+                let fill: Vec<u8> = px.repeat((SIZE * SIZE) as usize);
+                replace(placed_tex, replace_sel, region, 0, fill.as_ptr(), SIZE * 4);
+
+                let (set_value, set_sel) =
+                    method::<unsafe extern "C" fn(Id, Sel, u64)>(event, "setSignaledValue:");
+                set_value(event, set_sel, 1);
+
+                let readback = new_buffer(device, std::ptr::null(), (SIZE * SIZE * 4) as usize, 0);
+                let reader = send(queue, "commandBuffer");
+                let blit = send(reader, "blitCommandEncoder");
+                copy_texture_to_buffer(blit, placed_tex, readback, SIZE);
+                send_void(blit, "endEncoding");
+                send_void(reader, "commit");
+                send_void(reader, "waitUntilCompleted");
+                send_void(waiting, "waitUntilCompleted");
+                assert_eq!(gpu.event_waits_in_flight.load(Ordering::Acquire), 0);
+
+                let out = object::body::<resource::Buffer>(readback)
+                    .inner
+                    .contents
+                    .cast::<[u8; 4]>()
+                    .read();
+                assert_eq!(out, px);
+
+                objc::arc::release(readback);
+                objc::arc::release(placed_tex);
+                objc::arc::release(tex_desc);
+                objc::arc::release(heap);
+            }
+        },
+    );
 }

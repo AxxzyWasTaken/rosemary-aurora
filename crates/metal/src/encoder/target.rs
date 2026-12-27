@@ -519,7 +519,13 @@ mod tests {
             store: vk::AttachmentStoreOp::DONT_CARE,
             ..attachment
         };
-        assert_eq!(gap.info(false, true).store_op, vk::AttachmentStoreOp::DONT_CARE);
-        assert_eq!(gap.info(true, false).load_op, vk::AttachmentLoadOp::DONT_CARE);
+        assert_eq!(
+            gap.info(false, true).store_op,
+            vk::AttachmentStoreOp::DONT_CARE
+        );
+        assert_eq!(
+            gap.info(true, false).load_op,
+            vk::AttachmentLoadOp::DONT_CARE
+        );
     }
 }

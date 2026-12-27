@@ -4246,12 +4246,8 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 acquire_backoff_step = acquire_backoff_step.saturating_add(1);
             }
             drop(_presenting);
-            let pause = acquire_timeout_pause(
-                wait,
-                asked.elapsed(),
-                timeout_elapsed,
-                acquire_backoff_step,
-            );
+            let pause =
+                acquire_timeout_pause(wait, asked.elapsed(), timeout_elapsed, acquire_backoff_step);
             if !pause.is_zero() {
                 std::thread::park_timeout(pause);
             }

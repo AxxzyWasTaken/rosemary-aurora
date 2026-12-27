@@ -489,7 +489,40 @@ impl Gpu {
         &self,
         description: &ImageDescription,
     ) -> Result<vk::MemoryRequirements, String> {
-        let (image, _) = self.new_image(description)?;
+        self.image_requirements_with(description, false)
+    }
+
+    /// The memory an image of this description needs when placed in a shared
+    /// placement heap: covers both the `VK_EXT_host_image_copy` layout (when
+    /// supported) and the plain fallback layout so placement always fits.
+    pub fn shared_placement_image_requirements(
+        &self,
+        description: &ImageDescription,
+    ) -> Result<vk::MemoryRequirements, String> {
+        let base = self.image_requirements_with(description, false)?;
+        if self.host_image_copy.is_none() {
+            return Ok(base);
+        }
+        let Ok(host) = self.image_requirements_with(description, true) else {
+            return Ok(base);
+        };
+        let shared_bits = base.memory_type_bits & host.memory_type_bits;
+        if shared_bits == 0 {
+            return Ok(base);
+        }
+        Ok(vk::MemoryRequirements {
+            size: base.size.max(host.size),
+            alignment: base.alignment.max(host.alignment),
+            memory_type_bits: shared_bits,
+        })
+    }
+
+    fn image_requirements_with(
+        &self,
+        description: &ImageDescription,
+        request_host_transfer: bool,
+    ) -> Result<vk::MemoryRequirements, String> {
+        let (image, _) = self.new_image(description, request_host_transfer)?;
         // SAFETY: the image was just created by this device.
         let requirements = unsafe { self.device.get_image_memory_requirements(image) };
         // SAFETY: never bound or used.
@@ -497,10 +530,60 @@ impl Gpu {
         Ok(requirements)
     }
 
+    /// Whether `VK_EXT_host_image_copy` permits adding `HOST_TRANSFER_EXT` to
+    /// an image with `description`, `flags`, `usage`, and `samples`.
+    fn supports_host_transfer(
+        &self,
+        description: &ImageDescription,
+        flags: vk::ImageCreateFlags,
+        usage: vk::ImageUsageFlags,
+        samples: vk::SampleCountFlags,
+    ) -> bool {
+        if self.host_image_copy.is_none()
+            || samples != vk::SampleCountFlags::TYPE_1
+            || usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+        {
+            return false;
+        }
+        let Some(instance) = crate::vulkan::instance() else {
+            return false;
+        };
+        let mut format3 = vk::FormatProperties3::default();
+        let mut format2 = vk::FormatProperties2::default().push_next(&mut format3);
+        // SAFETY: `host_image_copy` is only enabled on Vulkan 1.3+, where
+        // `FormatProperties3` is core, and both structs live across the call.
+        unsafe {
+            instance.get_physical_device_format_properties2(
+                self.physical,
+                description.format,
+                &mut format2,
+            );
+        }
+        if !format3
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags2::HOST_IMAGE_TRANSFER_EXT)
+        {
+            return false;
+        }
+        // SAFETY: `self.physical` belongs to `instance`.
+        unsafe {
+            instance.get_physical_device_image_format_properties(
+                self.physical,
+                description.format,
+                description.image_type,
+                vk::ImageTiling::OPTIMAL,
+                usage | vk::ImageUsageFlags::HOST_TRANSFER_EXT,
+                flags,
+            )
+        }
+        .is_ok()
+    }
+
     /// An unbound image for `description`, and the usage it was made with.
     fn new_image(
         &self,
         description: &ImageDescription,
+        request_host_transfer: bool,
     ) -> Result<(vk::Image, vk::ImageUsageFlags), String> {
         let samples = sample_count(description.samples).ok_or_else(|| {
             format!(
@@ -508,7 +591,7 @@ impl Gpu {
                 description.samples
             )
         })?;
-        let usage = select_image_usage(description.format, description.usage);
+        let mut usage = select_image_usage(description.format, description.usage);
         let mut flags = vk::ImageCreateFlags::empty();
         if description.cube {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
@@ -532,6 +615,10 @@ impl Gpu {
             && (any_format || is_srgb(twin[1]) || is_srgb(twin[0]))
         {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+        }
+        if request_host_transfer && self.supports_host_transfer(description, flags, usage, samples)
+        {
+            usage |= vk::ImageUsageFlags::HOST_TRANSFER_EXT;
         }
         let mut info = vk::ImageCreateInfo::default()
             .flags(flags)
@@ -571,15 +658,27 @@ impl Gpu {
                 description.samples
             )
         })?;
-        let (image, usage) = self.new_image(description)?;
+        let shared_placement = placed.as_ref().is_some_and(|(p, _)| p.is_shared());
+        let (mut raw_image, mut usage) = self.new_image(description, shared_placement)?;
+        let (mut requirements, mut dedicated) = self.image_memory_requirements(raw_image);
+        // If the `HOST_TRANSFER_EXT` layout does not fit the placement heap's
+        // bounds, alignment, or memory type, retry without `HOST_TRANSFER_EXT`.
+        if let Some((placement, offset)) = placed.as_ref()
+            && usage.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT)
+            && placement.admits(&requirements, *offset).is_err()
+        {
+            // SAFETY: freshly created image, never bound or used.
+            unsafe { self.device.destroy_image(raw_image, None) };
+            (raw_image, usage) = self.new_image(description, false)?;
+            (requirements, dedicated) = self.image_memory_requirements(raw_image);
+        }
         // Everything below can fail; the guards unwind what has been made so
         // far, and only the last statement of the function takes them.
-        let image = Guard::new(image, |image| {
+        let image = Guard::new(raw_image, |image| {
             // SAFETY: an image of this device's, referred to by nothing.
             unsafe { self.device.destroy_image(image, None) };
         });
         let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
-        let (requirements, dedicated) = self.image_memory_requirements(*image);
         let (memory, placement) = match placed {
             None => {
                 let memory =
@@ -644,71 +743,115 @@ impl Gpu {
             base_array_layer: 0,
             layer_count: layers,
         };
+        let mut need_defer = true;
         if let Some(shared_placement) = placement.as_ref().filter(|p| p.is_shared()) {
-            struct SharedTransitionOwner {
-                device: Device,
-                image: vk::Image,
-                _placement: Arc<Placement>,
-                destroy_on_drop: std::sync::atomic::AtomicBool,
-            }
-            impl Drop for SharedTransitionOwner {
-                fn drop(&mut self) {
-                    if self
-                        .destroy_on_drop
-                        .load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        // SAFETY: the immediate command buffer referencing this
-                        // image either never submitted or has been retired.
-                        unsafe { self.device.destroy_image(self.image, None) };
+            if usage.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT)
+                && let Some(hic) = &self.host_image_copy
+            {
+                // Host-side layout transition completes synchronously on the
+                // CPU with zero queue submission or fence wait, so it never
+                // deadlocks behind an in-flight `MTLSharedEvent` wait and never
+                // races subsequent CPU writes to an aliasing buffer.
+                let transition = vk::HostImageLayoutTransitionInfoEXT::default()
+                    .image(*image)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .subresource_range(range);
+                // SAFETY: `image` is bound, created with `HOST_TRANSFER_EXT`,
+                // and `GENERAL` was verified in `pCopyDstLayouts`.
+                unsafe { hic.transition_image_layout(&[transition]) }
+                    .map_err(|error| format!("vkTransitionImageLayoutEXT failed with {error:?}"))?;
+                need_defer = false;
+            } else {
+                // Drain commits so `event_waits_in_flight` reflects any wait
+                // encoded before this call.
+                self.recorder.wait_for_commits();
+                if self
+                    .event_waits_in_flight
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
+                {
+                    struct SharedTransitionOwner {
+                        device: Device,
+                        image: vk::Image,
+                        _placement: Arc<Placement>,
+                        destroy_on_drop: std::sync::atomic::AtomicBool,
                     }
+                    impl Drop for SharedTransitionOwner {
+                        fn drop(&mut self) {
+                            if self
+                                .destroy_on_drop
+                                .load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                // SAFETY: the immediate command buffer referencing this
+                                // image either never submitted or has been retired.
+                                unsafe { self.device.destroy_image(self.image, None) };
+                            }
+                        }
+                    }
+                    let owner = Arc::new(SharedTransitionOwner {
+                        device: self.device.clone(),
+                        image: *image,
+                        _placement: Arc::clone(shared_placement),
+                        destroy_on_drop: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    let barrier = vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(range)
+                        .dst_access_mask(
+                            vk::AccessFlags::MEMORY_READ
+                                | vk::AccessFlags::MEMORY_WRITE
+                                | vk::AccessFlags::HOST_READ
+                                | vk::AccessFlags::HOST_WRITE,
+                        );
+                    if let Err(reason) =
+                        self.one_shot_owned(Arc::clone(&owner), |device, command_buffer, _| {
+                            // SAFETY: recording into the immediate command buffer;
+                            // `owner` keeps the image and placement memory alive until
+                            // the submission completes or retires from quarantine.
+                            unsafe {
+                                device.cmd_pipeline_barrier(
+                                    command_buffer,
+                                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                                    vk::PipelineStageFlags::ALL_COMMANDS
+                                        | vk::PipelineStageFlags::HOST,
+                                    vk::DependencyFlags::empty(),
+                                    &[],
+                                    &[],
+                                    &[barrier],
+                                )
+                            };
+                        })
+                    {
+                        // Hand image destruction to `owner` so a quarantined submission
+                        // never sees its image destroyed before retirement.
+                        let _ = image.take();
+                        owner
+                            .destroy_on_drop
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        return Err(reason);
+                    }
+                    need_defer = false;
+                } else {
+                    // FIXME (ACCURACY): without `VK_EXT_host_image_copy`,
+                    // submitting and waiting on the single Vulkan queue while an
+                    // `MTLSharedEvent` wait is in flight would deadlock before
+                    // the host can signal the event. Falling back to the
+                    // deferred batch avoids the deadlock, though a subsequent
+                    // CPU write to an aliasing buffer before commit can race
+                    // the deferred transition.
+                    super::trace(
+                        "shared placement texture creation behind in-flight MTLSharedEvent wait: \
+                         deferring layout transition to avoid deadlock",
+                    );
                 }
             }
-            let owner = Arc::new(SharedTransitionOwner {
-                device: self.device.clone(),
-                image: *image,
-                _placement: Arc::clone(shared_placement),
-                destroy_on_drop: std::sync::atomic::AtomicBool::new(false),
-            });
-            let barrier = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(*image)
-                .subresource_range(range)
-                .dst_access_mask(
-                    vk::AccessFlags::MEMORY_READ
-                        | vk::AccessFlags::MEMORY_WRITE
-                        | vk::AccessFlags::HOST_READ
-                        | vk::AccessFlags::HOST_WRITE,
-                );
-            if let Err(reason) =
-                self.one_shot_owned(Arc::clone(&owner), |device, command_buffer, _| {
-                    // SAFETY: recording into the immediate command buffer;
-                    // `owner` keeps the image and placement memory alive until
-                    // the submission completes or retires from quarantine.
-                    unsafe {
-                        device.cmd_pipeline_barrier(
-                            command_buffer,
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
-                            vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
-                            vk::DependencyFlags::empty(),
-                            &[],
-                            &[],
-                            &[barrier],
-                        )
-                    };
-                })
-            {
-                // Hand image destruction to `owner` so a quarantined submission
-                // never sees its image destroyed before retirement.
-                let _ = image.take();
-                owner
-                    .destroy_on_drop
-                    .store(true, std::sync::atomic::Ordering::Release);
-                return Err(reason);
-            }
-        } else {
+        }
+        if need_defer {
             // Nothing below may fail once the transition is recorded, because
             // the batch then names the image.
             self.defer(|gpu, batch| {
@@ -770,7 +913,9 @@ impl Gpu {
         usage: vk::ImageUsageFlags,
     ) -> Result<vk::ImageView, String> {
         let view_type = description.view_type;
-        let info = vk::ImageViewCreateInfo::default()
+        let mut view_usage = vk::ImageViewUsageCreateInfo::default()
+            .usage(usage & !vk::ImageUsageFlags::HOST_TRANSFER_EXT);
+        let mut info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(view_type)
             .format(description.format)
@@ -782,6 +927,9 @@ impl Gpu {
                 base_array_layer: 0,
                 layer_count: description.layers.max(1),
             });
+        if usage.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT) {
+            info = info.push_next(&mut view_usage);
+        }
         // SAFETY: the image belongs to this device and outlives the view.
         unsafe { self.device.create_image_view(&info, None) }
             .map_err(|error| format!("vkCreateImageView failed with {error:?}"))
@@ -803,8 +951,9 @@ impl Gpu {
     ) -> Result<GpuImage, String> {
         let aspect = aspect_of(format);
         // An sRGB format is never a storage format, so a view of one cannot
-        // carry the storage usage its image may have.
-        let mut usage = source.usage;
+        // carry the storage usage its image may have. Views never carry
+        // `HOST_TRANSFER_EXT` because host copies target `VkImage` directly.
+        let mut usage = source.usage & !vk::ImageUsageFlags::HOST_TRANSFER_EXT;
         if is_srgb(format) {
             usage &= !vk::ImageUsageFlags::STORAGE;
         }
@@ -875,7 +1024,9 @@ impl Gpu {
         level: u32,
         slice: u32,
     ) -> Result<vk::ImageView, String> {
-        let info = vk::ImageViewCreateInfo::default()
+        let mut view_usage = vk::ImageViewUsageCreateInfo::default()
+            .usage(image.usage & !vk::ImageUsageFlags::HOST_TRANSFER_EXT);
+        let mut info = vk::ImageViewCreateInfo::default()
             .image(image.image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(image.format)
@@ -888,6 +1039,9 @@ impl Gpu {
                     .clamp(image.base_layer, image.base_layer + image.layers.max(1) - 1),
                 layer_count: 1,
             });
+        if !view_usage.usage.is_empty() {
+            info = info.push_next(&mut view_usage);
+        }
         // SAFETY: the image belongs to this device and outlives the view.
         unsafe { self.device.create_image_view(&info, None) }
             .map_err(|error| format!("vkCreateImageView failed with {error:?}"))
@@ -1494,9 +1648,14 @@ pub(super) fn select_transient_image_memory_type(
 ) -> Option<u32> {
     let lazy = vk::MemoryPropertyFlags::LAZILY_ALLOCATED;
     let empty = vk::MemoryPropertyFlags::empty();
-    find_memory_type(memory, bits, vk::MemoryPropertyFlags::DEVICE_LOCAL | lazy, empty)
-        .or_else(|| find_memory_type(memory, bits, lazy, empty))
-        .or_else(|| select_private_memory_type(memory, bits))
+    find_memory_type(
+        memory,
+        bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL | lazy,
+        empty,
+    )
+    .or_else(|| find_memory_type(memory, bits, lazy, empty))
+    .or_else(|| select_private_memory_type(memory, bits))
 }
 
 #[cfg(test)]
@@ -1527,7 +1686,10 @@ mod tests {
         // Apple Silicon / Borealis layout: single device-local system heap with
         // cached and uncached host-coherent types.
         let borealis = memory_properties(&[local | cached, local | host]);
-        assert_eq!(select_shared_memory_type(&borealis, u32::MAX, true), Some(0));
+        assert_eq!(
+            select_shared_memory_type(&borealis, u32::MAX, true),
+            Some(0)
+        );
         assert_eq!(select_private_memory_type(&borealis, u32::MAX), Some(0));
         // Even if only the uncached UMA type is admissible, both succeed.
         assert_eq!(select_shared_memory_type(&borealis, 1 << 1, true), Some(1));
@@ -1544,11 +1706,20 @@ mod tests {
             cached,         // 4: cached system RAM
             host,           // 5: uncached system RAM
         ]);
-        assert_eq!(select_shared_memory_type(&discrete, u32::MAX, false), Some(4));
-        assert_eq!(select_shared_memory_type(&discrete, !(1 << 4), false), Some(5));
+        assert_eq!(
+            select_shared_memory_type(&discrete, u32::MAX, false),
+            Some(4)
+        );
+        assert_eq!(
+            select_shared_memory_type(&discrete, !(1 << 4), false),
+            Some(5)
+        );
         assert_eq!(select_private_memory_type(&discrete, u32::MAX), Some(3));
         // On a UMA device with the same table, shared buffers prefer local cached.
-        assert_eq!(select_shared_memory_type(&discrete, u32::MAX, true), Some(2));
+        assert_eq!(
+            select_shared_memory_type(&discrete, u32::MAX, true),
+            Some(2)
+        );
         // On an iGPU whose local type is uncached (WC BAR) alongside a cached
         // system-RAM type, prefer cached host memory so CPU reads stay fast.
         let igpu_uncached_bar = memory_properties(&[local | host, cached]);
@@ -1558,7 +1729,10 @@ mod tests {
         );
         // Fallback when only DEVICE_LOCAL host-visible types are admissible
         // even with unified_memory = false (e.g. Lavapipe discrete test mode).
-        assert_eq!(select_shared_memory_type(&borealis, u32::MAX, false), Some(0));
+        assert_eq!(
+            select_shared_memory_type(&borealis, u32::MAX, false),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1586,7 +1760,9 @@ mod tests {
             USAGE_RENDER_TARGET | USAGE_SHADER_READ | USAGE_TRANSIENT_ATTACHMENT,
         );
         assert!(!sampled.contains(U::TRANSIENT_ATTACHMENT));
-        assert!(sampled.contains(U::COLOR_ATTACHMENT | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST));
+        assert!(
+            sampled.contains(U::COLOR_ATTACHMENT | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST)
+        );
 
         // Prefer DEVICE_LOCAL | LAZILY_ALLOCATED when available, otherwise fall
         // back cleanly to the Borealis/private memory type.
@@ -1594,13 +1770,19 @@ mod tests {
             M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
             M::DEVICE_LOCAL | M::LAZILY_ALLOCATED,
         ]);
-        assert_eq!(select_transient_image_memory_type(&with_lazy, u32::MAX), Some(1));
+        assert_eq!(
+            select_transient_image_memory_type(&with_lazy, u32::MAX),
+            Some(1)
+        );
 
         let borealis = memory_properties(&[
             M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
             M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
         ]);
-        assert_eq!(select_transient_image_memory_type(&borealis, u32::MAX), Some(0));
+        assert_eq!(
+            select_transient_image_memory_type(&borealis, u32::MAX),
+            Some(0)
+        );
     }
 
     #[test]

@@ -592,8 +592,13 @@ impl Encoder {
         lazy.read_hazard = false;
         lazy.begun = true;
         lazy.splittable = splittable;
-        lazy.target
-            .begin(command.gpu, command.command_buffer, lazy.area, false, splittable);
+        lazy.target.begin(
+            command.gpu,
+            command.command_buffer,
+            lazy.area,
+            false,
+            splittable,
+        );
     }
 
     /// End a render pass which began lazily. A pass which drew nothing and
@@ -730,7 +735,11 @@ mod tests {
         assert_eq!(render_only.src_stages(), ATTACHMENT_STAGES);
 
         let mut blit_only = Hazards::default();
-        blit_only.note_written(img, vk::ImageAspectFlags::COLOR, vk::AccessFlags::TRANSFER_WRITE);
+        blit_only.note_written(
+            img,
+            vk::ImageAspectFlags::COLOR,
+            vk::AccessFlags::TRANSFER_WRITE,
+        );
         assert_eq!(blit_only.src_stages(), vk::PipelineStageFlags::TRANSFER);
 
         let mut read_only = Hazards::default();
