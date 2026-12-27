@@ -1,0 +1,1466 @@
+//! Interprocedural pointer-provenance and alloca-escape classifier for
+//! opaque-pointer LLVM IR.
+//!
+//! Classifies every pointer value into one of five concrete storage domains:
+//! - [`Provenance::TypedLocal`]: non-escaping `alloca` accessed only at typed
+//!   offsets matching its declared LLVM type.
+//! - [`Provenance::PrivateScratch`]: `alloca` that escapes into byte-indexed
+//!   GEPs, `memcpy`/`memset`/`memmove`, pointer stores, or helper calls.
+//! - [`Provenance::Psb`]: device/constant buffer pointers backed by Vulkan
+//!   `PhysicalStorageBuffer` 64-bit addresses.
+//! - [`Provenance::Workgroup`]: `addrspace(3)` (`threadgroup`) shared memory.
+//! - [`Provenance::ConstGlobal`]: module-scope constant lookup tables and
+//!   external Metal builtins / function constants.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use super::ir::{
+    BasicBlock, BlockId, Callee, CastOp, Constant, FuncId, GlobalId, Inst, InstKind, LlvmType,
+    Operand, PsbFunction, PsbModule, Terminator, TypeId, ValueId, verify_function,
+};
+use crate::TranslateError;
+
+/// Pointer storage-class provenance lattice.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Provenance {
+    /// Bottom of lattice (unclassified, `null`, `undef`, `poison`).
+    Unknown,
+    /// Non-escaping `alloca` with strictly typed accesses.
+    TypedLocal,
+    /// Escaping or byte-addressed `alloca` (function-private scratch memory).
+    PrivateScratch,
+    /// Device/constant buffer memory (`PhysicalStorageBuffer`).
+    Psb,
+    /// `addrspace(3)` (`threadgroup` / SPIR-V `Workgroup`).
+    Workgroup,
+    /// Module-scope constant table or external builtin / function constant.
+    ConstGlobal,
+    /// Top of lattice: incompatible storage domains merged at a single SSA value.
+    Conflict,
+}
+
+impl Provenance {
+    /// Join two provenances in the lattice.
+    ///
+    /// `TypedLocal` and `PrivateScratch` both inhabit thread-private function
+    /// storage, so their join widens cleanly to `PrivateScratch` rather than
+    /// conflicting. Joining any two distinct hardware storage classes yields
+    /// [`Provenance::Conflict`].
+    pub fn join(self, other: Self) -> Self {
+        use Provenance::*;
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Unknown, x) | (x, Unknown) => x,
+            (Conflict, _) | (_, Conflict) => Conflict,
+            (TypedLocal, PrivateScratch) | (PrivateScratch, TypedLocal) => PrivateScratch,
+            _ => Conflict,
+        }
+    }
+
+    pub fn is_private(self) -> bool {
+        matches!(self, Self::TypedLocal | Self::PrivateScratch)
+    }
+}
+
+/// Classification of one `alloca` instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AllocaClass {
+    TypedLocal,
+    PrivateScratch,
+}
+
+/// One mixed-provenance conflict detected during analysis.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvenanceConflict {
+    pub func: FuncId,
+    pub func_name: String,
+    pub param_context: Vec<Provenance>,
+    pub value: ValueId,
+    pub lhs: Provenance,
+    pub rhs: Provenance,
+    pub reason: String,
+}
+
+/// Context-sensitive specialization key: `(function, pointer-parameter provenances)`.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FuncContext {
+    pub func: FuncId,
+    pub param_provs: Vec<Provenance>,
+}
+
+/// Per-specialization provenance results.
+#[derive(Clone, Debug)]
+pub struct FuncProvenance {
+    pub value_prov: HashMap<ValueId, Provenance>,
+    pub return_prov: Provenance,
+    pub alloca_class: HashMap<ValueId, AllocaClass>,
+}
+
+/// Whole-module interprocedural provenance report.
+#[derive(Clone, Debug)]
+pub struct ProvenanceResult {
+    pub contexts: BTreeMap<FuncContext, FuncProvenance>,
+    pub conflicts: Vec<ProvenanceConflict>,
+    pub kernels_analyzed: usize,
+}
+
+impl ProvenanceResult {
+    pub fn is_conflict_free(&self) -> bool {
+        self.conflicts.is_empty()
+    }
+
+    pub fn total_allocas(&self) -> (usize, usize) {
+        let mut typed = 0usize;
+        let mut scratch = 0usize;
+        for fp in self.contexts.values() {
+            for &cls in fp.alloca_class.values() {
+                match cls {
+                    AllocaClass::TypedLocal => typed += 1,
+                    AllocaClass::PrivateScratch => scratch += 1,
+                }
+            }
+        }
+        (typed, scratch)
+    }
+}
+
+/// Run context-sensitive interprocedural pointer-provenance and alloca-escape
+/// analysis starting from all kernels (or all defined functions if no kernels
+/// are marked).
+pub fn analyze_module(module: &PsbModule) -> ProvenanceResult {
+    let mut seeds: Vec<FuncId> = module.kernels().map(|f| f.id).collect();
+    let kernels_analyzed = seeds.len();
+    if seeds.is_empty() {
+        seeds = module.defined_functions().map(|f| f.id).collect();
+    }
+
+    let mut worklist: VecDeque<FuncContext> = VecDeque::new();
+    let mut queued: HashSet<FuncContext> = HashSet::new();
+    let mut states: BTreeMap<FuncContext, FuncState> = BTreeMap::new();
+    // Reverse dependency graph: callee_ctx -> set of caller_ctxs to re-analyze
+    // when callee's `return_prov` changes.
+    let mut callers_of: HashMap<FuncContext, BTreeSet<FuncContext>> = HashMap::new();
+
+    for fid in seeds {
+        let func = module.func(fid);
+        let param_provs = initial_kernel_param_provs(module, func);
+        let ctx = FuncContext {
+            func: fid,
+            param_provs,
+        };
+        if queued.insert(ctx.clone()) {
+            worklist.push_back(ctx);
+        }
+    }
+
+    while let Some(ctx) = worklist.pop_front() {
+        queued.remove(&ctx);
+        let func = module.func(ctx.func);
+        if func.is_declaration {
+            continue;
+        }
+
+        let prev_ret = states
+            .get(&ctx)
+            .map_or(Provenance::Unknown, |s| s.return_prov);
+        let (new_state, discovered_callees) = analyze_function_ctx(module, func, &ctx, &states);
+        let new_ret = new_state.return_prov;
+        let changed = states
+            .get(&ctx)
+            .is_none_or(|old| old.value_prov != new_state.value_prov || old.return_prov != new_ret);
+        states.insert(ctx.clone(), new_state);
+
+        for callee_ctx in discovered_callees {
+            callers_of
+                .entry(callee_ctx.clone())
+                .or_default()
+                .insert(ctx.clone());
+            if !states.contains_key(&callee_ctx) && queued.insert(callee_ctx.clone()) {
+                worklist.push_back(callee_ctx);
+            }
+        }
+
+        if changed && new_ret != prev_ret
+            && let Some(callers) = callers_of.get(&ctx) {
+                for caller_ctx in callers {
+                    if queued.insert(caller_ctx.clone()) {
+                        worklist.push_back(caller_ctx.clone());
+                    }
+                }
+            }
+    }
+
+    // Collect conflicts across all converged contexts.
+    let mut contexts = BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for (ctx, state) in states {
+        conflicts.extend(state.conflicts);
+        contexts.insert(
+            ctx,
+            FuncProvenance {
+                value_prov: state.value_prov,
+                return_prov: state.return_prov,
+                alloca_class: state.alloca_class,
+            },
+        );
+    }
+
+    ProvenanceResult {
+        contexts,
+        conflicts,
+        kernels_analyzed,
+    }
+}
+
+fn initial_kernel_param_provs(module: &PsbModule, func: &PsbFunction) -> Vec<Provenance> {
+    func.params
+        .iter()
+        .map(|p| match module.ty(p.ty) {
+            LlvmType::Pointer { addrspace: 3 } => Provenance::Workgroup,
+            LlvmType::Pointer { .. } => Provenance::Psb,
+            _ => Provenance::Unknown,
+        })
+        .collect()
+}
+
+struct FuncState {
+    value_prov: HashMap<ValueId, Provenance>,
+    return_prov: Provenance,
+    alloca_class: HashMap<ValueId, AllocaClass>,
+    conflicts: Vec<ProvenanceConflict>,
+}
+
+/// Root origin tracking for alloca escape classification and stored-pointer
+/// provenance propagation through local structs (e.g. `MetalKernelContext`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PtrOrigin {
+    Alloca {
+        root: ValueId,
+        /// Constant byte offset from the alloca base, if statically known.
+        const_offset: Option<i64>,
+        /// Whether all GEPs along the path stayed strictly typed.
+        typed_path: bool,
+    },
+    Other,
+}
+
+fn analyze_function_ctx(
+    module: &PsbModule,
+    func: &PsbFunction,
+    ctx: &FuncContext,
+    all_states: &BTreeMap<FuncContext, FuncState>,
+) -> (FuncState, Vec<FuncContext>) {
+    let mut prov: HashMap<ValueId, Provenance> = HashMap::new();
+    let mut origin: HashMap<ValueId, PtrOrigin> = HashMap::new();
+    let mut alloca_escaped: HashMap<ValueId, bool> = HashMap::new();
+    let mut alloca_elem_ty: HashMap<ValueId, TypeId> = HashMap::new();
+    // Track pointer provenances stored into local allocas:
+    // `(alloca_root, Some(offset))` for constant-offset stores,
+    // `(alloca_root, None)` for wildcard / dynamic-offset stores.
+    let mut stored_in_alloca: HashMap<(ValueId, Option<i64>), Provenance> = HashMap::new();
+    let mut discovered_callees: Vec<FuncContext> = Vec::new();
+    let mut conflicts: Vec<ProvenanceConflict> = Vec::new();
+
+    // Seed parameters.
+    for (p, &pp) in func.params.iter().zip(&ctx.param_provs) {
+        if module.ty(p.ty).is_pointer() {
+            prov.insert(p.value, pp);
+            origin.insert(p.value, PtrOrigin::Other);
+        }
+    }
+
+    // Seed allocas.
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let (
+                Some(res),
+                InstKind::Alloca {
+                    elem_ty,
+                    count,
+                    addrspace,
+                    ..
+                },
+            ) = (inst.result, &inst.kind)
+            {
+                if *addrspace == 3 {
+                    prov.insert(res, Provenance::Workgroup);
+                    origin.insert(res, PtrOrigin::Other);
+                } else {
+                    let dynamic_count = count.as_const().and_then(Constant::as_u128) != Some(1);
+                    alloca_elem_ty.insert(res, *elem_ty);
+                    alloca_escaped.insert(res, dynamic_count);
+                    prov.insert(
+                        res,
+                        if dynamic_count {
+                            Provenance::PrivateScratch
+                        } else {
+                            Provenance::TypedLocal
+                        },
+                    );
+                    origin.insert(
+                        res,
+                        PtrOrigin::Alloca {
+                            root: res,
+                            const_offset: Some(0),
+                            typed_path: !dynamic_count,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Iterate to intra-procedural fixed point.
+    let mut return_prov = Provenance::Unknown;
+    for _iter in 0..64 {
+        let mut changed = false;
+        discovered_callees.clear();
+        conflicts.clear();
+
+        // Sync alloca root provenances with current escape flags.
+        for (&a, &escaped) in &alloca_escaped {
+            let desired = if escaped {
+                Provenance::PrivateScratch
+            } else {
+                Provenance::TypedLocal
+            };
+            if prov.get(&a).copied() != Some(desired) {
+                prov.insert(a, desired);
+                changed = true;
+            }
+        }
+
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match &inst.kind {
+                    InstKind::Alloca { .. } => {}
+                    InstKind::Gep {
+                        elem_ty,
+                        ptr,
+                        indices,
+                        ..
+                    } => {
+                        let Some(res) = inst.result else { continue };
+                        let base_p = operand_prov(module, ptr, &prov);
+                        let base_orig = operand_origin(ptr, &origin);
+                        let new_orig = match base_orig {
+                            PtrOrigin::Alloca {
+                                root,
+                                const_offset,
+                                typed_path,
+                            } => {
+                                let is_byte_gep =
+                                    matches!(module.ty(*elem_ty), LlvmType::Integer(8));
+                                let step = compute_const_gep_offset(module, *elem_ty, indices);
+                                let new_off = match (const_offset, step) {
+                                    (Some(a), Some(b)) => a.checked_add(b),
+                                    _ => None,
+                                };
+                                let root_ty = alloca_elem_ty.get(&root).copied();
+                                let still_typed = typed_path
+                                    && !is_byte_gep
+                                    && root_ty == Some(*elem_ty)
+                                    && indices
+                                        .first()
+                                        .and_then(Operand::as_const)
+                                        .and_then(Constant::as_u128)
+                                        == Some(0);
+                                if !still_typed && !alloca_escaped[&root] {
+                                    alloca_escaped.insert(root, true);
+                                    changed = true;
+                                }
+                                PtrOrigin::Alloca {
+                                    root,
+                                    const_offset: new_off,
+                                    typed_path: still_typed,
+                                }
+                            }
+                            PtrOrigin::Other => PtrOrigin::Other,
+                        };
+                        let res_p = match &new_orig {
+                            PtrOrigin::Alloca { root, .. } => {
+                                if alloca_escaped[root] {
+                                    Provenance::PrivateScratch
+                                } else {
+                                    Provenance::TypedLocal
+                                }
+                            }
+                            PtrOrigin::Other => base_p,
+                        };
+                        if update_prov(&mut prov, res, res_p) {
+                            changed = true;
+                        }
+                        if origin.get(&res) != Some(&new_orig) {
+                            origin.insert(res, new_orig);
+                            changed = true;
+                        }
+                    }
+                    InstKind::Cast { op, dst_ty, val } => {
+                        let Some(res) = inst.result else { continue };
+                        let dst_is_ptr = module.ty(*dst_ty).is_pointer();
+                        match op {
+                            CastOp::IntToPtr => {
+                                if update_prov(&mut prov, res, Provenance::Psb) {
+                                    changed = true;
+                                }
+                                origin.entry(res).or_insert(PtrOrigin::Other);
+                            }
+                            CastOp::PtrToInt | CastOp::PtrToAddr => {
+                                if let PtrOrigin::Alloca { root, .. } = operand_origin(val, &origin)
+                                    && !alloca_escaped[&root] {
+                                        alloca_escaped.insert(root, true);
+                                        changed = true;
+                                    }
+                            }
+                            CastOp::BitCast | CastOp::AddrSpaceCast if dst_is_ptr => {
+                                let p = match module.ty(*dst_ty) {
+                                    LlvmType::Pointer { addrspace: 3 } => Provenance::Workgroup,
+                                    _ => operand_prov(module, val, &prov),
+                                };
+                                if update_prov(&mut prov, res, p) {
+                                    changed = true;
+                                }
+                                let o = operand_origin(val, &origin);
+                                if let PtrOrigin::Alloca { root, .. } = &o
+                                    && matches!(op, CastOp::AddrSpaceCast) && !alloca_escaped[root]
+                                    {
+                                        alloca_escaped.insert(*root, true);
+                                        changed = true;
+                                    }
+                                origin.insert(res, o);
+                            }
+                            _ => {}
+                        }
+                    }
+                    InstKind::Load { ty, ptr, .. } => {
+                        let Some(res) = inst.result else { continue };
+                        let ptr_orig = operand_origin(ptr, &origin);
+                        if let PtrOrigin::Alloca {
+                            root,
+                            const_offset,
+                            typed_path,
+                        } = &ptr_orig
+                        {
+                            if !typed_path && !alloca_escaped[root] {
+                                alloca_escaped.insert(*root, true);
+                                changed = true;
+                            } else if *const_offset == Some(0)
+                                && alloca_elem_ty.get(root) != Some(ty)
+                                && !is_struct_or_array_type(module, alloca_elem_ty[root])
+                            {
+                                // Type-punned load from a scalar alloca.
+                                if !alloca_escaped[root] {
+                                    alloca_escaped.insert(*root, true);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if module.ty(*ty).is_pointer() {
+                            let loaded_p = match module.ty(*ty) {
+                                LlvmType::Pointer { addrspace: 3 } => Provenance::Workgroup,
+                                _ => match ptr_orig {
+                                    PtrOrigin::Alloca {
+                                        root, const_offset, ..
+                                    } => {
+                                        let exact = const_offset
+                                            .and_then(|o| stored_in_alloca.get(&(root, Some(o))))
+                                            .copied();
+                                        let wild =
+                                            stored_in_alloca.get(&(root, None)).copied();
+                                        match (exact, wild) {
+                                            (Some(a), Some(b)) => a.join(b),
+                                            (Some(a), None) => a,
+                                            (None, Some(b)) => b,
+                                            // If nothing local was stored into this slot (e.g.
+                                            // populated by memcpy from a device buffer), default
+                                            // to Psb.
+                                            (None, None) => Provenance::Psb,
+                                        }
+                                    }
+                                    PtrOrigin::Other => Provenance::Psb,
+                                },
+                            };
+                            if update_prov(&mut prov, res, loaded_p) {
+                                changed = true;
+                            }
+                            origin.entry(res).or_insert(PtrOrigin::Other);
+                        }
+                    }
+                    InstKind::Store { ty, ptr, val, .. } => {
+                        let ptr_orig = operand_origin(ptr, &origin);
+                        if let PtrOrigin::Alloca {
+                            root,
+                            const_offset,
+                            typed_path,
+                        } = &ptr_orig
+                        {
+                            let type_punned = *const_offset == Some(0)
+                                && alloca_elem_ty.get(root) != Some(ty)
+                                && !is_struct_or_array_type(module, alloca_elem_ty[root]);
+                            if (!typed_path || type_punned) && !alloca_escaped[root] {
+                                alloca_escaped.insert(*root, true);
+                                changed = true;
+                            }
+                        }
+                        if module.ty(*ty).is_pointer() {
+                            let val_p = operand_prov(module, val, &prov);
+                            if let PtrOrigin::Alloca { root: val_root, .. } =
+                                operand_origin(val, &origin)
+                            {
+                                // Pointer to an alloca stored into memory escapes.
+                                if !alloca_escaped[&val_root] {
+                                    alloca_escaped.insert(val_root, true);
+                                    changed = true;
+                                }
+                            }
+                            if let PtrOrigin::Alloca {
+                                root, const_offset, ..
+                            } = ptr_orig
+                            {
+                                let key = (root, const_offset);
+                                let prev = stored_in_alloca
+                                    .get(&key)
+                                    .copied()
+                                    .unwrap_or(Provenance::Unknown);
+                                let joined = prev.join(val_p);
+                                if joined != prev {
+                                    stored_in_alloca.insert(key, joined);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    InstKind::Phi { ty, incoming } => {
+                        let Some(res) = inst.result else { continue };
+                        if !module.ty(*ty).is_pointer() {
+                            continue;
+                        }
+                        let mut acc = Provenance::Unknown;
+                        let mut alloca_roots: HashSet<ValueId> = HashSet::new();
+                        for (op, _) in incoming {
+                            let p = operand_prov(module, op, &prov);
+                            let next = acc.join(p);
+                            if next == Provenance::Conflict && acc != Provenance::Conflict {
+                                conflicts.push(ProvenanceConflict {
+                                    func: ctx.func,
+                                    func_name: func.name.clone(),
+                                    param_context: ctx.param_provs.clone(),
+                                    value: res,
+                                    lhs: acc,
+                                    rhs: p,
+                                    reason: "phi merges incompatible pointer provenances"
+                                        .to_string(),
+                                });
+                            }
+                            acc = next;
+                            if let PtrOrigin::Alloca { root, .. } = operand_origin(op, &origin) {
+                                alloca_roots.insert(root);
+                            }
+                        }
+                        if alloca_roots.len() > 1 {
+                            for r in &alloca_roots {
+                                if !alloca_escaped[r] {
+                                    alloca_escaped.insert(*r, true);
+                                    changed = true;
+                                }
+                            }
+                            if acc == Provenance::TypedLocal {
+                                acc = Provenance::PrivateScratch;
+                            }
+                        }
+                        if update_prov(&mut prov, res, acc) {
+                            changed = true;
+                        }
+                        let new_orig = if alloca_roots.len() == 1 {
+                            let r = *alloca_roots.iter().next().unwrap();
+                            PtrOrigin::Alloca {
+                                root: r,
+                                const_offset: None,
+                                typed_path: false,
+                            }
+                        } else {
+                            PtrOrigin::Other
+                        };
+                        origin.insert(res, new_orig);
+                    }
+                    InstKind::Select {
+                        ty,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        let Some(res) = inst.result else { continue };
+                        if !module.ty(*ty).is_pointer() {
+                            continue;
+                        }
+                        let p1 = operand_prov(module, true_val, &prov);
+                        let p2 = operand_prov(module, false_val, &prov);
+                        let joined = p1.join(p2);
+                        if joined == Provenance::Conflict {
+                            conflicts.push(ProvenanceConflict {
+                                func: ctx.func,
+                                func_name: func.name.clone(),
+                                param_context: ctx.param_provs.clone(),
+                                value: res,
+                                lhs: p1,
+                                rhs: p2,
+                                reason: "select merges incompatible pointer provenances"
+                                    .to_string(),
+                            });
+                        }
+                        let o1 = operand_origin(true_val, &origin);
+                        let o2 = operand_origin(false_val, &origin);
+                        match (&o1, &o2) {
+                            (
+                                PtrOrigin::Alloca { root: r1, .. },
+                                PtrOrigin::Alloca { root: r2, .. },
+                            ) if r1 != r2 => {
+                                for r in [*r1, *r2] {
+                                    if !alloca_escaped[&r] {
+                                        alloca_escaped.insert(r, true);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if update_prov(&mut prov, res, joined) {
+                            changed = true;
+                        }
+                        origin.insert(res, PtrOrigin::Other);
+                    }
+                    InstKind::Freeze { ty, val } => {
+                        let Some(res) = inst.result else { continue };
+                        if module.ty(*ty).is_pointer() {
+                            let p = operand_prov(module, val, &prov);
+                            if update_prov(&mut prov, res, p) {
+                                changed = true;
+                            }
+                            origin.insert(res, operand_origin(val, &origin));
+                        }
+                    }
+                    InstKind::Call {
+                        callee,
+                        ret_ty,
+                        args,
+                        ..
+                    } => {
+                        let callee_name = match callee {
+                            Callee::Direct(fid) => Some(module.func(*fid).name.as_str()),
+                            Callee::Indirect(_) => None,
+                        };
+                        let is_noop_annotation = callee_name.is_some_and(|n| {
+                            n.starts_with("llvm.var.annotation")
+                                || n.starts_with("llvm.lifetime.")
+                                || n.starts_with("llvm.experimental.noalias")
+                                || n.starts_with("llvm.assume")
+                        });
+                        if !is_noop_annotation {
+                            // Any alloca pointer passed to a callee or mem intrinsic escapes to PrivateScratch.
+                            for a in args {
+                                if let PtrOrigin::Alloca { root, .. } = operand_origin(a, &origin)
+                                    && !alloca_escaped[&root] {
+                                        alloca_escaped.insert(root, true);
+                                        changed = true;
+                                    }
+                            }
+                        }
+                        // If memcpy copies from a local alloca into another local alloca, propagate stored ptrs conservatively.
+                        if callee_name.is_some_and(|n| {
+                            n.starts_with("llvm.memcpy.") || n.starts_with("llvm.memmove.")
+                        }) && args.len() >= 2
+                            && let (
+                                PtrOrigin::Alloca { root: dst_r, .. },
+                                PtrOrigin::Alloca { root: src_r, .. },
+                            ) = (
+                                operand_origin(&args[0], &origin),
+                                operand_origin(&args[1], &origin),
+                            ) {
+                                let src_provs: Vec<Provenance> = stored_in_alloca
+                                    .iter()
+                                    .filter(|((r, _), _)| *r == src_r)
+                                    .map(|(_, &p)| p)
+                                    .collect();
+                                for sp in src_provs {
+                                    let prev = stored_in_alloca
+                                        .get(&(dst_r, None))
+                                        .copied()
+                                        .unwrap_or(Provenance::Unknown);
+                                    let joined = prev.join(sp);
+                                    if joined != prev {
+                                        stored_in_alloca.insert((dst_r, None), joined);
+                                        changed = true;
+                                    }
+                                }
+                            }
+
+                        if let Callee::Direct(target_fid) = callee {
+                            let target_fn = module.func(*target_fid);
+                            if !target_fn.is_declaration {
+                                let mut callee_param_provs =
+                                    Vec::with_capacity(target_fn.params.len());
+                                for (pi, p) in target_fn.params.iter().enumerate() {
+                                    if module.ty(p.ty).is_pointer() {
+                                        let arg_p = args
+                                            .get(pi)
+                                            .map_or(Provenance::Unknown, |a| {
+                                                let ap = operand_prov(module, a, &prov);
+                                                // Escaped alloca passed as param is PrivateScratch.
+                                                if ap == Provenance::TypedLocal {
+                                                    Provenance::PrivateScratch
+                                                } else {
+                                                    ap
+                                                }
+                                            });
+                                        callee_param_provs.push(arg_p);
+                                    } else {
+                                        callee_param_provs.push(Provenance::Unknown);
+                                    }
+                                }
+                                let callee_ctx = FuncContext {
+                                    func: *target_fid,
+                                    param_provs: callee_param_provs,
+                                };
+                                if let Some(res) = inst.result
+                                    && module.ty(*ret_ty).is_pointer()
+                                {
+                                    let ret_p = all_states
+                                        .get(&callee_ctx)
+                                        .map_or(Provenance::Unknown, |s| s.return_prov);
+                                    if update_prov(&mut prov, res, ret_p) {
+                                        changed = true;
+                                    }
+                                    origin.entry(res).or_insert(PtrOrigin::Other);
+                                }
+                                discovered_callees.push(callee_ctx);
+                            } else if let Some(res) = inst.result
+                                && module.ty(*ret_ty).is_pointer()
+                            {
+                                let p = match module.ty(*ret_ty) {
+                                    LlvmType::Pointer { addrspace: 3 } => Provenance::Workgroup,
+                                    _ => Provenance::Psb,
+                                };
+                                if update_prov(&mut prov, res, p) {
+                                    changed = true;
+                                }
+                                origin.entry(res).or_insert(PtrOrigin::Other);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if let super::ir::Terminator::Ret(Some(op)) = &bb.term
+                && module.ty(func.ret_ty).is_pointer()
+            {
+                let p = operand_prov(module, op, &prov);
+                let next = return_prov.join(p);
+                if next != return_prov {
+                    return_prov = next;
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let alloca_class = alloca_escaped
+        .into_iter()
+        .map(|(v, esc)| {
+            (
+                v,
+                if esc {
+                    AllocaClass::PrivateScratch
+                } else {
+                    AllocaClass::TypedLocal
+                },
+            )
+        })
+        .collect();
+
+    (
+        FuncState {
+            value_prov: prov,
+            return_prov,
+            alloca_class,
+            conflicts,
+        },
+        discovered_callees,
+    )
+}
+
+fn update_prov(map: &mut HashMap<ValueId, Provenance>, v: ValueId, new_p: Provenance) -> bool {
+    let prev = map.get(&v).copied().unwrap_or(Provenance::Unknown);
+    let joined = prev.join(new_p);
+    if joined != prev || !map.contains_key(&v) {
+        map.insert(v, joined);
+        true
+    } else {
+        false
+    }
+}
+
+fn operand_prov(
+    module: &PsbModule,
+    op: &Operand,
+    prov: &HashMap<ValueId, Provenance>,
+) -> Provenance {
+    match op {
+        Operand::Value(v) => prov.get(v).copied().unwrap_or(Provenance::Unknown),
+        Operand::Const(c) => const_prov(module, c),
+        Operand::Metadata => Provenance::Unknown,
+    }
+}
+
+fn const_prov(module: &PsbModule, c: &Constant) -> Provenance {
+    match c {
+        Constant::Null(_) | Constant::Undef(_) | Constant::Poison(_) => Provenance::Unknown,
+        Constant::GlobalRef { global, .. } => global_prov(module, *global),
+        Constant::FuncRef { .. } => Provenance::ConstGlobal,
+        Constant::ConstGep { base, .. } => const_prov(module, base),
+        Constant::ConstCast { op, val, ty } => match op {
+            CastOp::IntToPtr => Provenance::Psb,
+            CastOp::AddrSpaceCast => match module.ty(*ty) {
+                LlvmType::Pointer { addrspace: 3 } => Provenance::Workgroup,
+                _ => const_prov(module, val),
+            },
+            _ => const_prov(module, val),
+        },
+        _ => Provenance::Unknown,
+    }
+}
+
+fn global_prov(module: &PsbModule, gid: GlobalId) -> Provenance {
+    let g = module.global(gid);
+    if g.addrspace == 3 {
+        Provenance::Workgroup
+    } else {
+        Provenance::ConstGlobal
+    }
+}
+
+fn operand_origin(op: &Operand, origin: &HashMap<ValueId, PtrOrigin>) -> PtrOrigin {
+    match op {
+        Operand::Value(v) => origin.get(v).cloned().unwrap_or(PtrOrigin::Other),
+        _ => PtrOrigin::Other,
+    }
+}
+
+fn is_struct_or_array_type(module: &PsbModule, ty: TypeId) -> bool {
+    matches!(
+        module.ty(ty),
+        LlvmType::Struct { .. } | LlvmType::Array { .. }
+    )
+}
+
+fn compute_const_gep_offset(
+    module: &PsbModule,
+    elem_ty: TypeId,
+    indices: &[Operand],
+) -> Option<i64> {
+    let first = indices.first()?.as_const()?.as_u128()? as i64;
+    let (elem_size, _) = module.type_size_align(elem_ty);
+    let mut off = first.checked_mul(elem_size as i64)?;
+    let mut cur_ty = elem_ty;
+    for idx_op in &indices[1..] {
+        let idx = idx_op.as_const()?.as_u128()? as i64;
+        match module.ty(cur_ty) {
+            LlvmType::Struct { fields, packed, .. } => {
+                let fi = usize::try_from(idx).ok()?;
+                if fi >= fields.len() {
+                    return None;
+                }
+                let mut field_off = 0u64;
+                for &ft in &fields[..fi] {
+                    let (fs, fa) = module.type_size_align(ft);
+                    let a = if *packed { 1 } else { fa };
+                    field_off = align_up(field_off, a) + fs;
+                }
+                let (_, target_align) = module.type_size_align(fields[fi]);
+                let a = if *packed { 1 } else { target_align };
+                field_off = align_up(field_off, a);
+                off = off.checked_add(field_off as i64)?;
+                cur_ty = fields[fi];
+            }
+            LlvmType::Array { elem, .. } | LlvmType::Vector { elem, .. } => {
+                let (es, _) = module.type_size_align(*elem);
+                off = off.checked_add(idx.checked_mul(es as i64)?)?;
+                cur_ty = *elem;
+            }
+            _ => return None,
+        }
+    }
+    Some(off)
+}
+
+fn align_up(val: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return val;
+    }
+    let rem = val % align;
+    if rem == 0 { val } else { val + (align - rem) }
+}
+
+/// Eliminate mixed-provenance `phi ptr` / `select ptr` chains that Clang's
+/// `SimplifyCFG` / `InstCombine` creates when sinking `load` instructions across
+/// branches that select between a device (`Psb`) pointer and a local stack
+/// (`PrivateScratch`) pointer.
+///
+/// Vulkan SPIR-V forbids mixing `PhysicalStorageBuffer` and `Function`/`Private`
+/// pointers inside a single `OpPhi` or `OpSelect`. This pass hoists each
+/// non-volatile, non-atomic `Load` back above its mixed `Phi` (splitting
+/// critical edges so no untaken edge ever loads) and splits mixed `Select`
+/// loads into a reducible diamond (`br cond -> load true / load false -> phi`),
+/// preserving exact memory semantics (zero speculative loads) and verifying SSA
+/// dominance and CFG reducibility on every modified function.
+///
+/// Returns the number of mixed-provenance pointer nodes eliminated.
+pub fn unsink_mixed_pointer_loads(module: &mut PsbModule) -> Result<usize, TranslateError> {
+    let mut total_eliminated = 0usize;
+    for _round in 0..8 {
+        let res = analyze_module(module);
+        if res.conflicts.is_empty() {
+            break;
+        }
+        let mut by_func: BTreeMap<FuncId, HashSet<ValueId>> = BTreeMap::new();
+        for c in &res.conflicts {
+            by_func.entry(c.func).or_default().insert(c.value);
+        }
+        let mut round_progress = 0usize;
+        for (fid, conflict_vals) in by_func {
+            let func = module.func_mut(fid);
+            let mut fn_progress = 0usize;
+            fn_progress += unsink_phi_loads_in_function(func, &conflict_vals);
+            fn_progress += distribute_geps_through_selects(func, &conflict_vals);
+            fn_progress += split_select_loads_in_function(func, &conflict_vals);
+            if fn_progress > 0 {
+                verify_function(func)?;
+                round_progress += fn_progress;
+            }
+        }
+        total_eliminated += round_progress;
+        if round_progress == 0 {
+            break;
+        }
+    }
+    Ok(total_eliminated)
+}
+
+fn may_write_memory_inst(inst: &Inst) -> bool {
+    matches!(
+        &inst.kind,
+        InstKind::Store { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::CmpXchg { .. }
+            | InstKind::Fence { .. }
+            | InstKind::Call { .. }
+    )
+}
+
+fn collect_value_uses(func: &PsbFunction, target: ValueId) -> Vec<(usize, usize, bool)> {
+    // Returns `(bb_idx, inst_idx, is_terminator)` for every use of `target`.
+    let mut uses = Vec::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let mut count = 0usize;
+            inst.kind.visit_operands(|op| {
+                if matches!(op, Operand::Value(v) if *v == target) {
+                    count += 1;
+                }
+            });
+            for _ in 0..count {
+                uses.push((bi, ii, false));
+            }
+        }
+        let mut tcount = 0usize;
+        bb.term.visit_operands(|op| {
+            if matches!(op, Operand::Value(v) if *v == target) {
+                tcount += 1;
+            }
+        });
+        for _ in 0..tcount {
+            uses.push((bi, usize::MAX, true));
+        }
+    }
+    uses
+}
+
+fn unsink_phi_loads_in_function(func: &mut PsbFunction, conflict_vals: &HashSet<ValueId>) -> usize {
+    let mut eliminated = 0usize;
+    loop {
+        // Find a conflicting `Phi` in `func` whose ONLY uses are non-volatile,
+        // non-atomic `Load`s in the same basic block with no intervening memory writes.
+        let mut candidate: Option<(usize, ValueId, Vec<(Operand, BlockId)>, Vec<usize>)> = None;
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for inst in &bb.insts {
+                let (Some(phi_val), InstKind::Phi { incoming, .. }) = (inst.result, &inst.kind)
+                else {
+                    continue;
+                };
+                if !conflict_vals.contains(&phi_val) {
+                    continue;
+                }
+                let uses = collect_value_uses(func, phi_val);
+                if uses.is_empty() {
+                    continue;
+                }
+                let mut load_indices = Vec::new();
+                let mut all_valid_loads = true;
+                for (ubi, uii, is_term) in uses {
+                    if is_term || ubi != bi {
+                        all_valid_loads = false;
+                        break;
+                    }
+                    match &bb.insts[uii].kind {
+                        InstKind::Load {
+                            volatile: false,
+                            atomic_ordering: None,
+                            ptr: Operand::Value(p),
+                            ..
+                        } if *p == phi_val => {
+                            if !load_indices.contains(&uii) {
+                                load_indices.push(uii);
+                            }
+                        }
+                        _ => {
+                            all_valid_loads = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_valid_loads || load_indices.is_empty() {
+                    continue;
+                }
+                let max_load_idx = *load_indices.iter().max().unwrap();
+                let has_intervening_write = bb.insts[..max_load_idx]
+                    .iter()
+                    .any(may_write_memory_inst);
+                if has_intervening_write {
+                    continue;
+                }
+                load_indices.sort_unstable();
+                candidate = Some((bi, phi_val, incoming.clone(), load_indices));
+                break;
+            }
+            if candidate.is_some() {
+                break;
+            }
+        }
+
+        let Some((phi_bb_idx, phi_val, incoming, load_indices)) = candidate else {
+            break;
+        };
+        let phi_bb_id = func.blocks[phi_bb_idx].id;
+
+        // Gather the load specs before mutating `func.blocks`.
+        let load_specs: Vec<(usize, ValueId, TypeId, u32)> = load_indices
+            .iter()
+            .filter_map(|&li| {
+                let inst = &func.blocks[phi_bb_idx].insts[li];
+                if let (
+                    Some(res),
+                    InstKind::Load {
+                        ty,
+                        align,
+                        volatile: false,
+                        atomic_ordering: None,
+                        ..
+                    },
+                ) = (inst.result, &inst.kind)
+                {
+                    Some((li, res, *ty, *align))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Deduplicate incoming edges by predecessor block ID while preserving order.
+        let mut unique_edges: Vec<(Operand, BlockId)> = Vec::new();
+        for (op, pred_bb) in &incoming {
+            if !unique_edges.iter().any(|(_, b)| *b == *pred_bb) {
+                unique_edges.push((op.clone(), *pred_bb));
+            }
+        }
+
+        // For each incoming predecessor, determine (or create via critical-edge
+        // splitting) the unique single-successor block that feeds `phi_bb_id`.
+        let mut edge_targets: Vec<(Operand, BlockId)> = Vec::with_capacity(unique_edges.len());
+        for (op, pred_bb_id) in unique_edges {
+            let pred_idx = pred_bb_id.0 as usize;
+            let is_uncond_direct =
+                matches!(func.blocks[pred_idx].term, Terminator::Br(t) if t == phi_bb_id);
+            let target_bb_id = if is_uncond_direct {
+                pred_bb_id
+            } else {
+                // Split critical edge `pred_bb_id -> phi_bb_id`.
+                let edge_bb_id = BlockId(func.blocks.len() as u32);
+                func.blocks[pred_idx].term.visit_successors_mut(|s| {
+                    if *s == phi_bb_id {
+                        *s = edge_bb_id;
+                    }
+                });
+                // Update every Phi in `phi_bb` to reference `edge_bb_id` instead of `pred_bb_id`.
+                for pinst in &mut func.blocks[phi_bb_idx].insts {
+                    if let InstKind::Phi {
+                        incoming: p_inc, ..
+                    } = &mut pinst.kind
+                    {
+                        let mut seen_new = false;
+                        let mut new_inc = Vec::with_capacity(p_inc.len());
+                        for (val, b) in p_inc.drain(..) {
+                            if b == pred_bb_id {
+                                if !seen_new {
+                                    new_inc.push((val, edge_bb_id));
+                                    seen_new = true;
+                                }
+                            } else {
+                                new_inc.push((val, b));
+                            }
+                        }
+                        *p_inc = new_inc;
+                    }
+                }
+                func.blocks.push(BasicBlock {
+                    id: edge_bb_id,
+                    insts: Vec::new(),
+                    term: Terminator::Br(phi_bb_id),
+                });
+                edge_bb_id
+            };
+            edge_targets.push((op, target_bb_id));
+        }
+
+        // Hoist each load into the incoming blocks and build replacement value Phis.
+        let mut replacement_phis: Vec<Inst> = Vec::with_capacity(load_specs.len());
+        for &(_li, load_res, load_ty, load_align) in &load_specs {
+            let mut phi_in: Vec<(Operand, BlockId)> = Vec::with_capacity(edge_targets.len());
+            for (ptr_op, target_bb_id) in &edge_targets {
+                let loaded_op = match ptr_op {
+                    Operand::Const(Constant::Undef(_) | Constant::Poison(_)) => {
+                        Operand::Const(Constant::Poison(load_ty))
+                    }
+                    _ => {
+                        let v = func.alloc_value(load_ty);
+                        func.blocks[target_bb_id.0 as usize].insts.push(Inst {
+                            result: Some(v),
+                            kind: InstKind::Load {
+                                ty: load_ty,
+                                ptr: ptr_op.clone(),
+                                align: load_align,
+                                volatile: false,
+                                atomic_ordering: None,
+                            },
+                        });
+                        Operand::Value(v)
+                    }
+                };
+                phi_in.push((loaded_op, *target_bb_id));
+            }
+            replacement_phis.push(Inst {
+                result: Some(load_res),
+                kind: InstKind::Phi {
+                    ty: load_ty,
+                    incoming: phi_in,
+                },
+            });
+        }
+
+        // Remove the hoisted loads and the dead pointer Phi, and insert replacement
+        // value Phis at the top of `phi_bb`.
+        let remove_load_set: HashSet<usize> = load_specs.iter().map(|&(li, ..)| li).collect();
+        let old_insts = std::mem::take(&mut func.blocks[phi_bb_idx].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        // Keep existing Phis (minus `phi_val`), then append `replacement_phis`, then non-Phis.
+        let mut non_phis = Vec::new();
+        for (ii, inst) in old_insts.into_iter().enumerate() {
+            if inst.result == Some(phi_val) || remove_load_set.contains(&ii) {
+                continue;
+            }
+            if matches!(inst.kind, InstKind::Phi { .. }) {
+                new_insts.push(inst);
+            } else {
+                non_phis.push(inst);
+            }
+        }
+        new_insts.extend(replacement_phis);
+        new_insts.extend(non_phis);
+        func.blocks[phi_bb_idx].insts = new_insts;
+        eliminated += 1;
+    }
+    eliminated
+}
+
+/// Push `getelementptr` through a conflicting pointer `select` so downstream
+/// `split_select_loads_in_function` can split `select -> load` diamonds cleanly:
+/// `gep (select c, a, b), idx` -> `select c, (gep a, idx), (gep b, idx)`.
+fn distribute_geps_through_selects(
+    func: &mut PsbFunction,
+    conflict_vals: &HashSet<ValueId>,
+) -> usize {
+    let mut select_defs: HashMap<ValueId, (TypeId, Operand, Operand, Operand)> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let (
+                Some(res),
+                InstKind::Select {
+                    ty,
+                    cond,
+                    true_val,
+                    false_val,
+                },
+            ) = (inst.result, &inst.kind)
+                && conflict_vals.contains(&res)
+            {
+                select_defs.insert(
+                    res,
+                    (*ty, cond.clone(), true_val.clone(), false_val.clone()),
+                );
+            }
+        }
+    }
+    if select_defs.is_empty() {
+        return 0;
+    }
+
+    let mut distributed = 0usize;
+    let mut touched_selects: HashSet<ValueId> = HashSet::new();
+    for bi in 0..func.blocks.len() {
+        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for inst in old_insts {
+            if let (
+                Some(gep_res),
+                InstKind::Gep {
+                    elem_ty,
+                    ptr: Operand::Value(base_v),
+                    indices,
+                    ..
+                },
+            ) = (inst.result, &inst.kind)
+                && let Some((sel_ty, cond, p_t, p_f)) = select_defs.get(base_v)
+            {
+                let gep_ty = func.value_ty(gep_res);
+                let v_t = func.alloc_value(gep_ty);
+                let v_f = func.alloc_value(gep_ty);
+                new_insts.push(Inst {
+                    result: Some(v_t),
+                    kind: InstKind::Gep {
+                        elem_ty: *elem_ty,
+                        ptr: p_t.clone(),
+                        indices: indices.clone(),
+                        inbounds: false,
+                    },
+                });
+                new_insts.push(Inst {
+                    result: Some(v_f),
+                    kind: InstKind::Gep {
+                        elem_ty: *elem_ty,
+                        ptr: p_f.clone(),
+                        indices: indices.clone(),
+                        inbounds: false,
+                    },
+                });
+                new_insts.push(Inst {
+                    result: Some(gep_res),
+                    kind: InstKind::Select {
+                        ty: *sel_ty,
+                        cond: cond.clone(),
+                        true_val: Operand::Value(v_t),
+                        false_val: Operand::Value(v_f),
+                    },
+                });
+                touched_selects.insert(*base_v);
+                distributed += 1;
+                continue;
+            }
+            new_insts.push(inst);
+        }
+        func.blocks[bi].insts = new_insts;
+    }
+
+    // Remove any original select that now has zero uses.
+    for sel_val in touched_selects {
+        if collect_value_uses(func, sel_val).is_empty() {
+            for bb in &mut func.blocks {
+                bb.insts.retain(|inst| inst.result != Some(sel_val));
+            }
+        }
+    }
+    distributed
+}
+
+fn split_select_loads_in_function(
+    func: &mut PsbFunction,
+    conflict_vals: &HashSet<ValueId>,
+) -> usize {
+    let mut eliminated = 0usize;
+    loop {
+        // Find a conflicting `Select` whose ONLY uses are non-volatile, non-atomic `Load`s.
+        let mut candidate: Option<(ValueId, Operand, Operand, Operand)> = None;
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                let (
+                    Some(sel_val),
+                    InstKind::Select {
+                        cond,
+                        true_val,
+                        false_val,
+                        ..
+                    },
+                ) = (inst.result, &inst.kind)
+                else {
+                    continue;
+                };
+                if !conflict_vals.contains(&sel_val) {
+                    continue;
+                }
+                let uses = collect_value_uses(func, sel_val);
+                if uses.is_empty() {
+                    continue;
+                }
+                let all_loads = uses.iter().all(|&(ubi, uii, is_term)| {
+                    !is_term
+                        && matches!(
+                            &func.blocks[ubi].insts[uii].kind,
+                            InstKind::Load {
+                                volatile: false,
+                                atomic_ordering: None,
+                                ptr: Operand::Value(p),
+                                ..
+                            } if *p == sel_val
+                        )
+                });
+                if all_loads {
+                    candidate = Some((sel_val, cond.clone(), true_val.clone(), false_val.clone()));
+                    break;
+                }
+            }
+            if candidate.is_some() {
+                break;
+            }
+        }
+
+        let Some((sel_val, cond, true_ptr, false_ptr)) = candidate else {
+            break;
+        };
+
+        // Split every `Load` using `sel_val` into a reducible diamond.
+        loop {
+            let mut next_load: Option<(usize, usize, ValueId, TypeId, u32)> = None;
+            'search: for (bi, bb) in func.blocks.iter().enumerate() {
+                for (ii, inst) in bb.insts.iter().enumerate() {
+                    if let (
+                        Some(res),
+                        InstKind::Load {
+                            ty,
+                            ptr: Operand::Value(p),
+                            align,
+                            volatile: false,
+                            atomic_ordering: None,
+                        },
+                    ) = (inst.result, &inst.kind)
+                        && *p == sel_val
+                    {
+                        next_load = Some((bi, ii, res, *ty, *align));
+                        break 'search;
+                    }
+                }
+            }
+            let Some((load_bb_idx, load_pos, load_res, load_ty, load_align)) = next_load else {
+                break;
+            };
+
+            let load_bb_id = func.blocks[load_bb_idx].id;
+            let bb_t_id = BlockId(func.blocks.len() as u32);
+            let bb_f_id = BlockId(func.blocks.len() as u32 + 1);
+            let bb_join_id = BlockId(func.blocks.len() as u32 + 2);
+
+            let tail_insts: Vec<Inst> = func.blocks[load_bb_idx]
+                .insts
+                .drain(load_pos..)
+                .skip(1)
+                .collect();
+            let old_term = std::mem::replace(
+                &mut func.blocks[load_bb_idx].term,
+                Terminator::CondBr {
+                    cond: cond.clone(),
+                    true_bb: bb_t_id,
+                    false_bb: bb_f_id,
+                },
+            );
+
+            // Update Phis in all old successors of `load_bb_id` to use `bb_join_id`.
+            let old_succs = old_term.successors();
+            for s in old_succs {
+                for pinst in &mut func.blocks[s.0 as usize].insts {
+                    if let InstKind::Phi { incoming, .. } = &mut pinst.kind {
+                        for (_, inc_bb) in incoming.iter_mut() {
+                            if *inc_bb == load_bb_id {
+                                *inc_bb = bb_join_id;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let v_t = func.alloc_value(load_ty);
+            let v_f = func.alloc_value(load_ty);
+            func.blocks.push(BasicBlock {
+                id: bb_t_id,
+                insts: vec![Inst {
+                    result: Some(v_t),
+                    kind: InstKind::Load {
+                        ty: load_ty,
+                        ptr: true_ptr.clone(),
+                        align: load_align,
+                        volatile: false,
+                        atomic_ordering: None,
+                    },
+                }],
+                term: Terminator::Br(bb_join_id),
+            });
+            func.blocks.push(BasicBlock {
+                id: bb_f_id,
+                insts: vec![Inst {
+                    result: Some(v_f),
+                    kind: InstKind::Load {
+                        ty: load_ty,
+                        ptr: false_ptr.clone(),
+                        align: load_align,
+                        volatile: false,
+                        atomic_ordering: None,
+                    },
+                }],
+                term: Terminator::Br(bb_join_id),
+            });
+            let mut join_insts = Vec::with_capacity(1 + tail_insts.len());
+            join_insts.push(Inst {
+                result: Some(load_res),
+                kind: InstKind::Phi {
+                    ty: load_ty,
+                    incoming: vec![(Operand::Value(v_t), bb_t_id), (Operand::Value(v_f), bb_f_id)],
+                },
+            });
+            join_insts.extend(tail_insts);
+            func.blocks.push(BasicBlock {
+                id: bb_join_id,
+                insts: join_insts,
+                term: old_term,
+            });
+        }
+
+        // Remove the now-dead Select instruction.
+        for bb in &mut func.blocks {
+            bb.insts.retain(|inst| inst.result != Some(sel_val));
+        }
+        eliminated += 1;
+    }
+    eliminated
+}
