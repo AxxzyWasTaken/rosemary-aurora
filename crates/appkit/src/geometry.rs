@@ -260,7 +260,7 @@ pub unsafe extern "C" fn CGRectIsEmpty(rect: NSRect) -> u8 {
 }
 
 /// `CGRectNull`: an infinite origin and a zero size.
-const CG_RECT_NULL: NSRect = NSRect {
+pub(crate) static CG_RECT_NULL: NSRect = NSRect {
     origin: NSPoint {
         x: f64::INFINITY,
         y: f64::INFINITY,
@@ -270,6 +270,112 @@ const CG_RECT_NULL: NSRect = NSRect {
         height: 0.0,
     },
 };
+
+/// `CGRect CGRectStandardize(CGRect)`: makes width and height non-negative,
+/// preserving `CGRectNull`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectStandardize(rect: NSRect) -> NSRect {
+    if rect.origin.x.is_infinite() || rect.origin.y.is_infinite() {
+        return CG_RECT_NULL;
+    }
+    standard_rect(rect)
+}
+
+/// `bool CGRectIntersectsRect(CGRect, CGRect)`: true when the two standardized
+/// rectangles overlap (and neither is null).
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectIntersectsRect(a: NSRect, b: NSRect) -> u8 {
+    if a.origin.x.is_infinite()
+        || a.origin.y.is_infinite()
+        || b.origin.x.is_infinite()
+        || b.origin.y.is_infinite()
+    {
+        return 0;
+    }
+    let (ax, ay, aw, ah) = standardized(a);
+    let (bx, by, bw, bh) = standardized(b);
+    let x = ax.max(bx);
+    let y = ay.max(by);
+    let right = (ax + aw).min(bx + bw);
+    let top = (ay + ah).min(by + bh);
+    u8::from(right >= x && top >= y && (right > x || top > y || (aw == 0.0 && bw == 0.0 && ax == bx)))
+}
+
+/// `bool CGRectMakeWithDictionaryRepresentation(CFDictionaryRef, CGRect *)`:
+/// decodes `"X"`, `"Y"`, `"Width"`, `"Height"` `CFNumber` entries into `*rect`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectMakeWithDictionaryRepresentation(
+    dict: corefoundation::base::CFTypeRef,
+    rect: *mut NSRect,
+) -> u8 {
+    if dict.is_null() || rect.is_null() {
+        return 0;
+    }
+    let read_f64 = |name: &'static str| -> Option<f64> {
+        let key = foundation::notification::name_object(name) as corefoundation::base::CFTypeRef;
+        // SAFETY: `dict` is a live CFDictionaryRef and `key` is a CFStringRef.
+        let val = unsafe { corefoundation::api::CFDictionaryGetValue(dict, key) };
+        if val.is_null() {
+            return None;
+        }
+        let mut out = 0.0f64;
+        // `kCFNumberFloat64Type = 13`.
+        // SAFETY: `CFNumberGetValue` validates the object type before reading.
+        let ok = unsafe {
+            corefoundation::api::CFNumberGetValue(val, 13, (&mut out as *mut f64).cast())
+        };
+        (ok != 0).then_some(out)
+    };
+    let (Some(x), Some(y), Some(width), Some(height)) = (
+        read_f64("X"),
+        read_f64("Y"),
+        read_f64("Width"),
+        read_f64("Height"),
+    ) else {
+        return 0;
+    };
+    // SAFETY: caller supplied a writable `CGRect *`.
+    unsafe {
+        rect.write(NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize { width, height },
+        });
+    }
+    1
+}
+
+/// `CFDictionaryRef CGRectCreateDictionaryRepresentation(CGRect)`:
+/// encodes `rect` into a dictionary with `"X"`, `"Y"`, `"Width"`, `"Height"`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectCreateDictionaryRepresentation(
+    rect: NSRect,
+) -> corefoundation::base::CFTypeRef {
+    use corefoundation::callbacks::Policy;
+    use corefoundation::collections::{self, Number};
+    let make = |k: &'static str, v: f64| {
+        (
+            foundation::notification::name_object(k) as corefoundation::base::CFTypeRef,
+            collections::new_number(Number::Float(v)),
+        )
+    };
+    let pairs = [
+        make("X", rect.origin.x),
+        make("Y", rect.origin.y),
+        make("Width", rect.size.width),
+        make("Height", rect.size.height),
+    ];
+    let dict = collections::new_dictionary(
+        &pairs,
+        Policy::from_key_callbacks(),
+        Policy::from_type_callbacks(),
+        false,
+    );
+    for (_, val) in pairs {
+        // SAFETY: `dict` retained each CFNumber.
+        unsafe { corefoundation::api::CFRelease(val) };
+    }
+    dict
+}
 
 /// The eight `CGFloat CGRectGet...(CGRect)` accessors.
 ///
@@ -614,5 +720,56 @@ pub unsafe extern "C" fn NSRectFromString(string: objc::object::Id) -> NSRect {
             width: at(2),
             height: at(3),
         },
+    }
+}
+
+#[cfg(test)]
+mod rect_extra_tests {
+    use super::*;
+
+    #[test]
+    fn cgrect_standardize_intersects_and_dictionary_roundtrip() {
+        let neg = NSRect {
+            origin: NSPoint { x: 20.0, y: 30.0 },
+            size: NSSize {
+                width: -10.0,
+                height: -5.0,
+            },
+        };
+        let std = unsafe { CGRectStandardize(neg) };
+        assert_eq!(std.origin.x, 10.0);
+        assert_eq!(std.origin.y, 25.0);
+        assert_eq!(std.size.width, 10.0);
+        assert_eq!(std.size.height, 5.0);
+
+        let overlap = NSRect {
+            origin: NSPoint { x: 15.0, y: 26.0 },
+            size: NSSize {
+                width: 4.0,
+                height: 4.0,
+            },
+        };
+        let disjoint = NSRect {
+            origin: NSPoint { x: 100.0, y: 100.0 },
+            size: NSSize {
+                width: 4.0,
+                height: 4.0,
+            },
+        };
+        unsafe {
+            assert_eq!(CGRectIntersectsRect(std, overlap), 1);
+            assert_eq!(CGRectIntersectsRect(std, disjoint), 0);
+            assert_eq!(CGRectIntersectsRect(CG_RECT_NULL, overlap), 0);
+
+            let dict = CGRectCreateDictionaryRepresentation(std);
+            assert!(!dict.is_null());
+            let mut decoded = NSRect::default();
+            assert_eq!(CGRectMakeWithDictionaryRepresentation(dict, &mut decoded), 1);
+            assert_eq!(decoded.origin.x, 10.0);
+            assert_eq!(decoded.origin.y, 25.0);
+            assert_eq!(decoded.size.width, 10.0);
+            assert_eq!(decoded.size.height, 5.0);
+            corefoundation::api::CFRelease(dict);
+        }
     }
 }

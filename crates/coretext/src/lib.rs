@@ -51,6 +51,13 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
         "_kCTFontFeatureTypeIdentifierKey",
         "CTFeatureTypeIdentifier",
     ),
+    (
+        "_kCTFontCollectionRemoveDuplicatesOption",
+        "CTFontCollectionRemoveDuplicatesOption",
+    ),
+    ("_kCTFontEnabledAttribute", "NSCTFontEnabledAttribute"),
+    ("_kCTFontOpenTypeFeatureTag", "CTFeatureOpenTypeTag"),
+    ("_kCTFontOpenTypeFeatureValue", "CTFeatureOpenTypeValue"),
     ("_kCTFontLanguagesAttribute", "CTFontLanguagesAttribute"),
     ("_kCTFontNameAttribute", "CTFontNameAttribute"),
     ("_kCTFontSizeAttribute", "CTFontSizeAttribute"),
@@ -1366,8 +1373,16 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeR
     face_attributes(first, 0.0)
 }
 
+/// `CFTypeID CTFontGetTypeID(void)`: fonts here are backed by their attribute
+/// dictionary, so they share `CFDictionaryGetTypeID()`.
+pub unsafe extern "C" fn CTFontGetTypeID() -> corefoundation::base::CFTypeID {
+    // SAFETY: returns a static type ID.
+    unsafe { corefoundation::api::CFDictionaryGetTypeID() }
+}
+
 exports::exports! {
     functions {
+        "CTFontGetTypeID" => CTFontGetTypeID,
         "CTFontCreateUIFontForLanguage" => CTFontCreateUIFontForLanguage,
         "CTFontCreateWithName" => CTFontCreateWithName,
         "CTFontCopyFontDescriptor" => CTFontCopyFontDescriptor,
@@ -1418,6 +1433,7 @@ exports::exports! {
         "CTFontCopyVariation" => CTFontCopyVariation,
         "CTFontCreateForString" => CTFontCreateForString,
         "CTFontCollectionCreateFromAvailableFonts" => CTFontCollectionCreateFromAvailableFonts,
+        "CTFontCollectionCreateWithFontDescriptors" => CTFontCollectionCreateWithFontDescriptors,
         "CTFontCollectionCreateMatchingFontDescriptors" => CTFontCollectionCreateMatchingFontDescriptors,
     }
 }

@@ -283,6 +283,101 @@ unsafe extern "C" {
         source: *const u8,
         source_len: std::ffi::c_ulong,
     ) -> std::ffi::c_int;
+    fn compress(
+        dest: *mut u8,
+        dest_len: *mut std::ffi::c_ulong,
+        source: *const u8,
+        source_len: std::ffi::c_ulong,
+    ) -> std::ffi::c_int;
+    fn compressBound(source_len: std::ffi::c_ulong) -> std::ffi::c_ulong;
+}
+
+/// IEEE 802.3 CRC32 used by PNG chunks.
+fn png_crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(kind, data).to_be_bytes());
+}
+
+/// `bitmap` as an 8-bit RGBA PNG.
+pub fn encode_png(bitmap: &Bitmap) -> Vec<u8> {
+    let row_bytes = bitmap.bytes_per_row();
+    let mut raw = Vec::with_capacity((row_bytes + 1) * bitmap.height as usize);
+    for row in 0..bitmap.height as usize {
+        raw.push(0); // filter type None
+        let start = row * row_bytes;
+        raw.extend_from_slice(&bitmap.pixels[start..start + row_bytes]);
+    }
+    // SAFETY: `compressBound` is pure arithmetic on length; `compress` writes at
+    // most `bound` bytes into `compressed`.
+    let bound = unsafe { compressBound(raw.len() as std::ffi::c_ulong) } as usize;
+    let mut compressed = vec![0u8; bound.max(64)];
+    let mut comp_len = compressed.len() as std::ffi::c_ulong;
+    let status = unsafe {
+        compress(
+            compressed.as_mut_ptr(),
+            &mut comp_len,
+            raw.as_ptr(),
+            raw.len() as std::ffi::c_ulong,
+        )
+    };
+    if status == 0 {
+        compressed.truncate(comp_len as usize);
+    } else {
+        compressed.clear();
+    }
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&bitmap.width.to_be_bytes());
+    ihdr.extend_from_slice(&bitmap.height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, adaptive, non-interlaced
+
+    let mut out = Vec::with_capacity(8 + 25 + 12 + compressed.len() + 12);
+    out.extend_from_slice(PNG_SIGNATURE);
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &compressed);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// `bitmap` as an uncompressed 32-bit BGRA Windows BMP (top-down).
+pub fn encode_bmp(bitmap: &Bitmap) -> Vec<u8> {
+    let pixel_bytes = bitmap.pixels.len();
+    let file_size = 54 + pixel_bytes;
+    let mut out = Vec::with_capacity(file_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(bitmap.width as i32).to_le_bytes());
+    out.extend_from_slice(&(-(bitmap.height as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for pixel in bitmap.pixels.chunks_exact(4) {
+        out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    out
 }
 
 /// A whole zlib stream inflated, for data whose inflated size is not known
@@ -949,5 +1044,27 @@ mod tests {
         file.extend_from_slice(&3u32.to_le_bytes());
         file.resize(64, 0);
         assert_eq!(decode(&file), None);
+    }
+
+    #[test]
+    fn encode_png_and_bmp_roundtrip_through_decode() {
+        let bmp = Bitmap {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0x80,
+                0x77, 0x88, 0x99, 0x40, 0xaa, 0xbb, 0xcc, 0xff,
+            ],
+        };
+        let png = encode_png(&bmp);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(decode(&png), Some(bmp.clone()));
+
+        let bmp_bytes = encode_bmp(&bmp);
+        assert!(bmp_bytes.starts_with(b"BM"));
+        let decoded_bmp = decode(&bmp_bytes).expect("valid encoded BMP");
+        assert_eq!(decoded_bmp.width, 2);
+        assert_eq!(decoded_bmp.height, 2);
+        assert_eq!(decoded_bmp.pixels, bmp.pixels);
     }
 }

@@ -335,8 +335,77 @@ pub mod cf {
         }
     }
 
+    /// `CFErrorRef CFErrorCreate(CFAllocatorRef, CFErrorDomain, CFIndex, CFDictionaryRef)`:
+    /// creates an owned (+1) toll-free-bridged `NSError` with the given domain, code, and userInfo.
+    unsafe extern "C" fn CFErrorCreate(
+        _allocator: Id,
+        domain: Id,
+        code: isize,
+        user_info: Id,
+    ) -> Id {
+        let domain_str = if domain.is_null() {
+            String::new()
+        } else {
+            // SAFETY: caller supplied a live CFStringRef/NSString domain.
+            let bytes = unsafe { crate::string::bytes(domain) };
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let description = if !user_info.is_null() {
+            let key = crate::notification::name_object("NSLocalizedDescription")
+                as corefoundation::base::CFTypeRef;
+            // SAFETY: caller supplied a live CFDictionaryRef userInfo.
+            let val = unsafe {
+                corefoundation::api::CFDictionaryGetValue(
+                    user_info as corefoundation::base::CFTypeRef,
+                    key,
+                )
+            };
+            if !val.is_null() {
+                // SAFETY: string value in userInfo.
+                let bytes = unsafe { crate::string::bytes(val as Id) };
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                format!("The operation couldn't be completed. ({domain_str} error {code}.)")
+            }
+        } else {
+            format!("The operation couldn't be completed. ({domain_str} error {code}.)")
+        };
+        super::made(super::Contents {
+            domain: domain_str,
+            code: code as i64,
+            description,
+            user_info: objc::arc::retain(user_info),
+        })
+    }
+
+    /// `CFErrorDomain CFErrorGetDomain(CFErrorRef)`.
+    unsafe extern "C" fn CFErrorGetDomain(err: Id) -> Id {
+        if err.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: toll-free bridged NSError responds to -domain.
+        unsafe { objc::msg_send!(err, objc::sel::get("domain"); Id) }
+    }
+
+    /// `CFDictionaryRef CFErrorCopyUserInfo(CFErrorRef)`.
+    unsafe extern "C" fn CFErrorCopyUserInfo(err: Id) -> Id {
+        if err.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: toll-free bridged NSError responds to -userInfo.
+        let info = unsafe { objc::msg_send!(err, objc::sel::get("userInfo"); Id) };
+        if info.is_null() {
+            info
+        } else {
+            objc::arc::retain(info)
+        }
+    }
+
     exports::exports! {
         functions {
+            "CFErrorCreate" => CFErrorCreate,
+            "CFErrorGetDomain" => CFErrorGetDomain,
+            "CFErrorCopyUserInfo" => CFErrorCopyUserInfo,
             "CFErrorCopyDescription" => CFErrorCopyDescription,
             "CFErrorGetCode" => CFErrorGetCode,
         }
@@ -353,6 +422,39 @@ pub mod cf {
         unsafe {
             assert_eq!(CFErrorGetCode(error), error_code as isize);
             objc::arc::release(error);
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cf_error_create_domain_and_user_info_roundtrip() {
+        crate::bootstrap();
+        let domain_str = crate::string::from_str("org.rosemary.test");
+        let key = crate::string::from_str("NSLocalizedDescription");
+        let val = crate::string::from_str("something failed");
+        let info = corefoundation::collections::new_dictionary(
+            &[(
+                key as corefoundation::base::CFTypeRef,
+                val as corefoundation::base::CFTypeRef,
+            )],
+            corefoundation::callbacks::Policy::from_key_callbacks(),
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        unsafe {
+            let err = CFErrorCreate(std::ptr::null_mut(), domain_str, 42, info as Id);
+            assert!(!err.is_null());
+            assert_eq!(CFErrorGetCode(err), 42);
+            let got_domain = CFErrorGetDomain(err);
+            assert_eq!(crate::string::bytes(got_domain), b"org.rosemary.test");
+            let got_info = CFErrorCopyUserInfo(err);
+            assert!(!got_info.is_null());
+            objc::arc::release(got_info);
+            objc::arc::release(err);
+            corefoundation::api::CFRelease(info);
+            objc::arc::release(val);
+            objc::arc::release(key);
+            objc::arc::release(domain_str);
         }
     }
 }

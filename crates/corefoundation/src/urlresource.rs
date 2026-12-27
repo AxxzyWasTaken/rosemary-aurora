@@ -82,6 +82,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "_NSURLContentModificationDateKey",
         CONTENT_MODIFICATION_DATE,
     ),
+    ("_kCFURLContentAccessDateKey", CONTENT_ACCESS_DATE),
+    ("_NSURLContentAccessDateKey", CONTENT_ACCESS_DATE),
+    ("_kCFURLCreationDateKey", CREATION_DATE),
+    ("_NSURLCreationDateKey", CREATION_DATE),
     ("_kCFURLAddedToDirectoryDateKey", ADDED_TO_DIRECTORY_DATE),
     ("_NSURLAddedToDirectoryDateKey", ADDED_TO_DIRECTORY_DATE),
     ("_kCFURLFileResourceTypeKey", FILE_RESOURCE_TYPE),
@@ -160,6 +164,8 @@ const PATH: &str = "_NSURLPathKey";
 const IS_VOLUME: &str = "NSURLIsVolumeKey";
 const VOLUME_NAME: &str = "NSURLVolumeNameKey";
 pub const CONTENT_MODIFICATION_DATE: &str = "NSURLContentModificationDateKey";
+pub const CONTENT_ACCESS_DATE: &str = "NSURLContentAccessDateKey";
+pub const CREATION_DATE: &str = "NSURLCreationDateKey";
 pub const ADDED_TO_DIRECTORY_DATE: &str = "NSURLAddedToDirectoryDateKey";
 const FILE_RESOURCE_TYPE: &str = "NSURLFileResourceTypeKey";
 const HAS_HIDDEN_EXTENSION: &str = "NSURLHasHiddenExtensionKey";
@@ -1040,11 +1046,75 @@ pub unsafe extern "C" fn CFURLEnumeratorSkipDescendents(enumerator: CFTypeRef) {
     }
 }
 
+/// `CFURLRef CFURLCreateFilePathURL(CFAllocatorRef, CFURLRef, CFErrorRef *)`:
+/// converts a file reference URL (or file path URL) to a retained file path URL.
+pub unsafe extern "C" fn CFURLCreateFilePathURL(
+    _allocator: CFTypeRef,
+    url: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> CFTypeRef {
+    if !error.is_null() {
+        // SAFETY: optional writable error out-parameter.
+        unsafe { error.write(std::ptr::null()) };
+    }
+    // SAFETY: null or a live `CFURL`.
+    let Some(contents) = (unsafe { crate::url::as_url(url) }) else {
+        return std::ptr::null();
+    };
+    match &contents.reference_target {
+        Some(target) => crate::url::new(target),
+        None if contents.is_file_url() => {
+            // SAFETY: live URL retained for the Create-rule caller.
+            unsafe { crate::api::CFRetain(url) }
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// `CFURLRef CFURLCreateFileReferenceURL(CFAllocatorRef, CFURLRef, CFErrorRef *)`:
+/// converts a file URL for an existing path into a retained `file:///.file/id=<dev>.<ino>` URL.
+pub unsafe extern "C" fn CFURLCreateFileReferenceURL(
+    _allocator: CFTypeRef,
+    url: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> CFTypeRef {
+    use std::os::unix::fs::MetadataExt;
+    if !error.is_null() {
+        // SAFETY: optional writable error out-parameter.
+        unsafe { error.write(std::ptr::null()) };
+    }
+    // SAFETY: null or a live `CFURL`.
+    let Some(contents) = (unsafe { crate::url::as_url(url) }) else {
+        return std::ptr::null();
+    };
+    if contents.reference_target.is_some() {
+        // SAFETY: live file reference URL retained for the Create-rule caller.
+        return unsafe { crate::api::CFRetain(url) };
+    }
+    let Some(path) = contents.file_path() else {
+        return std::ptr::null();
+    };
+    let Ok(meta) = std::fs::metadata(prefix::ns::existing_host_path(&path)) else {
+        return std::ptr::null();
+    };
+    let target = crate::url::new_file_url(&path, meta.is_dir());
+    // SAFETY: `target` is a live URL just created above.
+    let target_text = unsafe { crate::url::as_url(target) }
+        .map(|u| u.text.clone())
+        .unwrap_or_default();
+    // SAFETY: release our temporary URL.
+    unsafe { crate::api::CFRelease(target) };
+    let id = format!("{}.{}", meta.dev(), meta.ino());
+    crate::url::new_file_reference(&id, &target_text)
+}
+
 exports::exports! {
     functions {
         "CFURLCopyResourcePropertyForKey" => CFURLCopyResourcePropertyForKey,
         "CFURLSetResourcePropertyForKey" => CFURLSetResourcePropertyForKey,
         "CFURLCopyResourcePropertiesForKeys" => CFURLCopyResourcePropertiesForKeys,
+        "CFURLCreateFilePathURL" => CFURLCreateFilePathURL,
+        "CFURLCreateFileReferenceURL" => CFURLCreateFileReferenceURL,
         "CFURLCreateFromFileSystemRepresentation" => CFURLCreateFromFileSystemRepresentation,
         "CFURLCreateFromFileSystemRepresentationRelativeToBase" => CFURLCreateFromFileSystemRepresentationRelativeToBase,
         "CFURLCreateDataAndPropertiesFromResource" => CFURLCreateDataAndPropertiesFromResource,
@@ -1281,5 +1351,29 @@ mod tests {
         assert!(url.is_null());
         // SAFETY: balances the create rule.
         unsafe { crate::api::CFRelease(enumerator) };
+    }
+
+    #[test]
+    fn file_path_and_reference_url_copy_file_urls_and_reject_http() {
+        let file_url = crate::url::new_file_url("/tmp", true);
+        let http_str = crate::string::from_bytes(b"https://example.com/", false);
+        let http_url =
+            unsafe { crate::api::CFURLCreateWithString(std::ptr::null(), http_str, std::ptr::null()) };
+        unsafe {
+            let mut err: CFTypeRef = std::ptr::null();
+            let path_url = CFURLCreateFilePathURL(std::ptr::null(), file_url, &mut err);
+            assert!(!path_url.is_null());
+            assert!(err.is_null());
+            let ref_url = CFURLCreateFileReferenceURL(std::ptr::null(), file_url, &mut err);
+            assert!(!ref_url.is_null());
+            assert!(err.is_null());
+            assert!(CFURLCreateFilePathURL(std::ptr::null(), http_url, &mut err).is_null());
+            assert!(CFURLCreateFileReferenceURL(std::ptr::null(), http_url, &mut err).is_null());
+            crate::api::CFRelease(path_url);
+            crate::api::CFRelease(ref_url);
+            crate::api::CFRelease(file_url);
+            crate::api::CFRelease(http_url);
+            crate::api::CFRelease(http_str);
+        }
     }
 }

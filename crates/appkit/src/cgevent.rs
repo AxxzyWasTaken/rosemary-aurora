@@ -56,6 +56,20 @@ struct Body {
     flags: u64,
     /// `kCGKeyboardEventKeycode`: the virtual key, for a keyboard event.
     key_code: u16,
+    /// Optional boxed map of floating-point event fields (`CGEventSetDoubleValueField`).
+    doubles: *mut std::collections::HashMap<u32, f64>,
+}
+
+unsafe extern "C" fn event_dealloc(receiver: objc::object::Id, _sel: objc::sel::Sel) {
+    // SAFETY: `-dealloc` of `__NSCFType_CGEvent`, whose layout is `Body`.
+    unsafe {
+        let body = &mut *(receiver as *mut Body);
+        if !body.doubles.is_null() {
+            drop(Box::from_raw(body.doubles));
+            body.doubles = std::ptr::null_mut();
+        }
+        objc::arc::finalize(receiver);
+    }
 }
 
 fn class() -> &'static Class {
@@ -63,6 +77,11 @@ fn class() -> &'static Class {
     let ptr = *CLASS.get_or_init(|| {
         let class =
             corefoundation::base::register(c"__NSCFType_CGEvent", None, size_of::<Body>(), true);
+        class.replace_method(
+            objc::sel::get("dealloc"),
+            event_dealloc as *const c_void,
+            c"v16@0:8",
+        );
         objc::class::ptr(class) as usize
     });
     // SAFETY: the cell holds a pointer to the class this function registered.
@@ -87,6 +106,7 @@ fn new_with(location: NSPoint, kind: u32, flags: u64, key_code: u16) -> CFTypeRe
         (*body).kind = kind;
         (*body).flags = flags;
         (*body).key_code = key_code;
+        (*body).doubles = std::ptr::null_mut();
     }
     body as CFTypeRef
 }
@@ -167,6 +187,57 @@ pub unsafe extern "C" fn CGEventSetIntegerValueField(event: CFTypeRef, field: u3
     if let (Some(body), 9) = (body_of(event), field) {
         body.key_code = value as u16;
     }
+}
+
+/// `double CGEventGetDoubleValueField(CGEventRef, CGEventField)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventGetDoubleValueField(event: CFTypeRef, field: u32) -> f64 {
+    let Some(body) = body_of(event) else {
+        return 0.0;
+    };
+    if field == 9 {
+        return f64::from(body.key_code);
+    }
+    if body.doubles.is_null() {
+        return 0.0;
+    }
+    // SAFETY: `body.doubles` is a live boxed HashMap owned by `body`.
+    unsafe { (*body.doubles).get(&field).copied().unwrap_or(0.0) }
+}
+
+/// `void CGEventSetDoubleValueField(CGEventRef, CGEventField, double)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventSetDoubleValueField(event: CFTypeRef, field: u32, value: f64) {
+    let Some(body) = body_of(event) else {
+        return;
+    };
+    if field == 9 {
+        body.key_code = value as u16;
+        return;
+    }
+    if body.doubles.is_null() {
+        body.doubles = Box::into_raw(Box::new(std::collections::HashMap::new()));
+    }
+    // SAFETY: `body.doubles` is initialized above and owned by `body`.
+    unsafe {
+        (*body.doubles).insert(field, value);
+    }
+}
+
+/// `CGEventRef CGEventCreateCopy(CGEventRef)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventCreateCopy(event: CFTypeRef) -> CFTypeRef {
+    let Some(src) = body_of(event) else {
+        return std::ptr::null();
+    };
+    let copy = new_with(src.location, src.kind, src.flags, src.key_code);
+    if !copy.is_null() && !src.doubles.is_null() {
+        // SAFETY: `src.doubles` is a live HashMap owned by `src`.
+        let cloned = unsafe { (*src.doubles).clone() };
+        // SAFETY: `copy` is a freshly allocated `Body`.
+        unsafe { (*(copy as *mut Body)).doubles = Box::into_raw(Box::new(cloned)) };
+    }
+    copy
 }
 
 /// Where the pointer is, in Quartz's global coordinates.
@@ -364,4 +435,31 @@ pub extern "C" fn CGEventTapCreate(
 #[allow(non_snake_case)]
 pub extern "C" fn CGEventSourceFlagsState(_state: u32) -> u64 {
     crate::keymap::modifiers(sdl3::video::keyboard_modifiers())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cgevent_copy_and_double_fields_roundtrip() {
+        crate::bootstrap();
+        unsafe {
+            let ev = CGEventCreate(std::ptr::null());
+            assert!(!ev.is_null());
+            CGEventSetDoubleValueField(ev, 96, 12.5);
+            assert_eq!(CGEventGetDoubleValueField(ev, 96), 12.5);
+
+            let copy = CGEventCreateCopy(ev);
+            assert!(!copy.is_null());
+            assert_ne!(copy, ev);
+            assert_eq!(CGEventGetDoubleValueField(copy, 96), 12.5);
+            CGEventSetDoubleValueField(copy, 96, -3.25);
+            assert_eq!(CGEventGetDoubleValueField(ev, 96), 12.5);
+            assert_eq!(CGEventGetDoubleValueField(copy, 96), -3.25);
+
+            corefoundation::api::CFRelease(copy);
+            corefoundation::api::CFRelease(ev);
+        }
+    }
 }

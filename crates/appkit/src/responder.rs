@@ -459,6 +459,16 @@ unsafe extern "C" fn set_user_activity(receiver: Id, _sel: Sel, activity: Id) {
     objc::arc::set_associated_with_policy(receiver, key, activity, RETAIN);
 }
 
+unsafe extern "C" fn touch_bar(_receiver: Id, _sel: Sel) -> Id {
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn wants_key_down_for_event(_receiver: Id, _sel: Sel, _event: Id) -> u8 {
+    1
+}
+
+unsafe extern "C" fn ignored_sender(_receiver: Id, _sel: Sel, _sender: Id) {}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSResponder").expect("declared before its methods");
     methods!(class, {
@@ -480,11 +490,18 @@ pub(crate) fn install() {
         "otherMouseDragged:" => forward_event, c"v24@0:8@16";
         "scrollWheel:" => forward_event, c"v24@0:8@16";
         "magnifyWithEvent:" => forward_event, c"v24@0:8@16";
+        "rotateWithEvent:" => forward_event, c"v24@0:8@16";
+        "smartMagnifyWithEvent:" => forward_event, c"v24@0:8@16";
+        "pressureChangeWithEvent:" => forward_event, c"v24@0:8@16";
         "keyDown:" => forward_event, c"v24@0:8@16";
         "keyUp:" => forward_event, c"v24@0:8@16";
         "flagsChanged:" => forward_event, c"v24@0:8@16";
         "mouseEntered:" => forward_event, c"v24@0:8@16";
         "mouseExited:" => forward_event, c"v24@0:8@16";
+        "touchBar" => touch_bar, c"@16@0:8";
+        "insertBackTab:" => ignored_sender, c"v24@0:8@16";
+        "insertBacktab:" => ignored_sender, c"v24@0:8@16";
+        "_wantsKeyDownForEvent:" => wants_key_down_for_event, c"c24@0:8@16";
         "interpretKeyEvents:" => interpret_key_events, c"v24@0:8@16";
         "tryToPerform:with:" => try_to_perform, c"c32@0:8:16@24";
         "doCommandBySelector:" => do_command_by_selector, c"v24@0:8:16";

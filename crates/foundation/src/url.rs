@@ -618,24 +618,38 @@ exports::exports! {
 /// reads a size of zero for a file it just wrote would conclude the write
 /// failed.
 fn resource_value(path: &str, key: &str) -> Option<corefoundation::base::CFTypeRef> {
-    use corefoundation::urlresource::{ADDED_TO_DIRECTORY_DATE, CONTENT_MODIFICATION_DATE};
+    use corefoundation::urlresource::{
+        ADDED_TO_DIRECTORY_DATE, CONTENT_ACCESS_DATE, CONTENT_MODIFICATION_DATE, CREATION_DATE,
+    };
     let number = |value: i64| {
         corefoundation::collections::new_number(corefoundation::collections::Number::Integer(value))
+    };
+    let system_time_date = |time: std::time::SystemTime| {
+        let seconds = match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(forward) => forward.as_secs_f64(),
+            Err(back) => -back.duration().as_secs_f64(),
+        };
+        objc::arc::retain(crate::timer::date_since_1970(seconds)) as corefoundation::base::CFTypeRef
     };
     let modified = || {
         let time = std::fs::symlink_metadata(prefix::ns::existing_host_path(path))
             .ok()?
             .modified()
             .ok()?;
-        let seconds = match time.duration_since(std::time::UNIX_EPOCH) {
-            Ok(forward) => forward.as_secs_f64(),
-            Err(back) => -back.duration().as_secs_f64(),
-        };
-        Some(objc::arc::retain(crate::timer::date_since_1970(seconds))
-            as corefoundation::base::CFTypeRef)
+        Some(system_time_date(time))
     };
     match key {
         CONTENT_MODIFICATION_DATE => modified(),
+        CONTENT_ACCESS_DATE => {
+            let meta = std::fs::symlink_metadata(prefix::ns::existing_host_path(path)).ok()?;
+            let time = meta.accessed().or_else(|_| meta.modified()).ok()?;
+            Some(system_time_date(time))
+        }
+        CREATION_DATE => {
+            let meta = std::fs::symlink_metadata(prefix::ns::existing_host_path(path)).ok()?;
+            let time = meta.created().or_else(|_| meta.modified()).ok()?;
+            Some(system_time_date(time))
+        }
         // No Linux filesystem records when an entry arrived in its directory;
         // the modification date is the nearest thing it does record, and a
         // Finder sorting by "date added" needs some date for every entry.
@@ -1182,6 +1196,8 @@ pub(crate) fn install() {
             c"@32@0:8@16@24";
         "fileURLWithPath:isDirectory:relativeToURL:"
             => file_url_with_path_is_directory_relative_to_url, c"@36@0:8@16c24@28";
+        "fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:"
+            => file_url_with_fs_representation, c"@36@0:8r*16c24@28";
         "URLWithString:relativeToURL:" => url_with_string_relative_to_url, c"@32@0:8@16@24";
         "bookmarkDataWithContentsOfURL:error:" => bookmark_data_with_contents_of_url,
             c"@32@0:8@16^@24";
@@ -1197,6 +1213,8 @@ pub(crate) fn install() {
             c"@32@0:8@16@24";
         "initFileURLWithPath:isDirectory:relativeToURL:"
             => init_file_url_with_path_is_directory_relative_to_url, c"@36@0:8@16c24@28";
+        "initFileURLWithFileSystemRepresentation:isDirectory:relativeToURL:"
+            => init_file_url_with_fs_representation, c"@36@0:8r*16c24@28";
         "initFileURLWithPath:" => init_file_url_with_path, c"@24@0:8@16";
         "initFileURLWithPath:isDirectory:" => init_file_url_with_path_is_directory, c"@28@0:8@16c24";
     });
@@ -1246,6 +1264,54 @@ pub(crate) fn install() {
 
 unsafe extern "C" fn url_copy(receiver: Id, _sel: Sel) -> Id {
     objc::arc::retain(receiver)
+}
+
+unsafe extern "C" fn file_url_with_fs_representation(
+    _class: Id,
+    _sel: Sel,
+    path: *const std::ffi::c_char,
+    is_directory: i8,
+    base: Id,
+) -> Id {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller supplied a NUL-terminated filesystem path.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+    let url = unsafe {
+        corefoundation::urlresource::CFURLCreateFromFileSystemRepresentationRelativeToBase(
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            u8::from(is_directory != 0),
+            base as corefoundation::base::CFTypeRef,
+        )
+    };
+    objc::arc::autorelease(url as Id)
+}
+
+unsafe extern "C" fn init_file_url_with_fs_representation(
+    receiver: Id,
+    _sel: Sel,
+    path: *const std::ffi::c_char,
+    is_directory: i8,
+    base: Id,
+) -> Id {
+    objc::arc::release(receiver);
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller supplied a NUL-terminated filesystem path.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+    unsafe {
+        corefoundation::urlresource::CFURLCreateFromFileSystemRepresentationRelativeToBase(
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            u8::from(is_directory != 0),
+            base as corefoundation::base::CFTypeRef,
+        ) as Id
+    }
 }
 
 unsafe extern "C" fn url_copy_with_zone(receiver: Id, sel: Sel, _zone: *const ()) -> Id {

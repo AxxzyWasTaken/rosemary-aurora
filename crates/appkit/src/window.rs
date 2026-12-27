@@ -130,9 +130,31 @@ pub struct Window {
     /// before init.
     reported_backing_scale: CGFloat,
     reported_backing_width: CGFloat,
+    /// `-tabGroup`, an owned `NSWindowTabGroup` or null until requested.
+    tab_group: Id,
+    /// `-tabbingIdentifier`, an owned copy of `NSString` or null.
+    tabbing_identifier: Id,
+    /// `-tabbingMode` (`NSWindowTabbingMode`).
+    tabbing_mode: isize,
+    /// `-sharingType` stored as `value + 1`, so zero is AppKit's default
+    /// `NSWindowSharingReadOnly` (1).
+    sharing_type_plus_one: usize,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Window>();
+
+#[repr(C)]
+pub struct TabGroup {
+    isa: *const c_void,
+    /// Unretained window pointers (`NSWindow` retains its `TabGroup`).
+    windows: *mut Vec<usize>,
+    /// Unretained selected window.
+    selected: Id,
+    overview_visible: u8,
+    tab_bar_visible: u8,
+}
+
+pub const TAB_GROUP_INSTANCE_SIZE: usize = size_of::<TabGroup>();
 
 /// The notification names a window posts.
 ///
@@ -3058,6 +3080,15 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
         &mut window.accessories,
         std::ptr::null_mut(),
     ));
+    objc::arc::release(std::mem::replace(
+        &mut window.tabbing_identifier,
+        std::ptr::null_mut(),
+    ));
+    let old_tab_group = std::mem::replace(&mut window.tab_group, std::ptr::null_mut());
+    if !old_tab_group.is_null() {
+        tab_group_remove_window_raw(old_tab_group, receiver);
+        objc::arc::release(old_tab_group);
+    }
     // SAFETY: `-orderOut:` is `void (id, SEL, id)`; it also gives up key status.
     unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
     let sdl = window.sdl;
@@ -4792,6 +4823,268 @@ unsafe extern "C" fn set_frame_using_name(receiver: Id, sel: Sel, name: Id) -> u
     unsafe { set_frame_using_name_force(receiver, sel, name, 0) }
 }
 
+fn tab_group_of<'a>(receiver: Id) -> &'a mut TabGroup {
+    // SAFETY: an `NSWindowTabGroup` instance registered with `TAB_GROUP_INSTANCE_SIZE`.
+    unsafe { &mut *(receiver as *mut TabGroup) }
+}
+
+fn tab_group_windows_mut(group: Id) -> &'static mut Vec<usize> {
+    let tg = tab_group_of(group);
+    if tg.windows.is_null() {
+        tg.windows = Box::into_raw(Box::new(Vec::new()));
+    }
+    // SAFETY: allocated above and freed in `tab_group_dealloc`.
+    unsafe { &mut *tg.windows }
+}
+
+fn tab_group_remove_window_raw(group: Id, window: Id) {
+    if group.is_null() {
+        return;
+    }
+    let tg = tab_group_of(group);
+    if !tg.windows.is_null() {
+        // SAFETY: valid Vec allocated by `tab_group_windows_mut`.
+        let list = unsafe { &mut *tg.windows };
+        list.retain(|&w| w != window as usize);
+        if tg.selected == window {
+            tg.selected = list.first().copied().unwrap_or(0) as Id;
+        }
+    } else if tg.selected == window {
+        tg.selected = std::ptr::null_mut();
+    }
+}
+
+unsafe extern "C" fn tab_group_dealloc(receiver: Id, _sel: Sel) {
+    let tg = tab_group_of(receiver);
+    if !tg.windows.is_null() {
+        // SAFETY: allocated with `Box::into_raw` in `tab_group_windows_mut`.
+        let _ = unsafe { Box::from_raw(tg.windows) };
+        tg.windows = std::ptr::null_mut();
+    }
+    objc::arc::finalize(receiver);
+}
+
+unsafe extern "C" fn tab_group_windows(receiver: Id, _sel: Sel) -> Id {
+    let list: Vec<corefoundation::base::CFTypeRef> = tab_group_windows_mut(receiver)
+        .iter()
+        .map(|&w| w as corefoundation::base::CFTypeRef)
+        .collect();
+    let array = corefoundation::collections::new_array(
+        &list,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: a fresh immutable CFArray.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+}
+
+unsafe extern "C" fn tab_group_selected_window(receiver: Id, _sel: Sel) -> Id {
+    let tg = tab_group_of(receiver);
+    if !tg.selected.is_null() {
+        return tg.selected;
+    }
+    tab_group_windows_mut(receiver)
+        .first()
+        .copied()
+        .unwrap_or(0) as Id
+}
+
+unsafe extern "C" fn tab_group_set_selected_window(receiver: Id, _sel: Sel, window: Id) {
+    let list = tab_group_windows_mut(receiver);
+    if !window.is_null() && list.contains(&(window as usize)) {
+        tab_group_of(receiver).selected = window;
+    }
+}
+
+unsafe extern "C" fn tab_group_is_overview_visible(receiver: Id, _sel: Sel) -> u8 {
+    tab_group_of(receiver).overview_visible
+}
+
+unsafe extern "C" fn tab_group_set_overview_visible(receiver: Id, _sel: Sel, visible: u8) {
+    tab_group_of(receiver).overview_visible = u8::from(visible != 0);
+}
+
+unsafe extern "C" fn tab_group_is_tab_bar_visible(receiver: Id, _sel: Sel) -> u8 {
+    tab_group_of(receiver).tab_bar_visible
+}
+
+unsafe extern "C" fn tab_group_add_window(receiver: Id, _sel: Sel, window: Id) {
+    if window.is_null() {
+        return;
+    }
+    let list = tab_group_windows_mut(receiver);
+    if !list.contains(&(window as usize)) {
+        list.push(window as usize);
+    }
+    let tg = tab_group_of(receiver);
+    if tg.selected.is_null() {
+        tg.selected = window;
+    }
+}
+
+unsafe extern "C" fn tab_group_insert_window(receiver: Id, _sel: Sel, window: Id, index: isize) {
+    if window.is_null() {
+        return;
+    }
+    let list = tab_group_windows_mut(receiver);
+    list.retain(|&w| w != window as usize);
+    let at = (index.max(0) as usize).min(list.len());
+    list.insert(at, window as usize);
+    let tg = tab_group_of(receiver);
+    if tg.selected.is_null() {
+        tg.selected = window;
+    }
+}
+
+unsafe extern "C" fn tab_group_remove_window(receiver: Id, _sel: Sel, window: Id) {
+    tab_group_remove_window_raw(receiver, window);
+}
+
+fn ensure_tab_group(window_id: Id) -> Id {
+    let window = window_of(window_id);
+    if window.tab_group.is_null() {
+        let class =
+            objc::class::lookup(c"NSWindowTabGroup").expect("declared before its methods");
+        let group = objc::object::create_instance(class, 0);
+        tab_group_windows_mut(group).push(window_id as usize);
+        tab_group_of(group).selected = window_id;
+        window.tab_group = group;
+    }
+    window.tab_group
+}
+
+unsafe extern "C" fn tab_group(receiver: Id, _sel: Sel) -> Id {
+    ensure_tab_group(receiver)
+}
+
+unsafe extern "C" fn tabbed_windows(receiver: Id, sel: Sel) -> Id {
+    let group = ensure_tab_group(receiver);
+    // SAFETY: `group` is a live `NSWindowTabGroup`.
+    unsafe { tab_group_windows(group, sel) }
+}
+
+unsafe extern "C" fn tabbing_identifier(receiver: Id, _sel: Sel) -> Id {
+    window_of(receiver).tabbing_identifier
+}
+
+unsafe extern "C" fn set_tabbing_identifier(receiver: Id, _sel: Sel, identifier: Id) {
+    let copied = if identifier.is_null() {
+        std::ptr::null_mut()
+    } else {
+        // SAFETY: `NSString` or nil.
+        let bytes = unsafe { foundation::string::bytes(identifier) };
+        foundation::string::from_str(&String::from_utf8_lossy(&bytes))
+    };
+    let old = std::mem::replace(&mut window_of(receiver).tabbing_identifier, copied);
+    objc::arc::release(old);
+}
+
+unsafe extern "C" fn tabbing_mode(receiver: Id, _sel: Sel) -> isize {
+    window_of(receiver).tabbing_mode
+}
+
+unsafe extern "C" fn set_tabbing_mode(receiver: Id, _sel: Sel, mode: isize) {
+    window_of(receiver).tabbing_mode = mode;
+}
+
+unsafe extern "C" fn add_tabbed_window(
+    receiver: Id,
+    _sel: Sel,
+    other: Id,
+    ordered: isize,
+) {
+    if other.is_null() || other == receiver || !is_window(other) {
+        return;
+    }
+    let group = ensure_tab_group(receiver);
+    let old_other_group = window_of(other).tab_group;
+    if old_other_group != group {
+        if !old_other_group.is_null() {
+            tab_group_remove_window_raw(old_other_group, other);
+            objc::arc::release(old_other_group);
+        }
+        window_of(other).tab_group = objc::arc::retain(group);
+    }
+    let list = tab_group_windows_mut(group);
+    list.retain(|&w| w != other as usize);
+    let pos = list
+        .iter()
+        .position(|&w| w == receiver as usize)
+        .unwrap_or(list.len());
+    // `NSWindowAbove` (1) inserts after receiver; `NSWindowBelow` (-1) inserts before.
+    let insert_at = if ordered < 0 { pos } else { (pos + 1).min(list.len()) };
+    list.insert(insert_at, other as usize);
+    tab_group_of(group).tab_bar_visible = 1;
+}
+
+unsafe extern "C" fn select_next_tab(receiver: Id, _sel: Sel, _sender: Id) {
+    let group = ensure_tab_group(receiver);
+    let list = tab_group_windows_mut(group);
+    if list.len() <= 1 {
+        return;
+    }
+    let tg = tab_group_of(group);
+    let cur = list
+        .iter()
+        .position(|&w| w == tg.selected as usize)
+        .unwrap_or(0);
+    tg.selected = list[(cur + 1) % list.len()] as Id;
+}
+
+unsafe extern "C" fn select_previous_tab(receiver: Id, _sel: Sel, _sender: Id) {
+    let group = ensure_tab_group(receiver);
+    let list = tab_group_windows_mut(group);
+    if list.len() <= 1 {
+        return;
+    }
+    let tg = tab_group_of(group);
+    let cur = list
+        .iter()
+        .position(|&w| w == tg.selected as usize)
+        .unwrap_or(0);
+    tg.selected = list[(cur + list.len() - 1) % list.len()] as Id;
+}
+
+unsafe extern "C" fn toggle_tab_bar(receiver: Id, _sel: Sel, _sender: Id) {
+    let group = ensure_tab_group(receiver);
+    let tg = tab_group_of(group);
+    tg.tab_bar_visible = u8::from(tg.tab_bar_visible == 0);
+}
+
+unsafe extern "C" fn toggle_tab_overview(receiver: Id, _sel: Sel, _sender: Id) {
+    let group = ensure_tab_group(receiver);
+    let tg = tab_group_of(group);
+    tg.overview_visible = u8::from(tg.overview_visible == 0);
+}
+
+unsafe extern "C" fn sharing_type(receiver: Id, _sel: Sel) -> usize {
+    match window_of(receiver).sharing_type_plus_one {
+        0 => 1, // NSWindowSharingReadOnly
+        v => v - 1,
+    }
+}
+
+unsafe extern "C" fn set_sharing_type(receiver: Id, _sel: Sel, value: usize) {
+    window_of(receiver).sharing_type_plus_one = value.saturating_add(1);
+}
+
+unsafe extern "C" fn select_next_key_view(receiver: Id, _sel: Sel, _sender: Id) {
+    let current = window_of(receiver).first_responder;
+    if current.is_null() || !crate::view::is_view(current) {
+        return;
+    }
+    // SAFETY: `NSView -nextValidKeyView` is `id (id, SEL)`.
+    let next = unsafe { objc::msg_send!(current, objc::sel::get("nextValidKeyView"); Id) };
+    if !next.is_null() {
+        // SAFETY: `NSWindow -makeFirstResponder:` is `BOOL (id, SEL, id)`.
+        unsafe {
+            let _: u8 = objc::msg_send!(receiver, objc::sel::get("makeFirstResponder:"), next => Id; u8);
+        }
+    }
+}
+
+unsafe extern "C" fn select_previous_key_view(_receiver: Id, _sel: Sel, _sender: Id) {}
+
 pub(crate) fn install() {
     let responder = objc::class::lookup(c"NSResponder").expect("declared before its methods");
     methods!(responder, {
@@ -4809,6 +5102,20 @@ pub(crate) fn install() {
         "_closeButtonOrigin" => close_button_origin, c"{CGPoint=dd}16@0:8";
         "_titlebarHeight" => theme_frame_titlebar_height, c"d16@0:8";
         "_tileTitlebarAndRedisplay:" => tile_titlebar, c"v20@0:8c16";
+    });
+    let tab_group_class =
+        objc::class::lookup(c"NSWindowTabGroup").expect("declared before its methods");
+    methods!(tab_group_class, {
+        "windows" => tab_group_windows, c"@16@0:8";
+        "selectedWindow" => tab_group_selected_window, c"@16@0:8";
+        "setSelectedWindow:" => tab_group_set_selected_window, c"v24@0:8@16";
+        "isOverviewVisible" => tab_group_is_overview_visible, c"c16@0:8";
+        "setOverviewVisible:" => tab_group_set_overview_visible, c"v20@0:8c16";
+        "isTabBarVisible" => tab_group_is_tab_bar_visible, c"c16@0:8";
+        "addWindow:" => tab_group_add_window, c"v24@0:8@16";
+        "insertWindow:atIndex:" => tab_group_insert_window, c"v32@0:8@16q24";
+        "removeWindow:" => tab_group_remove_window, c"v24@0:8@16";
+        "dealloc" => tab_group_dealloc, c"v16@0:8";
     });
     let class = objc::class::lookup(c"NSWindow").expect("declared before its methods");
     class_methods!(class, {
@@ -4962,7 +5269,21 @@ pub(crate) fn install() {
         // separator whatever the style.
         "titlebarSeparatorStyle" => crate::props::get_integer, c"q16@0:8";
         "setTitlebarSeparatorStyle:" => crate::props::set_integer, c"v24@0:8q16";
-        "setTabbingMode:" => ignored_integer, c"v24@0:8q16";
+        "tabGroup" => tab_group, c"@16@0:8";
+        "tabbedWindows" => tabbed_windows, c"@16@0:8";
+        "tabbingIdentifier" => tabbing_identifier, c"@16@0:8";
+        "setTabbingIdentifier:" => set_tabbing_identifier, c"v24@0:8@16";
+        "tabbingMode" => tabbing_mode, c"q16@0:8";
+        "setTabbingMode:" => set_tabbing_mode, c"v24@0:8q16";
+        "addTabbedWindow:ordered:" => add_tabbed_window, c"v32@0:8@16q24";
+        "selectNextTab:" => select_next_tab, c"v24@0:8@16";
+        "selectPreviousTab:" => select_previous_tab, c"v24@0:8@16";
+        "toggleTabBar:" => toggle_tab_bar, c"v24@0:8@16";
+        "toggleTabOverview:" => toggle_tab_overview, c"v24@0:8@16";
+        "sharingType" => sharing_type, c"Q16@0:8";
+        "setSharingType:" => set_sharing_type, c"v24@0:8Q16";
+        "selectNextKeyView:" => select_next_key_view, c"v24@0:8@16";
+        "selectPreviousKeyView:" => select_previous_key_view, c"v24@0:8@16";
         "setAnimationBehavior:" => ignored_integer, c"v24@0:8q16";
         "setHasShadow:" => ignored_flag, c"v20@0:8c16";
         "setOneShot:" => ignored_flag, c"v20@0:8c16";
