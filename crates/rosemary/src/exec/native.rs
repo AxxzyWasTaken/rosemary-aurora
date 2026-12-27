@@ -516,40 +516,19 @@ impl crate::objc::Realizer for Native {
 /// `MmapSpace` only does this for `MAP_JIT` writes, and these are ordinary ones.
 /// The pages are freshly mapped, so what is being guarded against is the kernel
 /// handing back a physical page whose lines some earlier process left behind.
-fn flush_icache(report: &LinkReport) {
+pub(crate) fn flush_icache(report: &LinkReport) {
     for seg in report.images.iter().flat_map(|i| i.segments.iter()) {
         if !seg.executable || seg.vmsize == 0 {
             continue;
         }
-        // SAFETY: the range is a segment the loader just mapped and wrote, and
-        // invalidating cache lines over it changes nothing about its contents.
+        // SAFETY: the range is a mapped, readable executable segment the loader
+        // just mapped and wrote, and invalidating cache lines over it changes
+        // nothing about its contents.
         unsafe {
-            invalidate_icache(seg.vmaddr as usize as *mut u8, seg.vmsize as usize);
+            darwin::bsd::posix::sys_icache_invalidate(
+                seg.vmaddr as usize as *mut core::ffi::c_void,
+                seg.vmsize as usize,
+            );
         }
-    }
-}
-
-/// Invalidate the instruction cache over `len` bytes at `start`.
-unsafe fn invalidate_icache(start: *mut u8, len: usize) {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn sys_icache_invalidate(start: *mut core::ffi::c_void, len: usize);
-        }
-        unsafe { sys_icache_invalidate(start as *mut core::ffi::c_void, len) };
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        unsafe extern "C" {
-            fn __clear_cache(start: *mut core::ffi::c_char, end: *mut core::ffi::c_char);
-        }
-        // SAFETY: as above. `__clear_cache` takes the half-open range rather than a
-        // base and a length, which is the only difference between the two.
-        unsafe {
-            __clear_cache(
-                start as *mut core::ffi::c_char,
-                start.add(len) as *mut core::ffi::c_char,
-            )
-        };
     }
 }

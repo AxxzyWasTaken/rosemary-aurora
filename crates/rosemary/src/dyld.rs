@@ -1302,6 +1302,10 @@ fn link<S: MachSpec + 'static>(
             .map_err(|e| format!("{resolved}: overlay: {e}"))?;
     }
 
+    if spec.natively_executable() {
+        crate::exec::native::flush_icache(&report);
+    }
+
     // Say what did not resolve, here, rather than letting the guest find out by
     // calling it. The program's own link says it the same way, and this is the
     // same announcement - see [`crate::program::announce_unbound_imports`].

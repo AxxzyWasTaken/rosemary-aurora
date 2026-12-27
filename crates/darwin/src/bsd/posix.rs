@@ -168,8 +168,37 @@ pub unsafe extern "C" fn memset_s(
     }
 }
 
-// FIXME (ACCURACY): STUB!
-pub unsafe extern "C" fn sys_icache_invalidate(_start: *mut c_void, _len: usize) {}
+/// `void sys_icache_invalidate(void *start, size_t len)`
+///
+/// # Safety
+///
+/// When `len > 0`, `[start, start + len)` must name mapped and readable memory.
+pub unsafe extern "C" fn sys_icache_invalidate(start: *mut c_void, len: usize) {
+    if start.is_null() || len == 0 {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            #[link_name = "sys_icache_invalidate"]
+            fn host_sys_icache_invalidate(start: *mut c_void, len: usize);
+        }
+        // SAFETY: caller guarantees `[start, start + len)` is mapped and readable.
+        unsafe { host_sys_icache_invalidate(start, len) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(end) = (start as usize).checked_add(len) else {
+            return;
+        };
+        unsafe extern "C" {
+            fn __clear_cache(start: *mut c_char, end: *mut c_char);
+        }
+        // SAFETY: caller guarantees `[start, start + len)` is mapped and readable
+        // and the range does not wrap the address space.
+        unsafe { __clear_cache(start.cast::<c_char>(), end as *mut c_char) };
+    }
+}
 
 /// A lock is deliberately isolated on its own cache line. Generic atomics are
 /// often adjacent allocations; putting their independently selected locks in
@@ -588,6 +617,18 @@ mod tests {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         assert_eq!(crate::credentials::issetugid(), 0);
+    }
+
+    #[test]
+    fn sys_icache_invalidate_accepts_valid_and_empty_ranges() {
+        let mut code = [0u8; 64];
+        // SAFETY: valid buffer, plus null/zero/overflow edge cases that return early.
+        unsafe {
+            sys_icache_invalidate(std::ptr::null_mut(), 64);
+            sys_icache_invalidate(code.as_mut_ptr().cast(), 0);
+            sys_icache_invalidate(code.as_mut_ptr().cast(), usize::MAX);
+            sys_icache_invalidate(code.as_mut_ptr().cast(), code.len());
+        }
     }
 
     /// Seeding twice from the kernel gives two different sequences, which is the
