@@ -645,6 +645,14 @@ fn resource_value(path: &str, key: &str) -> Option<corefoundation::base::CFTypeR
         // confirm the exclusion it just asked for, and a missing key reads as a
         // failure it would then report.
         "NSURLIsExcludedFromBackupKey" => Some(number(0)),
+        "NSURLVolumeIsLocalKey" | "NSURLVolumeIsInternalKey" | "NSURLVolumeIsBrowsableKey" => {
+            Some(number(1))
+        }
+        "NSURLVolumeIsRemovableKey" | "NSURLVolumeIsEjectableKey" => Some(number(0)),
+        "NSURLVolumeLocalizedNameKey" | "NSURLVolumeNameKey" => {
+            let name = if path == "/" { "Macintosh HD" } else { path };
+            Some(corefoundation::string::from_bytes(name.as_bytes(), false))
+        }
         _ => corefoundation::urlresource::property(path, key),
     }
 }

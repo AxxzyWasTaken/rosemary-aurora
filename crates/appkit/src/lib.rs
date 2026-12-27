@@ -652,6 +652,22 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_kLSSharedFileListSessionLoginItems",
         launchservices::SESSION_LOGIN_ITEMS,
     ),
+    (
+        "_kLSSharedFileListFavoriteItems",
+        "com.apple.LSSharedFileList.FavoriteItems",
+    ),
+    (
+        "_kLSSharedFileListFavoriteVolumes",
+        "com.apple.LSSharedFileList.FavoriteVolumes",
+    ),
+    (
+        "_NSPasteboardURLReadingContentsConformToTypesKey",
+        "NSPasteboardURLReadingContentsConformToTypesKey",
+    ),
+    (
+        "_NSPasteboardURLReadingFileURLsOnlyKey",
+        "NSPasteboardURLReadingFileURLsOnlyKey",
+    ),
     // Dragged files arrive as this type; the guest compares pasteboard types to it.
     ("_kUTTypeFileURL", "public.file-url"),
     // SDL's clipboard offers text under this type and maps MIME types through

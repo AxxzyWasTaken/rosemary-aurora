@@ -488,6 +488,13 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSURLVolumeAvailableCapacityForImportantUsageKey",
         "NSURLVolumeAvailableCapacityForImportantUsageKey",
     ),
+    ("_NSURLVolumeIsLocalKey", "NSURLVolumeIsLocalKey"),
+    ("_NSURLVolumeIsRemovableKey", "NSURLVolumeIsRemovableKey"),
+    ("_NSURLVolumeLocalizedNameKey", "NSURLVolumeLocalizedNameKey"),
+    ("_NSURLVolumeNameKey", "NSURLVolumeNameKey"),
+    ("_NSURLVolumeIsInternalKey", "NSURLVolumeIsInternalKey"),
+    ("_NSURLVolumeIsBrowsableKey", "NSURLVolumeIsBrowsableKey"),
+    ("_NSURLVolumeIsEjectableKey", "NSURLVolumeIsEjectableKey"),
     // Apple moved the exception names to CoreFoundation; a guest built
     // against a newer SDK binds them there.
     ("_NSGenericException", "NSGenericException"),
