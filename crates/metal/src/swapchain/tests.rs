@@ -493,7 +493,11 @@ fn layer_compositing_batch_delay_distinguishes_wsi_modes() {
 #[test]
 fn single_layer_fast_path_requires_an_owned_opaque_full_window() {
     let frame = test_full_frame(std::ptr::null_mut(), 320, 240);
-    for mode in [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX] {
+    for mode in [
+        vk::PresentModeKHR::IMMEDIATE,
+        vk::PresentModeKHR::MAILBOX,
+        vk::PresentModeKHR::FIFO,
+    ] {
         assert!(fast_direct_layer(mode, 1, &frame, None, true));
         assert!(!fast_direct_layer(mode, 1, &frame, None, false));
         assert!(!fast_direct_layer(mode, 2, &frame, None, true));
@@ -512,9 +516,13 @@ fn single_layer_fast_path_requires_an_owned_opaque_full_window() {
         let shifted = appkit::view::Frame { x: 1, ..frame };
         assert!(!fast_direct_layer(mode, 1, &shifted, None, true));
     }
-    for mode in [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::FIFO_RELAXED] {
-        assert!(!fast_direct_layer(mode, 1, &frame, None, true));
-    }
+    assert!(!fast_direct_layer(
+        vk::PresentModeKHR::FIFO_RELAXED,
+        1,
+        &frame,
+        None,
+        true,
+    ));
 }
 
 #[test]
@@ -12044,11 +12052,11 @@ fn opaque_metal_content_respects_nested_rounded_ca_clips() {
             | vk::PresentModeKHR::FIFO_RELAXED
     ));
     // This is the exact eligibility predicate used by the live present path;
-    // in IMMEDIATE/MAILBOX, the otherwise eligible full-window opaque source
+    // in IMMEDIATE/MAILBOX/FIFO, the otherwise eligible full-window opaque source
     // must stop being direct as soon as a rounded ancestor mask appears.
     if matches!(
         state.present_mode,
-        vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+        vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | vk::PresentModeKHR::FIFO
     ) {
         assert!(fast_direct_scene(&state, id, &whole, None, true));
     }
@@ -13673,16 +13681,27 @@ fn fullscreen_and_maximized_opaque_windows_skip_see_through_corners_pass() {
     };
 
     // Windowed titled CSD window keeps PRE_MULTIPLIED for rounded corners.
-    let windowed = wants_see_through_for_flags(TRANSPARENT, false);
+    let windowed = wants_see_through_for_flags(TRANSPARENT, false, false);
     assert!(windowed);
     assert_eq!(
         composite_alpha(&caps, windowed),
         vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
     );
 
+    // ROSEMARY_OPAQUE=1 forces OPAQUE and disables corners even on windowed
+    // (or Hyprland tiled) transparent windows.
+    for shows_guest_alpha in [false, true] {
+        let forced = wants_see_through_for_flags(TRANSPARENT, shows_guest_alpha, true);
+        assert!(!forced);
+        assert_eq!(
+            composite_alpha(&caps, forced),
+            vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
+    }
+
     // Fullscreen and maximized opaque windows drop corners and use OPAQUE.
     for flags in [TRANSPARENT | FULLSCREEN, TRANSPARENT | MAXIMIZED] {
-        let see_through = wants_see_through_for_flags(flags, false);
+        let see_through = wants_see_through_for_flags(flags, false, false);
         assert!(!see_through);
         assert_eq!(
             composite_alpha(&caps, see_through),
@@ -13691,9 +13710,9 @@ fn fullscreen_and_maximized_opaque_windows_skip_see_through_corners_pass() {
     }
 
     // Explicitly non-opaque guest windows keep PRE_MULTIPLIED even in
-    // fullscreen or maximized mode.
+    // fullscreen or maximized mode when ROSEMARY_OPAQUE is not set.
     for flags in [TRANSPARENT | FULLSCREEN, TRANSPARENT | MAXIMIZED] {
-        let see_through = wants_see_through_for_flags(flags, true);
+        let see_through = wants_see_through_for_flags(flags, true, false);
         assert!(see_through);
         assert_eq!(
             composite_alpha(&caps, see_through),
@@ -13702,8 +13721,8 @@ fn fullscreen_and_maximized_opaque_windows_skip_see_through_corners_pass() {
     }
 
     // Non-transparent windows always present opaque.
-    assert!(!wants_see_through_for_flags(0, false));
-    assert!(!wants_see_through_for_flags(FULLSCREEN, false));
+    assert!(!wants_see_through_for_flags(0, false, false));
+    assert!(!wants_see_through_for_flags(FULLSCREEN, false, false));
 }
 
 /// A window created with `TRANSPARENT` for client-side chrome drops the

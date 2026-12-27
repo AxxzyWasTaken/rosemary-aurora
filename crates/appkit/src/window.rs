@@ -1863,6 +1863,25 @@ pub unsafe fn init_with_content_rect_for_tests(window: Id, rect: NSRect) -> bool
 /// outright - so a guest which asks for an `NSOpenGLContext` has its window
 /// rebuilt as an OpenGL one; see [`rebuild_for_opengl`].
 fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
+    let alpha = sdl3::video::is_wayland() || sdl3::desktop::active();
+    creation_flags_with(
+        style_mask,
+        transparent,
+        api,
+        draws_own_titlebar(),
+        alpha,
+        crate::decor::force_opaque(),
+    )
+}
+
+fn creation_flags_with(
+    style_mask: usize,
+    transparent: bool,
+    api: Api,
+    own_titlebar: bool,
+    alpha: bool,
+    force_opaque: bool,
+) -> u64 {
     let mut flags = sdl3::video::flags::HIDDEN | sdl3::video::flags::HIGH_PIXEL_DENSITY;
     if matches!(api, Api::OpenGl) {
         flags |= sdl3::video::flags::OPENGL;
@@ -1876,15 +1895,16 @@ fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
     if style_mask & style::RESIZABLE != 0 {
         flags |= sdl3::video::flags::RESIZABLE;
     }
-    if style_mask & style::TITLED == 0 || draws_own_titlebar() {
+    if style_mask & style::TITLED == 0 || own_titlebar {
         flags |= sdl3::video::flags::BORDERLESS;
     }
     // Room for the chrome's rounded corners. Only on Wayland: an X11 window
     // with alpha needs a compositing manager to be anything but black there,
     // and its GL and Vulkan visuals would pass the guest's alpha through.
     // The virtual desktop composites with alpha itself, whatever shows it.
-    let alpha = sdl3::video::is_wayland() || sdl3::desktop::active();
-    if style_mask & style::TITLED != 0 && draws_own_titlebar() && alpha {
+    // `ROSEMARY_OPAQUE=1` keeps corners square so Wayland compositors can
+    // allocate opaque scanout buffers even for tiled windows.
+    if style_mask & style::TITLED != 0 && own_titlebar && alpha && !force_opaque {
         flags |= sdl3::video::flags::TRANSPARENT;
     }
     // A window that is not opaque shows what is behind it wherever it draws
@@ -5506,6 +5526,16 @@ mod tests {
         assert!(window_of(plain).answered_background.is_null());
         objc::arc::release(translucent);
         objc::arc::release(plain);
+    }
+
+    #[test]
+    fn rosemary_opaque_omits_transparent_flag_for_rounded_corners() {
+        let normal = creation_flags_with(style::TITLED, false, Api::Undecided, true, true, false);
+        assert_ne!(normal & sdl3::video::flags::TRANSPARENT, 0);
+
+        let forced_opaque =
+            creation_flags_with(style::TITLED, false, Api::Undecided, true, true, true);
+        assert_eq!(forced_opaque & sdl3::video::flags::TRANSPARENT, 0);
     }
 
     /// The two flags that are stored and answered, each defaulting the way

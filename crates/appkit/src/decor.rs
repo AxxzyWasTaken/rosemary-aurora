@@ -22,6 +22,26 @@ use static_init::dynamic;
 pub const DECORATIONS_ENV: &str = "ROSEMARY_DECORATIONS";
 /// `ROSEMARY_MENU`: `global` (the default), `titlebar`, `strip` or `none`.
 pub const MENU_ENV: &str = "ROSEMARY_MENU";
+/// `ROSEMARY_OPAQUE`: when `1` or `true`, disables rounded-corner
+/// `SDL_WINDOW_TRANSPARENT` flags, disables the swapchain corners compute pass,
+/// negotiates `VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR`, and advertises a
+/// full-window Wayland opaque region even for tiled/windowed windows.
+pub const OPAQUE_ENV: &str = "ROSEMARY_OPAQUE";
+
+fn parse_opaque(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Whether `ROSEMARY_OPAQUE=1` / `true` forces opaque presentation without
+/// rounded corners.
+pub fn force_opaque() -> bool {
+    #[dynamic]
+    static FORCED: bool = parse_opaque(std::env::var(OPAQUE_ENV).ok().as_deref());
+    *FORCED
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decorations {
@@ -387,6 +407,9 @@ pub(crate) fn destroyed(sdl: sdl3::Window) {
 /// Whether a decorated window's corners are rounded: it has to be see-through
 /// where they are cut, and a maximized window fills its space edge to edge.
 fn rounds(sdl: sdl3::Window) -> bool {
+    if force_opaque() {
+        return false;
+    }
     let flags = sdl3::video::window_flags(sdl);
     flags & sdl3::video::flags::TRANSPARENT != 0
         && flags & (sdl3::video::flags::MAXIMIZED | sdl3::video::flags::FULLSCREEN) == 0
@@ -398,18 +421,31 @@ fn rounds(sdl: sdl3::Window) -> bool {
 
 /// The Wayland opaque region a window should advertise, in surface-local
 /// coordinates. Any opaque window whose corners are square (fullscreen,
-/// maximized, borderless, host-decorated, or presented opaque) covers its
-/// whole surface; rounded or translucent windows leave the region empty.
+/// maximized, borderless, host-decorated, presented opaque, or forced opaque
+/// via `ROSEMARY_OPAQUE=1`) covers its whole surface; rounded or translucent
+/// windows leave the region empty.
 fn wayland_opaque_region_for(
     flags: u64,
     titled: bool,
     shows_guest_alpha: bool,
     presented_opaque: bool,
     client_decorations: bool,
+    force_opaque: bool,
     size: (i32, i32),
 ) -> Option<sdl3::Rect> {
     let (width, height) = size;
-    if width <= 0 || height <= 0 || shows_guest_alpha {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    if force_opaque {
+        return Some(sdl3::Rect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        });
+    }
+    if shows_guest_alpha {
         return None;
     }
     let rounded = titled
@@ -447,6 +483,7 @@ fn sync_wayland_opaque_region(config: Config, facts: &Facts) {
         crate::window::shows_guest_alpha(sdl),
         presented_opaque,
         config.decorations == Decorations::Client,
+        force_opaque(),
         size,
     );
     let previous = OPAQUE_REGIONS
@@ -471,7 +508,8 @@ fn sync_wayland_opaque_region(config: Config, facts: &Facts) {
 /// not cut to its corners. A Mac squares them only in full screen.
 fn round_host_corners(config: Config, facts: &Facts) {
     let sdl = facts.sdl as sdl3::Window;
-    let rounded = config.decorations == Decorations::Client
+    let rounded = !force_opaque()
+        && config.decorations == Decorations::Client
         && facts.titled
         && !facts.fullscreen
         && sdl3::video::window_flags(sdl) & sdl3::video::flags::TRANSPARENT == 0;
@@ -2587,44 +2625,99 @@ mod tests {
 
         // Windowed titled CSD window needs alpha for its rounded corners.
         assert_eq!(
-            wayland_opaque_region_for(TRANSPARENT, true, false, false, true, size),
+            wayland_opaque_region_for(TRANSPARENT, true, false, false, true, false, size),
             None
         );
-        // Fullscreen and maximized opaque windows have square corners -> fully opaque.
+        // ROSEMARY_OPAQUE=1 advertises a full-window opaque region even for
+        // tiled/windowed CSD Wayland windows.
         assert_eq!(
-            wayland_opaque_region_for(TRANSPARENT | FULLSCREEN, true, false, false, true, size),
+            wayland_opaque_region_for(TRANSPARENT, true, false, false, true, true, size),
             full
         );
         assert_eq!(
-            wayland_opaque_region_for(TRANSPARENT | MAXIMIZED, true, false, false, true, size),
+            wayland_opaque_region_for(TRANSPARENT, true, true, false, true, true, size),
+            full
+        );
+        // Fullscreen and maximized opaque windows have square corners -> fully opaque.
+        assert_eq!(
+            wayland_opaque_region_for(
+                TRANSPARENT | FULLSCREEN,
+                true,
+                false,
+                false,
+                true,
+                false,
+                size,
+            ),
+            full
+        );
+        assert_eq!(
+            wayland_opaque_region_for(
+                TRANSPARENT | MAXIMIZED,
+                true,
+                false,
+                false,
+                true,
+                false,
+                size,
+            ),
             full
         );
         // Guest-translucent windows stay transparent even when fullscreen or maximized.
         assert_eq!(
-            wayland_opaque_region_for(TRANSPARENT | FULLSCREEN, true, true, false, true, size),
+            wayland_opaque_region_for(
+                TRANSPARENT | FULLSCREEN,
+                true,
+                true,
+                false,
+                true,
+                false,
+                size,
+            ),
             None
         );
         assert_eq!(
-            wayland_opaque_region_for(TRANSPARENT | MAXIMIZED, true, true, false, true, size),
+            wayland_opaque_region_for(
+                TRANSPARENT | MAXIMIZED,
+                true,
+                true,
+                false,
+                true,
+                false,
+                size,
+            ),
             None
         );
         // Borderless opaque windows, host-decorated windows, and surfaces forced opaque are opaque.
         assert_eq!(
-            wayland_opaque_region_for(0, false, false, false, true, size),
+            wayland_opaque_region_for(0, false, false, false, true, false, size),
             full
         );
         assert_eq!(
-            wayland_opaque_region_for(TRANSPARENT, true, false, false, false, size),
+            wayland_opaque_region_for(TRANSPARENT, true, false, false, false, false, size),
             full
         );
         assert_eq!(
-            wayland_opaque_region_for(TRANSPARENT, true, false, true, true, size),
+            wayland_opaque_region_for(TRANSPARENT, true, false, true, true, false, size),
             full
         );
         // Zero-sized surfaces never emit a degenerate opaque region.
         assert_eq!(
-            wayland_opaque_region_for(FULLSCREEN, true, false, false, true, (0, 100)),
+            wayland_opaque_region_for(FULLSCREEN, true, false, false, true, true, (0, 100)),
             None
         );
+    }
+
+    #[test]
+    fn parse_opaque_env_accepts_one_and_true() {
+        assert!(parse_opaque(Some("1")));
+        assert!(parse_opaque(Some(" 1 ")));
+        assert!(parse_opaque(Some("true")));
+        assert!(parse_opaque(Some("TRUE")));
+        assert!(parse_opaque(Some("True")));
+        assert!(!parse_opaque(None));
+        assert!(!parse_opaque(Some("")));
+        assert!(!parse_opaque(Some("0")));
+        assert!(!parse_opaque(Some("false")));
     }
 }

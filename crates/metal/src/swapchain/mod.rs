@@ -707,7 +707,7 @@ fn resize_worker(window: usize, entry: Arc<WindowSwapchain>) {
             // that recovery belongs on this worker, never in AppKit.
             state.recover_unsubmitted_acquire().and_then(|_| {
                 if state.requested != extent
-                    || state.requested_see_through != wants_see_through(window as sdl3::Window)
+                    || state.see_through_mismatch(wants_see_through(window as sdl3::Window))
                 {
                     state.rebuild(extent)
                 } else {
@@ -1609,7 +1609,7 @@ fn present_impl(
     if swapchain.pending_rebuild.is_some()
         || swapchain.retired
         || swapchain.requested != extent
-        || swapchain.requested_see_through != want_see_through
+        || swapchain.see_through_mismatch(want_see_through)
     {
         swapchain.pending_rebuild = Some(extent);
         ensure_resize_worker(window, &window_swapchain);
@@ -1912,30 +1912,40 @@ fn compositor_batch_delay(mode: vk::PresentModeKHR, rate: f32) -> Duration {
 }
 
 /// Whether a window's swapchain should request premultiplied alpha and run
-/// the corners pass: only when the SDL window was created transparent AND
-/// either the guest explicitly requested transparency (`NSWindow.isOpaque == NO`)
-/// or the window is neither fullscreen nor maximized (so client-side chrome
-/// rounds its corners).
+/// the corners pass: only when `ROSEMARY_OPAQUE` is not set, the SDL window
+/// was created transparent, AND either the guest explicitly requested
+/// transparency (`NSWindow.isOpaque == NO`) or the window is neither
+/// fullscreen nor maximized (so client-side chrome rounds its corners).
 ///
-/// Fullscreen and maximized opaque windows have square corners, so presenting
-/// them with `VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR` and no corners pass lets
-/// single-layer games copy straight to the swapchain and lets Wayland
-/// compositors allocate opaque (`XRGB`) buffers eligible for direct scanout.
-fn wants_see_through_for_flags(flags: u64, shows_guest_alpha: bool) -> bool {
-    flags & sdl3::video::flags::TRANSPARENT != 0
+/// Fullscreen, maximized, and `ROSEMARY_OPAQUE=1` windows have square corners,
+/// so presenting them with `VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR` and no corners
+/// pass lets single-layer games copy straight to the swapchain and lets
+/// Wayland compositors allocate opaque (`XRGB`) buffers eligible for direct
+/// scanout.
+fn wants_see_through_for_flags(flags: u64, shows_guest_alpha: bool, force_opaque: bool) -> bool {
+    !force_opaque
+        && flags & sdl3::video::flags::TRANSPARENT != 0
         && (shows_guest_alpha
             || flags & (sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MAXIMIZED) == 0)
 }
 
 fn wants_see_through(window: sdl3::Window) -> bool {
+    if appkit::decor::force_opaque() {
+        return false;
+    }
     let Some(snapshot) = sdl3::video::presentation_window(window) else {
         return false;
     };
-    wants_see_through_for_flags(snapshot.flags, appkit::window::shows_guest_alpha(window))
+    wants_see_through_for_flags(
+        snapshot.flags,
+        appkit::window::shows_guest_alpha(window),
+        false,
+    )
 }
 
 /// Only a full-window opaque drawable with a retained lifetime may bypass
-/// offscreen composition. FIFO retains its previous batching behavior.
+/// offscreen composition. `FIFO`, `IMMEDIATE`, and `MAILBOX` all take the
+/// direct single-layer path when eligible.
 /// A window with the corners pass still goes through its composite at
 /// present time; a direct layer only skips the accumulator stage.
 fn fast_direct_layer(
@@ -1947,7 +1957,7 @@ fn fast_direct_layer(
 ) -> bool {
     matches!(
         mode,
-        vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+        vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | vk::PresentModeKHR::FIFO
     ) && layers == 1
         && frame.covers_window()
         && regions.is_none()
@@ -4669,10 +4679,18 @@ impl Swapchain {
         Ok(Some(true))
     }
 
+    /// Whether the swapchain's current alpha/corners configuration disagrees
+    /// with `want_see_through` (including any stale `corners` state when
+    /// opaque presentation is required, such as after entering fullscreen).
+    fn see_through_mismatch(&self, want_see_through: bool) -> bool {
+        self.requested_see_through != want_see_through
+            || (!want_see_through && self.corners.is_some())
+    }
+
     /// Present the whole layer accumulator once instead of placing one
     /// WSI entry in the display queue for each Metal layer update.
     fn prepare_composite(&mut self, window: sdl3::Window) -> Result<PreparedComposite, String> {
-        if self.retired || self.requested_see_through != wants_see_through(window) {
+        if self.retired || self.see_through_mismatch(wants_see_through(window)) {
             self.rebuild(self.requested)?;
         }
         let direct = self.direct.is_some();
@@ -6000,7 +6018,7 @@ impl Swapchain {
         match result {
             Ok(suboptimal) => {
                 let see_through_changed =
-                    suboptimal && self.requested_see_through != wants_see_through(frame.window);
+                    suboptimal && self.see_through_mismatch(wants_see_through(frame.window));
                 if should_rebuild_on_suboptimal(
                     suboptimal,
                     self.extent,
