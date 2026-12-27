@@ -2553,10 +2553,12 @@ pub mod video {
                 }
                 event_type::WINDOW_RESIZED => {
                     let e: WindowEvent = decode(&raw);
+                    let (width, height) =
+                        crate::video::guest_resized_size(e.window, e.data1, e.data2);
                     Event::WindowResized {
                         window: e.window,
-                        width: e.data1,
-                        height: e.data2,
+                        width,
+                        height,
                     }
                 }
                 event_type::WINDOW_PIXEL_SIZE_CHANGED
@@ -2640,10 +2642,11 @@ pub mod video {
                 }
                 event_type::MOUSE_MOTION => {
                     let e: MouseMotionEvent = decode(&raw);
+                    let (x, y) = crate::video::host_to_guest_point_f32(e.window, e.x, e.y);
                     Event::MouseMotion {
                         window: e.window,
-                        x: e.x,
-                        y: e.y,
+                        x,
+                        y,
                         dx: e.xrel,
                         dy: e.yrel,
                         buttons: e.state,
@@ -2651,13 +2654,14 @@ pub mod video {
                 }
                 event_type::MOUSE_BUTTON_DOWN | event_type::MOUSE_BUTTON_UP => {
                     let e: MouseButtonEvent = decode(&raw);
+                    let (x, y) = crate::video::host_to_guest_point_f32(e.window, e.x, e.y);
                     Event::MouseButton {
                         window: e.window,
                         button: e.button,
                         down: e.down,
                         clicks: e.clicks,
-                        x: e.x,
-                        y: e.y,
+                        x,
+                        y,
                     }
                 }
                 event_type::MOUSE_WHEEL => {
@@ -3988,7 +3992,10 @@ pub mod video {
         }
         let window = match crate::desktop::active() {
             true => crate::desktop::create_window(title, width, height, flags, None)?,
-            false => create_native_window(title, width, height, flags)?,
+            false => {
+                let (width, height) = guest_to_host_size_on_display(primary_display(), width, height);
+                create_native_window(title, width, height, flags)?
+            }
         };
         register_live_window(window, None);
         Some(window)
@@ -4549,10 +4556,20 @@ pub mod video {
         if let Some(size) = crate::desktop::window_size(window) {
             return Some(size);
         }
+        if let Some(scale) = retina_scale_override()
+            && let Some((pw, ph)) = window_size_in_pixels(window)
+            && pw > 0
+            && ph > 0
+        {
+            return Some(pixels_to_guest_size(pw, ph, scale));
+        }
         let f = api()?.SDL_GetWindowSize?;
         let (mut w, mut h) = (0, 0);
         // SAFETY: a window and two writable ints.
-        unsafe { f(window, &mut w, &mut h) }.then_some((w, h))
+        unsafe { f(window, &mut w, &mut h) }.then(|| {
+            let factor = window_point_scale(window);
+            (scale_dim(w, factor), scale_dim(h, factor))
+        })
     }
 
     /// The host decoration insets, in top, left, bottom, right order.
@@ -4563,8 +4580,15 @@ pub mod video {
         let get = api()?.SDL_GetWindowBordersSize?;
         let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
         // SAFETY: a window and four writable ints.
-        unsafe { get(window, &mut top, &mut left, &mut bottom, &mut right) }
-            .then_some((top, left, bottom, right))
+        unsafe { get(window, &mut top, &mut left, &mut bottom, &mut right) }.then(|| {
+            let factor = window_point_scale(window);
+            (
+                scale_coord(top, factor),
+                scale_coord(left, factor),
+                scale_coord(bottom, factor),
+                scale_coord(right, factor),
+            )
+        })
     }
 
     pub fn set_window_size(window: Window, width: i32, height: i32) -> bool {
@@ -4574,6 +4598,8 @@ pub mod video {
                 let Some(f) = api().and_then(|a| a.SDL_SetWindowSize) else {
                     return false;
                 };
+                let inv = 1.0 / window_point_scale(window);
+                let (width, height) = (scale_dim(width, inv), scale_dim(height, inv));
                 // SAFETY: a window this crate created.
                 unsafe { f(window, width, height) }
             }
@@ -4599,7 +4625,10 @@ pub mod video {
         let f = api()?.SDL_GetWindowPosition?;
         let (mut x, mut y) = (0, 0);
         // SAFETY: a window and two writable ints.
-        unsafe { f(window, &mut x, &mut y) }.then_some((x, y))
+        unsafe { f(window, &mut x, &mut y) }.then(|| {
+            let factor = window_point_scale(window);
+            (scale_coord(x, factor), scale_coord(y, factor))
+        })
     }
 
     pub fn set_window_position(window: Window, x: i32, y: i32) -> bool {
@@ -4609,6 +4638,8 @@ pub mod video {
                 let Some(f) = api().and_then(|a| a.SDL_SetWindowPosition) else {
                     return false;
                 };
+                let inv = 1.0 / window_point_scale(window);
+                let (x, y) = (scale_coord(x, inv), scale_coord(y, inv));
                 // SAFETY: a window this crate created.
                 unsafe { f(window, x, y) }
             }
@@ -4689,6 +4720,9 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_SetWindowMinimumSize) else {
             return false;
         };
+        let inv = 1.0 / window_point_scale(window);
+        let width = if width > 0 { scale_dim(width, inv) } else { width };
+        let height = if height > 0 { scale_dim(height, inv) } else { height };
         // SAFETY: a window this crate created.
         unsafe { f(window, width, height) }
     }
@@ -4703,6 +4737,8 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_ShowWindowSystemMenu) else {
             return false;
         };
+        let inv = 1.0 / window_point_scale(window);
+        let (x, y) = (scale_coord(x, inv), scale_coord(y, inv));
         // SAFETY: a window this crate created.
         unsafe { f(window, x, y) }
     }
@@ -4783,6 +4819,18 @@ pub mod video {
         unsafe { f(window, on) }
     }
 
+    fn raw_window_pixel_density(window: Window) -> f32 {
+        let Some(f) = api().and_then(|a| a.SDL_GetWindowPixelDensity) else {
+            return 1.0;
+        };
+        // SAFETY: a window this crate created.
+        let density = unsafe { f(window) };
+        match density.is_finite() && density > 0.0 {
+            true => density,
+            false => 1.0,
+        }
+    }
+
     /// Backing pixels per point, which is what `-backingScaleFactor` answers.
     ///
     /// One when SDL cannot say: a scale of zero would divide a window's size to
@@ -4791,15 +4839,10 @@ pub mod video {
         if let Some(density) = crate::desktop::window_pixel_density(window) {
             return density;
         }
-        let Some(f) = api().and_then(|a| a.SDL_GetWindowPixelDensity) else {
-            return 1.0;
-        };
-        // SAFETY: a window this crate created.
-        let density = unsafe { f(window) };
-        match density > 0.0 {
-            true => density,
-            false => 1.0,
+        if let Some(scale) = retina_scale_override() {
+            return scale;
         }
+        raw_window_pixel_density(window)
     }
 
     /// Open the GL library SDL will make its contexts against, once.
@@ -5206,7 +5249,8 @@ pub mod video {
         if let Some(bounds) = crate::desktop::bounds() {
             return Some(bounds);
         }
-        native_display_bounds(display)
+        let rect = native_display_bounds(display)?;
+        Some(scale_rect(rect, display_point_scale(display)))
     }
 
     /// The host's display, whatever the desktop is.
@@ -5225,11 +5269,17 @@ pub mod video {
         let f = api()?.SDL_GetDisplayUsableBounds?;
         let mut rect = Rect::default();
         // SAFETY: a display id and a writable rect.
-        unsafe { f(display, &mut rect) }.then_some(rect)
+        unsafe { f(display, &mut rect) }
+            .then(|| scale_rect(rect, display_point_scale(display)))
     }
 
     /// As [`window_pixel_density`], for a display with no window on it.
     pub fn display_content_scale(display: u32) -> f32 {
+        if !crate::desktop::active()
+            && let Some(scale) = retina_scale_override()
+        {
+            return scale;
+        }
         let Some(f) = api().and_then(|a| a.SDL_GetDisplayContentScale) else {
             return 1.0;
         };
@@ -5250,6 +5300,151 @@ pub mod video {
             .or_else(|| desktop_mode(display).map(|mode| mode.pixel_density))
             .filter(|density| density.is_finite() && *density > 0.0)
             .unwrap_or(1.0)
+    }
+
+    pub(super) fn parse_retina_scale(value: &str) -> Option<f32> {
+        match value.trim().parse::<f32>() {
+            Ok(scale) if scale.is_finite() && scale > 0.0 => Some(scale),
+            _ => None,
+        }
+    }
+
+    /// Optional macOS "scaled Retina" mode from `ROSEMARY_RETINA_SCALE`.
+    ///
+    /// Keeps the host swapchain at native physical pixels while presenting the
+    /// guest with a virtual point space `physical / scale` at density `scale`
+    /// (for example `1.6` on a 3456x2234 2x panel gives 2160x1396 guest points
+    /// at 1.6x backing scale -> 3456x2234 native physical pixels).
+    pub(crate) fn retina_scale_override() -> Option<f32> {
+        static SCALE: LazyLock<Option<f32>> = LazyLock::new(|| {
+            let value = std::env::var("ROSEMARY_RETINA_SCALE").ok()?;
+            match parse_retina_scale(&value) {
+                Some(scale) => Some(scale),
+                None => {
+                    eprintln!("rosemary: invalid ROSEMARY_RETINA_SCALE {value} - ignoring.");
+                    None
+                }
+            }
+        });
+        *SCALE
+    }
+
+    fn raw_display_pixel_density(display: u32) -> f32 {
+        let Some(f) = api().and_then(|a| a.SDL_GetDesktopDisplayMode) else {
+            return 1.0;
+        };
+        // SAFETY: a display id.
+        let mode = unsafe { f(display) };
+        if mode.is_null() {
+            return 1.0;
+        }
+        // SAFETY: SDL's own mode record, valid until the display changes.
+        let density = unsafe { (*mode).pixel_density };
+        match density.is_finite() && density > 0.0 {
+            true => density,
+            false => 1.0,
+        }
+    }
+
+    pub(super) fn point_scale_for_density(host_density: f32, guest_scale: f32) -> f64 {
+        let host = if host_density.is_finite() && host_density > 0.0 {
+            f64::from(host_density)
+        } else {
+            1.0
+        };
+        host / f64::from(guest_scale)
+    }
+
+    fn window_point_scale(window: Window) -> f64 {
+        let Some(guest) = retina_scale_override() else {
+            return 1.0;
+        };
+        if window.is_null() || crate::desktop::owns(window) {
+            return 1.0;
+        }
+        point_scale_for_density(raw_window_pixel_density(window), guest)
+    }
+
+    fn display_point_scale(display: u32) -> f64 {
+        let Some(guest) = retina_scale_override() else {
+            return 1.0;
+        };
+        if crate::desktop::active() {
+            return 1.0;
+        }
+        point_scale_for_density(raw_display_pixel_density(display), guest)
+    }
+
+    fn window_id_point_scale(window_id: u32) -> f64 {
+        if retina_scale_override().is_none() || crate::desktop::active() {
+            return 1.0;
+        }
+        let win = window_from_id(window_id);
+        if !win.is_null() {
+            window_point_scale(win)
+        } else {
+            display_point_scale(primary_display())
+        }
+    }
+
+    pub(super) fn pixels_to_guest_size(pixel_w: i32, pixel_h: i32, guest_scale: f32) -> (i32, i32) {
+        let s = f64::from(guest_scale);
+        (
+            (f64::from(pixel_w) / s).round().max(1.0) as i32,
+            (f64::from(pixel_h) / s).round().max(1.0) as i32,
+        )
+    }
+
+    pub(super) fn scale_dim(v: i32, factor: f64) -> i32 {
+        if (factor - 1.0).abs() < f64::EPSILON {
+            return v;
+        }
+        (f64::from(v) * factor).round().max(1.0) as i32
+    }
+
+    fn scale_coord(v: i32, factor: f64) -> i32 {
+        if (factor - 1.0).abs() < f64::EPSILON {
+            return v;
+        }
+        (f64::from(v) * factor).round() as i32
+    }
+
+    fn scale_rect(mut rect: Rect, factor: f64) -> Rect {
+        if (factor - 1.0).abs() < f64::EPSILON {
+            return rect;
+        }
+        rect.x = scale_coord(rect.x, factor);
+        rect.y = scale_coord(rect.y, factor);
+        rect.w = scale_dim(rect.w, factor);
+        rect.h = scale_dim(rect.h, factor);
+        rect
+    }
+
+    fn guest_to_host_size_on_display(display: u32, width: i32, height: i32) -> (i32, i32) {
+        let inv = 1.0 / display_point_scale(display);
+        (scale_dim(width, inv), scale_dim(height, inv))
+    }
+
+    pub(crate) fn guest_resized_size(window_id: u32, width: i32, height: i32) -> (i32, i32) {
+        if retina_scale_override().is_none() || crate::desktop::active() {
+            return (width, height);
+        }
+        let win = window_from_id(window_id);
+        if !win.is_null()
+            && let Some(size) = window_size(win)
+        {
+            return size;
+        }
+        let factor = window_id_point_scale(window_id);
+        (scale_dim(width, factor), scale_dim(height, factor))
+    }
+
+    pub(crate) fn host_to_guest_point_f32(window_id: u32, x: f32, y: f32) -> (f32, f32) {
+        let factor = window_id_point_scale(window_id);
+        if (factor - 1.0).abs() < f64::EPSILON {
+            return (x, y);
+        }
+        ((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32)
     }
 
     fn refresh_rate_override() -> Option<f32> {
@@ -5888,10 +6083,17 @@ pub mod video {
     }
 
     /// `mode` at the virtual desktop's size, which is the one size its
-    /// screen has; unchanged without a desktop.
+    /// screen has; unchanged without a desktop, except for `ROSEMARY_RETINA_SCALE`.
     fn on_desktop(mut mode: DisplayMode) -> DisplayMode {
         if let Some(bounds) = crate::desktop::bounds() {
             (mode.w, mode.h) = (bounds.w, bounds.h);
+            return mode;
+        }
+        if let Some(guest) = retina_scale_override() {
+            let factor = point_scale_for_density(mode.pixel_density, guest);
+            mode.w = scale_dim(mode.w, factor);
+            mode.h = scale_dim(mode.h, factor);
+            mode.pixel_density = guest;
         }
         mode
     }
@@ -6199,7 +6401,8 @@ pub mod video {
         let (mut x, mut y) = (0.0, 0.0);
         // SAFETY: two writable floats.
         let buttons = unsafe { f(&mut x, &mut y) };
-        Some((x, y, buttons))
+        let factor = display_point_scale(primary_display());
+        Some(((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32, buttons))
     }
 
     /// The pointer in the focused window's coordinates, and held buttons.
@@ -6211,7 +6414,8 @@ pub mod video {
         let (mut x, mut y) = (0.0, 0.0);
         // SAFETY: two writable floats.
         let buttons = unsafe { f(&mut x, &mut y) };
-        Some((x, y, buttons))
+        let factor = display_point_scale(primary_display());
+        Some(((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32, buttons))
     }
 
     pub fn warp_mouse_global(x: f32, y: f32) -> bool {
@@ -6221,6 +6425,8 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_WarpMouseGlobal) else {
             return false;
         };
+        let inv = 1.0 / display_point_scale(primary_display());
+        let (x, y) = ((f64::from(x) * inv) as f32, (f64::from(y) * inv) as f32);
         // SAFETY: two coordinates.
         unsafe { f(x, y) }
     }
@@ -6236,6 +6442,8 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_WarpMouseInWindow) else {
             return false;
         };
+        let inv = 1.0 / window_point_scale(window);
+        let (x, y) = ((f64::from(x) * inv) as f32, (f64::from(y) * inv) as f32);
         // Without `wp_pointer_warp_v1`, SDL warps through a committed lock.
         let _commits = crate::compositor::guard();
         // SAFETY: a window from SDL and two coordinates.
@@ -6978,4 +7186,34 @@ fn failed_backend_surface_creation_preserves_vulkan_window_graphics_state() {
         "CPU SDL window-surface fallback is illegal after Vulkan conversion"
     );
     video::destroy_window(window);
+}
+
+#[cfg(test)]
+#[test]
+fn retina_scale_conversion_preserves_native_pixels_and_roundtrips() {
+    assert_eq!(video::parse_retina_scale("1.6"), Some(1.6));
+    assert_eq!(video::parse_retina_scale(" 1.5 "), Some(1.5));
+    assert_eq!(video::parse_retina_scale("0"), None);
+    assert_eq!(video::parse_retina_scale("-1.2"), None);
+    assert_eq!(video::parse_retina_scale("NaN"), None);
+
+    // 3456x2234 2x panel at 1.6x virtual Retina scale -> 2160x1396 guest points,
+    // which multiplies back to 3456x2234 physical pixels and roundtrips cleanly
+    // to 1728x1117 host SDL logical coordinates.
+    let (gw, gh) = video::pixels_to_guest_size(3456, 2234, 1.6);
+    assert_eq!((gw, gh), (2160, 1396));
+    assert_eq!((f64::from(gw) * 1.6).round() as i32, 3456);
+    assert_eq!((f64::from(gh) * 1.6).round() as i32, 2234);
+
+    let factor = video::point_scale_for_density(2.0, 1.6);
+    assert_eq!(video::scale_dim(gw, 1.0 / factor), 1728);
+    assert_eq!(video::scale_dim(gh, 1.0 / factor), 1117);
+    assert_eq!(video::scale_dim(1728, factor), 2160);
+    assert_eq!(video::scale_dim(1117, factor), 1396);
+
+    // 1.5x -> 2304x1489 guest points -> 3456x2234 physical pixels.
+    let (gw15, gh15) = video::pixels_to_guest_size(3456, 2234, 1.5);
+    assert_eq!((gw15, gh15), (2304, 1489));
+    assert_eq!((f64::from(gw15) * 1.5).round() as i32, 3456);
+    assert_eq!((f64::from(gh15) * 1.5).round() as i32, 2234);
 }
