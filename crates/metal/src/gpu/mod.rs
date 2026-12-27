@@ -688,6 +688,20 @@ pub struct DepthResolve {
     pub stencil_mode: vk::ResolveModeFlags,
 }
 
+/// Filter the physical device's advertised Vulkan 1.0 features down to those
+/// Rosemary enables on the logical device.
+///
+/// Leaving `robust_buffer_access` disabled avoids driver-inserted bounds checks
+/// on every buffer/vertex access without affecting `robustness2`'s
+/// `null_descriptor` (which is independent of `robust_buffer_access` when
+/// `robust_buffer_access2` is `VK_FALSE`).
+fn enabled_device_features(
+    mut supported: vk::PhysicalDeviceFeatures,
+) -> vk::PhysicalDeviceFeatures {
+    supported.robust_buffer_access = vk::FALSE;
+    supported
+}
+
 impl Gpu {
     pub fn create(
         entry: &Entry,
@@ -710,10 +724,13 @@ impl Gpu {
         // Vulkan accepts every feature the device reports, and Metal's own
         // feature set is wide: a translated shader may need any of Int64,
         // format-less storage images, cube arrays or BC compression. Enabling
-        // what the device already advertises costs nothing and avoids a
-        // per-feature list that would drift from the emitter.
+        // advertised capability bits avoids a per-feature list that would drift
+        // from the emitter, except for `robustBufferAccess`, which forces
+        // shader bounds checks on drivers such as Borealis/Honeykrisp and is
+        // not required by Metal semantics or `robustness2`'s `nullDescriptor`.
         // SAFETY: the physical device belongs to this live instance.
-        let features = unsafe { instance.get_physical_device_features(physical) };
+        let features =
+            enabled_device_features(unsafe { instance.get_physical_device_features(physical) });
 
         // SAFETY: the physical device belongs to this live instance.
         let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
@@ -1465,6 +1482,22 @@ pub(crate) fn is_tbdr_driver(driver_id: vk::DriverId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_device_features_disables_robust_buffer_access_and_preserves_other_features() {
+        let supported = vk::PhysicalDeviceFeatures {
+            robust_buffer_access: vk::TRUE,
+            shader_int64: vk::TRUE,
+            multi_viewport: vk::TRUE,
+            occlusion_query_precise: vk::TRUE,
+            ..Default::default()
+        };
+        let enabled = enabled_device_features(supported);
+        assert_eq!(enabled.robust_buffer_access, vk::FALSE);
+        assert_eq!(enabled.shader_int64, vk::TRUE);
+        assert_eq!(enabled.multi_viewport, vk::TRUE);
+        assert_eq!(enabled.occlusion_query_precise, vk::TRUE);
+    }
 
     #[test]
     fn tbdr_driver_detection_matches_apple_silicon_and_rejects_desktop_drivers() {
