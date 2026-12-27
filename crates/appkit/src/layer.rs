@@ -35,6 +35,8 @@ pub struct Layer {
     /// `-needsDisplayOnBoundsChange`.
     needs_display_on_bounds_change: u8,
     autoresizing_mask: u32,
+    /// Non-zero once guest code explicitly wrote `-setContentsScale:`.
+    contents_scale_explicit: u8,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Layer>();
@@ -116,6 +118,7 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
     layer.needs_display = 0;
     layer.needs_layout = 0;
     layer.needs_display_on_bounds_change = 0;
+    layer.contents_scale_explicit = 0;
     if objc::class::lookup(c"CAMetalLayer").is_some_and(|metal| {
         // SAFETY: the receiver of a class method is a class object.
         unsafe { objc::class::from_ptr(class as *const objc::class::Class) }.is_some_and(|actual| {
@@ -231,10 +234,33 @@ pub(crate) fn contents_scale_of(layer: Id) -> f64 {
     }
 }
 
-/// Update a backing layer's `-contentsScale` when positive.
+/// Update a layer's `-contentsScale` explicitly when positive.
+#[cfg(test)]
 pub(crate) fn set_contents_scale_of(layer: Id, scale: f64) {
     if is_layer(layer) && scale > 0.0 && scale.is_finite() {
-        layer_of(layer).contents_scale = scale;
+        let state = layer_of(layer);
+        state.contents_scale = scale;
+        state.contents_scale_explicit = 1;
+    }
+}
+
+/// Sync an AppKit-owned backing layer's `-contentsScale` to its window's scale.
+pub(crate) fn sync_backing_contents_scale_of(layer: Id, scale: f64) {
+    if is_layer(layer) && scale > 0.0 && scale.is_finite() {
+        let state = layer_of(layer);
+        state.contents_scale = scale;
+        state.contents_scale_explicit = 0;
+    }
+}
+
+/// Inherit a window's backing scale onto a hosted layer whose scale was not
+/// explicitly overridden by guest code.
+pub(crate) fn inherit_contents_scale_of(layer: Id, scale: f64) {
+    if is_layer(layer) && scale > 0.0 && scale.is_finite() {
+        let state = layer_of(layer);
+        if state.contents_scale_explicit == 0 {
+            state.contents_scale = scale;
+        }
     }
 }
 
@@ -312,8 +338,10 @@ unsafe extern "C" fn contents_scale(receiver: Id, _sel: Sel) -> f64 {
 /// class is here at all, and a zero stored on the way in would reintroduce the
 /// bug from the other side. Apple's clamps too.
 unsafe extern "C" fn set_contents_scale(receiver: Id, _sel: Sel, scale: f64) {
-    if scale > 0.0 {
-        layer_of(receiver).contents_scale = scale;
+    if scale > 0.0 && scale.is_finite() {
+        let layer = layer_of(receiver);
+        layer.contents_scale = scale;
+        layer.contents_scale_explicit = 1;
     }
 }
 

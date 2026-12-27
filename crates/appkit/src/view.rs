@@ -1862,6 +1862,12 @@ unsafe extern "C" fn set_layer(receiver: Id, _sel: Sel, layer: Id) {
     }
     // A hosted layer is kept where the view is, as a backing one is.
     crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
+    // Match AppKit's layer-contents-scale inheritance for hosted layers when
+    // already attached to a window (e.g. a guest-created CAMetalLayer).
+    // SAFETY: receiver is a live view of this crate's.
+    if !layer.is_null() && !unsafe { window_of(receiver) }.is_null() {
+        crate::layer::inherit_contents_scale_of(layer, scale(receiver));
+    }
     objc::arc::release(previous);
     notify_metal_scene(receiver);
 }
@@ -1896,7 +1902,7 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     // scale chosen by a custom `-makeBackingLayer` until moved into a window.
     // SAFETY: receiver is a live view of this crate's.
     if !unsafe { window_of(receiver) }.is_null() {
-        crate::layer::set_contents_scale_of(layer, scale(receiver));
+        crate::layer::sync_backing_contents_scale_of(layer, scale(receiver));
     }
     // A backing layer's delegate is its view, which is what routes the
     // layer's `-display` to the view.
@@ -3451,14 +3457,16 @@ fn sync_backing_layer_scales(view: Id) {
     if !is_view(view) {
         return;
     }
-    let layer = {
+    let (layer, is_backing) = {
         let state = view_of(view);
-        (state.layer_backing & BACKING_LAYER != 0).then_some(state.layer)
+        (state.layer, state.layer_backing & BACKING_LAYER != 0)
     };
-    if let Some(layer) = layer
-        && !layer.is_null()
-    {
-        crate::layer::set_contents_scale_of(layer, scale(view));
+    if !layer.is_null() {
+        if is_backing {
+            crate::layer::sync_backing_contents_scale_of(layer, scale(view));
+        } else {
+            crate::layer::inherit_contents_scale_of(layer, scale(view));
+        }
     }
     for child in subviews_of(view) {
         sync_backing_layer_scales(child);
