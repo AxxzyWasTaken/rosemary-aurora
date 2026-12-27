@@ -4130,6 +4130,8 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                         return;
                     }
                     gpu::trace(format!("idle direct snapshot failed: {error}"));
+                    acquire_timeout_since = None;
+                    acquire_backoff_step = 0;
                     wait_retry_delay(&entry, Duration::from_millis(10));
                 }
             }
@@ -4172,6 +4174,8 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                acquire_timeout_since = None;
+                acquire_backoff_step = 0;
                 if typed_device_loss || error.contains("ERROR_DEVICE_LOST") {
                     drop(_presenting);
                     record_device_loss(gpu);
@@ -4279,6 +4283,8 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 if state.handle != old_swapchain {
                     // Recovery lost the accumulator. Request a new store
                     // upload outside the WSI and AppKit store mutexes.
+                    acquire_timeout_since = None;
+                    acquire_backoff_step = 0;
                     drop(state);
                     drop(_presenting);
                     appkit::backing::present_again(window as sdl3::Window);
@@ -4295,6 +4301,8 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 return;
             }
             Err(error) => {
+                acquire_timeout_since = None;
+                acquire_backoff_step = 0;
                 let typed_device_loss =
                     state.last_wsi_error.take() == Some(vk::Result::ERROR_DEVICE_LOST);
                 if typed_device_loss || error.contains("ERROR_DEVICE_LOST") {

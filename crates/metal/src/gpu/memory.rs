@@ -1153,13 +1153,13 @@ impl Gpu {
                     .format(resolve.format)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .store_op(if resolve.depth_mode.is_empty() {
+                    .store_op(if self.tbdr_discard && resolve.depth_mode.is_empty() {
                         vk::AttachmentStoreOp::DONT_CARE
                     } else {
                         vk::AttachmentStoreOp::STORE
                     })
                     .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .stencil_store_op(if resolve.stencil_mode.is_empty() {
+                    .stencil_store_op(if self.tbdr_discard && resolve.stencil_mode.is_empty() {
                         vk::AttachmentStoreOp::DONT_CARE
                     } else {
                         vk::AttachmentStoreOp::STORE

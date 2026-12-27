@@ -1007,11 +1007,7 @@ impl Gpu {
         } else {
             None
         };
-        let tbdr_discard = match std::env::var("ROSEMARY_METAL_TBDR_DISCARD").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => unified_memory && driver_id.is_some_and(is_tbdr_driver),
-        };
+        let tbdr_discard = unified_memory && driver_id.is_some_and(is_tbdr_driver);
         #[cfg(test)]
         let tbdr_discard =
             tbdr_discard || TEST_TBDR_DISCARD.load(std::sync::atomic::Ordering::Acquire);

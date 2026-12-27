@@ -559,10 +559,6 @@ impl Encoder {
     /// ending an undrawn pass immediately, where no later draw can trigger a
     /// mid-pass split.
     fn begin_lazy_pass(&mut self, must_flush: bool, allow_split: bool) {
-        let has_discard = self
-            .lazy
-            .as_ref()
-            .is_some_and(|lazy| lazy.target.has_discard_store());
         let command = self.command();
         let rereads = self
             .attachments
@@ -570,11 +566,11 @@ impl Encoder {
             .any(|(image, _)| command.hazards.read.contains(image));
         // Copies usually fill textures passes sample, and what this pass
         // samples is only known as it binds them: waiting for copies now is
-        // cheaper than splitting the pass at a later binding. Similarly, a pass
-        // with `DONT_CARE` attachments (TBDR MSAA/depth discard or memoryless)
-        // flushes pending hazards upfront so it never has to force `STORE` or
-        // undergo a costly mid-pass split.
-        if must_flush || rereads || command.hazards.copied() || (allow_split && has_discard) {
+        // cheaper than splitting the pass at a later binding. Independent
+        // passes that share no resources stay unordered (so vertex work on
+        // shadow cascades / atlas tiles still overlaps); `splittable` ensures
+        // any `DONT_CARE` attachment stores on half-1 if a split later occurs.
+        if must_flush || rereads || command.hazards.copied() {
             command.flush_hazards();
         } else {
             let rewritten: Vec<_> = self

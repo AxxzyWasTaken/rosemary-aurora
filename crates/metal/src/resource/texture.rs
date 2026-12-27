@@ -605,7 +605,96 @@ pub(super) unsafe extern "C" fn replace_region(
     let alignment = lcm(texel.max(1), 16);
     let image = texture.image.image;
     let aspect = texture.image.aspect;
-    let heap = texture.image.placement.as_deref();
+    let heap = root_placement(texture);
+    if heap.is_some_and(gpu::Placement::is_shared) {
+        // Metal performs `-replaceRegion:` immediately. For a texture placed in
+        // a shared placement heap, execute the copy synchronously before
+        // returning so a subsequent CPU write to an aliasing buffer at the same
+        // heap offset cannot be overwritten by a deferred transfer batch.
+        let staging = match texture.gpu.acquire_staging_buffer(total) {
+            Ok(staging) => staging,
+            Err(reason) => return gpu::trace(format!("replaceRegion: staging failed: {reason}")),
+        };
+        // SAFETY: `staging` holds at least `total` mapped bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(source.as_ptr(), staging.contents, source.len());
+        }
+        let copy = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(row_length as u32)
+            .buffer_image_height(image_height as u32)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: aspect,
+                mip_level: checked.level,
+                base_array_layer: checked.slice,
+                layer_count: 1,
+            })
+            .image_offset(vk::Offset3D {
+                x: checked.origin[0] as i32,
+                y: checked.origin[1] as i32,
+                z: checked.origin[2] as i32,
+            })
+            .image_extent(vk::Extent3D {
+                width: checked.size[0],
+                height: checked.size[1],
+                depth: checked.size[2],
+            });
+        let owner = TextureReadbackOwner {
+            gpu: texture.gpu,
+            staging: Some(staging),
+            texture: objc::arc::retain(receiver) as usize,
+        };
+        texture.gpu.recorder.wait_for_commits();
+        let result = texture
+            .gpu
+            .one_shot_owned(owner, |device, command_buffer, owned| {
+                let buffer = owned.staging.as_ref().expect("staging").buffer;
+                let before = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                let after = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::MEMORY_READ
+                            | vk::AccessFlags::MEMORY_WRITE
+                            | vk::AccessFlags::HOST_READ
+                            | vk::AccessFlags::HOST_WRITE,
+                    );
+                // SAFETY: recording into the immediate command buffer; `owned`
+                // keeps both the staging buffer and texture alive until done.
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[before],
+                        &[],
+                        &[],
+                    );
+                    device.cmd_copy_buffer_to_image(
+                        command_buffer,
+                        buffer,
+                        image,
+                        vk::ImageLayout::GENERAL,
+                        &[copy],
+                    );
+                    device.cmd_pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[after],
+                        &[],
+                        &[],
+                    );
+                }
+            });
+        if let Err(reason) = result {
+            gpu::trace(format!("replaceRegion: shared placement copy failed: {reason}"));
+        }
+        return;
+    }
     let result = texture.gpu.defer(|gpu, batch| {
         let (buffer, offset) = batch.stage(gpu, source, alignment)?;
         batch.touch_subresource(gpu, image, heap, checked.level, checked.slice);
@@ -658,6 +747,20 @@ pub(super) unsafe extern "C" fn get_bytes(
     level: u64,
 ) {
     unsafe { get_bytes_slice(receiver, sel, bytes, bytes_per_row, 0, region, level, 0) }
+}
+
+/// The placement heap backing `texture` or its root parent texture, if any.
+fn root_placement(texture: &Texture) -> Option<&gpu::Placement> {
+    if texture.parent.is_null() {
+        texture.image.placement.as_deref()
+    } else {
+        // SAFETY: `parent` is retained by `texture` for as long as `texture`
+        // lives and always points to the root `Texture` that owns the image.
+        unsafe { object::body_ref::<Texture>(texture.parent) }
+            .image
+            .placement
+            .as_deref()
+    }
 }
 
 // A failed post-submit Vulkan wait must retain both the GPU staging buffer

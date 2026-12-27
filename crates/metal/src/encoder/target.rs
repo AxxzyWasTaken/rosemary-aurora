@@ -211,26 +211,6 @@ impl PassTarget {
         }
     }
 
-    /// Whether any bound attachment discards its contents (`DONT_CARE`).
-    pub(super) fn has_discard_store(&self) -> bool {
-        match self {
-            Self::RenderPass { key, .. } => key.has_discard_store(),
-            Self::Rendering {
-                colors,
-                depth,
-                stencil,
-            } => {
-                colors.iter().any(|color| {
-                    color.view != vk::ImageView::null()
-                        && color.store == vk::AttachmentStoreOp::DONT_CARE
-                }) || depth
-                    .is_some_and(|depth| depth.store == vk::AttachmentStoreOp::DONT_CARE)
-                    || stencil
-                        .is_some_and(|stencil| stencil.store == vk::AttachmentStoreOp::DONT_CARE)
-            }
-        }
-    }
-
     /// Whether the pass produces any observable output with nothing drawn:
     /// clearing a stored attachment, or performing a subpass resolve.
     pub(super) fn works_undrawn(&self) -> bool {

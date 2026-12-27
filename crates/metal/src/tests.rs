@@ -7311,6 +7311,11 @@ fn check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device: Id) {
             },
         );
         draw(pass, 3);
+        assert_eq!(
+            recorded_barriers(command) - before,
+            0,
+            "no upfront barrier before half-1 so the pass actually splits mid-pass"
+        );
         // Binding `drawn` triggers a mid-pass split!
         fixture.bind(pass, drawn);
         // Half 2: draw blue on the right half.
@@ -7772,6 +7777,254 @@ fn shared_placement_heap_texture_transition_does_not_clobber_aliasing_buffer_wri
 
         objc::arc::release(readback);
         objc::arc::release(aliasing_buf);
+        objc::arc::release(placed_tex);
+        objc::arc::release(tex_desc);
+        objc::arc::release(heap);
+    }
+}
+
+/// Independent TBDR passes with `MTLStoreActionDontCare` depth attachments
+/// (e.g. shadow cascades or atlas tiles) must not flush pending hazards upfront
+/// or emit an unnecessary barrier between them.
+#[test]
+fn independent_tbdr_passes_with_dont_care_depth_record_no_barrier() {
+    isolate_metal_fixture!();
+    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    assert!(gpu.tbdr_discard);
+
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let blue = fixture.filled(BLUE);
+    let target_a = fixture.target();
+    let target_b = fixture.target();
+    let make_depth = || {
+        let tex = resource::new_texture(
+            gpu,
+            resource::TextureDescriptor {
+                texture_type: MTL_TEXTURE_TYPE_2D,
+                pixel_format: MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+                width: HAZARD_SIZE,
+                height: HAZARD_SIZE,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: 1,
+                array_length: 1,
+                storage_mode: MTL_STORAGE_MODE_PRIVATE,
+                usage: gpu::USAGE_RENDER_TARGET,
+            },
+        );
+        assert!(!tex.is_null());
+        tex
+    };
+    let depth_a = make_depth();
+    let depth_b = make_depth();
+
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        const FLOAT4: u64 = 31; // MTLVertexFormatFloat4
+        let library = source_library(device, RESOURCE_DRAW_SOURCE);
+        let vs = new_function_with_name(
+            library,
+            std::ptr::null(),
+            foundation::string::from_str("resource_vertex"),
+        );
+        let fs = new_function_with_name(
+            library,
+            std::ptr::null(),
+            foundation::string::from_str("resource_fragment"),
+        );
+        let vertex_descriptor = object::make(
+            c"MTLVertexDescriptor",
+            resource::VertexDescriptor {
+                layouts: [resource::VertexLayout::default(); resource::VERTEX_SLOTS],
+                attributes: [resource::VertexAttribute::default(); resource::VERTEX_SLOTS],
+                layout_objects: std::ptr::null_mut(),
+                attribute_objects: std::ptr::null_mut(),
+            },
+        );
+        send_number(
+            element_at(send(vertex_descriptor, "layouts"), 0),
+            "setStride:",
+            16,
+        );
+        let attribute = element_at(send(vertex_descriptor, "attributes"), 0);
+        send_number(attribute, "setFormat:", FLOAT4);
+        send_number(attribute, "setBufferIndex:", 0);
+        let desc = object::make(
+            c"MTLRenderPipelineDescriptor",
+            pipeline::RenderPipelineDescriptor {
+                vertex_buffers: std::ptr::null_mut(),
+                fragment_buffers: std::ptr::null_mut(),
+                vertex_function: vs,
+                fragment_function: fs,
+                vertex_descriptor,
+                colors: [pipeline::ColorAttachment::fresh(); pipeline::COLOR_ATTACHMENTS],
+                depth_format: MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+                stencil_format: 0,
+                sample_count: 1,
+                alpha_to_coverage: false,
+                alpha_to_one: false,
+                rasterization: true,
+                input_topology: 0,
+                color_objects: std::ptr::null_mut(),
+            },
+        );
+        let color_desc = element_at(send(desc, "colorAttachments"), 0);
+        send_number(color_desc, "setPixelFormat:", MTL_PIXEL_FORMAT_BGRA8_UNORM);
+        let mut error = std::ptr::null_mut();
+        let depth_pipeline = new_render_pipeline(device, std::ptr::null(), desc, &mut error);
+        assert!(!depth_pipeline.is_null(), "depth-enabled render pipeline");
+
+        let make_pass = |color_target: Id, depth_target: Id| {
+            let pass_desc = single_target_pass(color_target, LOAD_CLEAR, [0.0, 0.0, 0.0, 1.0]);
+            let depth_att = send(pass_desc, "depthAttachment");
+            send_with_object(depth_att, "setTexture:", depth_target);
+            send_number(depth_att, "setLoadAction:", LOAD_CLEAR);
+            send_number(depth_att, "setStoreAction:", 0); // MTLStoreActionDontCare
+            pass_desc
+        };
+
+        let command = send(fixture.queue, "commandBuffer");
+        let before = recorded_barriers(command);
+
+        // Pass 1: draws red into target_a with DontCare depth_a.
+        let pass1 = render_encoder(command, make_pass(target_a, depth_a));
+        fixture.prepare(pass1, red);
+        send_with_object(pass1, "setRenderPipelineState:", depth_pipeline);
+        draw(pass1, 3);
+        send_void(pass1, "endEncoding");
+
+        // Pass 2: independent pass drawing blue into target_b with DontCare depth_b.
+        let pass2 = render_encoder(command, make_pass(target_b, depth_b));
+        fixture.prepare(pass2, blue);
+        send_with_object(pass2, "setRenderPipelineState:", depth_pipeline);
+        draw(pass2, 3);
+        send_void(pass2, "endEncoding");
+
+        assert_eq!(
+            recorded_barriers(command) - before,
+            0,
+            "independent TBDR passes with DontCare depth must not emit a serializing barrier"
+        );
+
+        let pixels = fixture.read(command, &[target_a, target_b]);
+        assert_all(&pixels[0], RED_PIXEL, "pass 1 rendered red");
+        assert_all(&pixels[1], BLUE_PIXEL, "pass 2 rendered blue");
+
+        objc::arc::release(depth_a);
+        objc::arc::release(depth_b);
+    }
+}
+
+/// `-replaceRegion:` on a texture (or texture view) in a shared placement heap
+/// completes synchronously before returning, so subsequent CPU writes to an
+/// aliasing buffer at the same heap offset cannot be clobbered on commit.
+#[test]
+fn shared_placement_heap_replace_region_completes_before_aliasing_buffer_write() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu.unified_memory {
+        return;
+    }
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let drain = send(queue, "commandBuffer");
+        send_void(drain, "commit");
+        send_void(drain, "waitUntilCompleted");
+        assert!(!gpu.has_pending_deferred());
+
+        let heap = make_shared_placement_heap(device);
+        assert!(!heap.is_null());
+
+        let tex_desc = object::make(
+            c"MTLTextureDescriptor",
+            resource::TextureDescriptor {
+                texture_type: MTL_TEXTURE_TYPE_2D,
+                pixel_format: MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                width: 16,
+                height: 16,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: 1,
+                array_length: 1,
+                storage_mode: MTL_STORAGE_MODE_SHARED,
+                usage: gpu::USAGE_SHADER_READ | gpu::USAGE_RENDER_TARGET,
+            },
+        );
+        let (place_tex, tex_sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64) -> Id>(
+            heap,
+            "newTextureWithDescriptor:offset:",
+        );
+        let placed_tex = place_tex(heap, tex_sel, tex_desc, 0);
+        assert!(!placed_tex.is_null());
+
+        // Exercise both the placed texture directly and a texture view of it.
+        let (make_view, view_sel) = method::<unsafe extern "C" fn(Id, Sel, u64) -> Id>(
+            placed_tex,
+            "newTextureViewWithPixelFormat:",
+        );
+        let tex_view = make_view(placed_tex, view_sel, MTL_PIXEL_FORMAT_RGBA8_UNORM);
+        assert!(!tex_view.is_null());
+
+        let (replace, replace_sel) =
+            method::<unsafe extern "C" fn(Id, Sel, resource::Region, u64, *const u8, u64)>(
+                placed_tex,
+                "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+            );
+        let region = resource::Region {
+            origin: [0; 3],
+            size: [16, 16, 1],
+        };
+        let fill = [0xAAu8; 16 * 16 * 4];
+        replace(placed_tex, replace_sel, region, 0, fill.as_ptr(), 16 * 4);
+        assert!(
+            !gpu.has_pending_deferred(),
+            "shared placement replaceRegion: must complete synchronously before return"
+        );
+        replace(tex_view, replace_sel, region, 0, fill.as_ptr(), 16 * 4);
+        assert!(
+            !gpu.has_pending_deferred(),
+            "shared placement texture view replaceRegion: must complete synchronously before return"
+        );
+
+        let (place_buf, buf_sel) = method::<unsafe extern "C" fn(Id, Sel, u64, u64, u64) -> Id>(
+            heap,
+            "newBufferWithLength:options:offset:",
+        );
+        let aliasing_buf = place_buf(
+            heap,
+            buf_sel,
+            16,
+            MTL_STORAGE_MODE_SHARED << MTL_RESOURCE_STORAGE_MODE_SHIFT,
+            0,
+        );
+        assert!(!aliasing_buf.is_null());
+        let ptr = object::body::<resource::Buffer>(aliasing_buf).inner.contents as *mut u32;
+        assert!(!ptr.is_null());
+        let expected = [0x11223344u32, 0x55667788, 0x99aabbcc, 0xddeeff00];
+        std::slice::from_raw_parts_mut(ptr, 4).copy_from_slice(&expected);
+
+        let readback = new_buffer(device, std::ptr::null(), 16, 0);
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, aliasing_buf, readback, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let out = object::body::<resource::Buffer>(readback).inner.contents as *const u32;
+        assert_eq!(std::slice::from_raw_parts(out, 4), expected);
+
+        objc::arc::release(readback);
+        objc::arc::release(aliasing_buf);
+        objc::arc::release(tex_view);
         objc::arc::release(placed_tex);
         objc::arc::release(tex_desc);
         objc::arc::release(heap);

@@ -80,7 +80,7 @@ impl Placement {
         }))
     }
 
-    pub(super) fn is_shared(&self) -> bool {
+    pub(crate) fn is_shared(&self) -> bool {
         !self.contents.is_null()
     }
 
