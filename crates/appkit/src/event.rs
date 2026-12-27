@@ -882,9 +882,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 kind: kind::SCROLL_WHEEL,
                 modifiers: current_modifiers(),
                 location,
+                // SDL's are positive to the right, AppKit's to the left.
                 delta: NSPoint {
-                    x: x as f64,
-                    y: y as f64,
+                    x: -f64::from(x),
+                    y: f64::from(y),
                 },
                 window,
                 ..Fields::default()
@@ -2393,6 +2394,83 @@ mod tests {
         objc::arc::release(window);
     }
 
+    /// A window, a view in it which answers `selector` with `record`, and the
+    /// plain view inside that one the pointer is over.
+    fn window_under_pointer(
+        selector: &str,
+        record: unsafe extern "C" fn(Id, objc::sel::Sel, Id),
+    ) -> (Id, Id, Id) {
+        use foundation::geometry::{NSRect, NSSize};
+        use objc::sel::Sel;
+        crate::bootstrap();
+        let object = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let rect = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 200.0,
+                height: 150.0,
+            },
+        };
+        // SAFETY: a fresh window, backed by SDL's dummy video driver.
+        assert!(unsafe { window::init_with_content_rect_for_tests(object, rect) });
+        let class = objc::class::allocate_pair(objc::class::lookup(c"NSView"), c"EventRecorder", 0)
+            .unwrap();
+        class.add_method(
+            objc::sel::get(selector),
+            record as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        objc::class::register_pair(class);
+        let parent = objc::object::create_instance(class, 0);
+        let child = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        // SAFETY: views this test allocated and NSView's declared signatures.
+        unsafe {
+            crate::view::init_with_frame(parent, objc::sel::get("initWithFrame:"), rect);
+            crate::view::init_with_frame(child, objc::sel::get("initWithFrame:"), rect);
+            let add: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            add(
+                window::content_view_of(object),
+                objc::sel::get("addSubview:"),
+                parent,
+            );
+            add(parent, objc::sel::get("addSubview:"), child);
+        }
+        // SAFETY: the SDL window belongs to the window made above.
+        let id = sdl3::video::window_id(unsafe { window::sdl_window(object) });
+        track_pointer(id, 40.0, 40.0 + window::content_inset(object) as f32);
+        (object, parent, child)
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_scroll_is_positive_toward_the_top_and_left() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        use sdl3::video::Event;
+        static SEEN: std::sync::Mutex<Vec<NSPoint>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn record(_receiver: Id, _sel: objc::sel::Sel, event: Id) {
+            let delta = nsevent::fields_of(event).unwrap().delta;
+            SEEN.lock().unwrap().push(delta);
+        }
+        let (object, parent, child) = window_under_pointer("scrollWheel:", record);
+        // SAFETY: the SDL window belongs to the window made above.
+        let id = sdl3::video::window_id(unsafe { window::sdl_window(object) });
+        for (x, y) in [(1.0, 2.0), (-0.5, -0.25)] {
+            deliver(Event::MouseWheel { window: id, x, y });
+        }
+        assert_eq!(
+            *SEEN.lock().unwrap(),
+            [NSPoint { x: -1.0, y: 2.0 }, NSPoint { x: 0.5, y: -0.25 },]
+        );
+        objc::arc::release(child);
+        objc::arc::release(parent);
+        objc::arc::release(object);
+    }
+
     #[test]
     #[cfg_attr(
         target_os = "macos",
@@ -2402,7 +2480,6 @@ mod tests {
         if !sdl3::isolated::run_here_with_dummy_video() {
             return;
         }
-        use foundation::geometry::{NSRect, NSSize};
         use objc::sel::Sel;
         use sdl3::video::{Event, PinchPhase};
         static SEEN: std::sync::Mutex<Vec<(usize, u64, f64)>> = std::sync::Mutex::new(Vec::new());
@@ -2425,42 +2502,9 @@ mod tests {
                 .push((receiver as usize, phase, magnification));
         }
 
-        crate::bootstrap();
-        let object = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
-        let rect = NSRect {
-            origin: NSPoint::default(),
-            size: NSSize {
-                width: 200.0,
-                height: 150.0,
-            },
-        };
-        // SAFETY: a fresh window, backed by SDL's dummy video driver.
-        assert!(unsafe { window::init_with_content_rect_for_tests(object, rect) });
-        let class = objc::class::allocate_pair(objc::class::lookup(c"NSView"), c"PinchRecorder", 0)
-            .unwrap();
-        class.add_method(
-            objc::sel::get("magnifyWithEvent:"),
-            record as objc::class::Imp,
-            c"v24@0:8@16",
-        );
-        objc::class::register_pair(class);
-        let parent = objc::object::create_instance(class, 0);
-        let child = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
-        // SAFETY: views this test allocated and NSView's declared signatures.
-        unsafe {
-            crate::view::init_with_frame(parent, objc::sel::get("initWithFrame:"), rect);
-            crate::view::init_with_frame(child, objc::sel::get("initWithFrame:"), rect);
-            let add: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            add(
-                window::content_view_of(object),
-                objc::sel::get("addSubview:"),
-                parent,
-            );
-            add(parent, objc::sel::get("addSubview:"), child);
-        }
+        let (object, parent, child) = window_under_pointer("magnifyWithEvent:", record);
         // SAFETY: the SDL window belongs to the window made above.
         let id = sdl3::video::window_id(unsafe { window::sdl_window(object) });
-        track_pointer(id, 40.0, 40.0 + window::content_inset(object) as f32);
         for (phase, scale) in [
             (PinchPhase::Began, 0.0),
             (PinchPhase::Changed, 1.25),
