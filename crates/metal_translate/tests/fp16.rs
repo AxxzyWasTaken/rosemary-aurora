@@ -22,7 +22,10 @@ fn borealis_target() -> TargetProfile {
 }
 
 fn validate_spirv(words: &[u32], target: &TargetProfile) {
-    let env = format!("vulkan{}.{}", target.vulkan_version.0, target.vulkan_version.1);
+    let env = format!(
+        "vulkan{}.{}",
+        target.vulkan_version.0, target.vulkan_version.1
+    );
     let mut child = match Command::new("spirv-val")
         .args(["--target-env", &env, "-"])
         .stdin(Stdio::piped())
@@ -101,7 +104,11 @@ fn half_dot_length_normalize_reflect_and_matvec_stay_f16() {
 
     let module = rspirv::dr::load_words(&entry.words).unwrap();
     let dots = body_instructions(&module, Op::Dot);
-    assert!(dots.len() >= 7, "expected dot products for dot/length/distance/normalize/reflect/matvec, got {}", dots.len());
+    assert!(
+        dots.len() >= 7,
+        "expected dot products for dot/length/distance/normalize/reflect/matvec, got {}",
+        dots.len()
+    );
     for dot in dots {
         assert_eq!(
             scalar_width(&module, dot.result_type.unwrap()),
@@ -219,25 +226,62 @@ fn fragment_half_render_target_native_with_storage_io16_and_widened_without() {
         }
     }
 
-    // 3. Storage-only 16-bit buffer without shaderFloat16 or storageInputOutput16.
-    // Pure load -> render target return compiles without Float16 or StorageInputOutput16.
+    // 3. Storage-only 16-bit buffer without shaderFloat16 or storageInputOutput16:
+    //    single return, multi-return bare half4, single/multi-return struct with
+    //    half4 color output, and buffer half4 dot must all compile without
+    //    Float16 or StorageInputOutput16.
+    let multi_return_source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        fragment half4 shade(float4 p [[position]], constant half4 *c [[buffer(0)]]) {\n\
+            if (p.x > 0.0f) { return c[0]; }\n\
+            return c[1];\n\
+        }\0";
+    let struct_single_return = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        struct PureOut { half4 color [[color(0)]]; float depth [[depth(any)]]; };\n\
+        fragment PureOut shade(constant half4 &c [[buffer(0)]]) {\n\
+            return (PureOut){ .color = c, .depth = 0.5f };\n\
+        }\0";
+    let struct_multi_return = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        struct PureOut { half4 color [[color(0)]]; float depth [[depth(any)]]; };\n\
+        fragment PureOut shade(float4 p [[position]], constant half4 *c [[buffer(0)]]) {\n\
+            if (p.x > 0.0f) { return (PureOut){ .color = c[0], .depth = 0.25f }; }\n\
+            return (PureOut){ .color = c[1], .depth = 0.75f };\n\
+        }\0";
+    let buffer_dot_source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        kernel void dot_buf(device half *out [[buffer(0)]],\n\
+            constant half4 *a [[buffer(1)]],\n\
+            constant half4 *b [[buffer(2)]],\n\
+            uint i [[thread_position_in_grid]]) {\n\
+            out[i] = dot(a[i], b[i]);\n\
+        }\0";
     let storage_only = TargetProfile {
         shader_float16: false,
         storage_buffer16_bit_access: true,
         storage_input_output16: false,
         ..TargetProfile::vulkan_1_3()
     };
-    let library = translate_msl(single_source, &storage_only).unwrap();
-    let entry = &library.entries[0];
-    validate_spirv(&entry.words, &storage_only);
-    assert!(!entry.required.capabilities.iter().any(|c| c == "Float16"));
-    assert!(
-        !entry
-            .required
-            .capabilities
-            .iter()
-            .any(|c| c == "StorageInputOutput16")
-    );
+    for src in [
+        single_source,
+        multi_return_source,
+        struct_single_return,
+        struct_multi_return,
+        buffer_dot_source,
+    ] {
+        let library = translate_msl(src, &storage_only).unwrap();
+        let entry = &library.entries[0];
+        validate_spirv(&entry.words, &storage_only);
+        assert!(!entry.required.capabilities.iter().any(|c| c == "Float16"));
+        assert!(
+            !entry
+                .required
+                .capabilities
+                .iter()
+                .any(|c| c == "StorageInputOutput16")
+        );
+    }
 }
 
 #[test]
@@ -432,7 +476,11 @@ fn half_constants_negation_and_boundaries_preserve_ieee754_bits() {
         );
     }
     for &bits in &half_constants {
-        assert_eq!(bits & 0xffff_0000, 0, "half constant upper 16 bits must be 0");
+        assert_eq!(
+            bits & 0xffff_0000,
+            0,
+            "half constant upper 16 bits must be 0"
+        );
     }
 }
 
@@ -454,10 +502,16 @@ fn sample_compare_and_half_texture_validate_with_spirv_val() {
     validate_spirv(&entry.words, &target);
 
     let spv = rspirv::dr::load_words(&entry.words).unwrap();
-    assert_eq!(body_instructions(&spv, Op::ImageSampleDrefExplicitLod).len(), 1);
+    assert_eq!(
+        body_instructions(&spv, Op::ImageSampleDrefExplicitLod).len(),
+        1
+    );
     assert_eq!(body_instructions(&spv, Op::FMul).len(), 1);
     assert_eq!(
-        scalar_width(&spv, body_instructions(&spv, Op::FMul)[0].result_type.unwrap()),
+        scalar_width(
+            &spv,
+            body_instructions(&spv, Op::FMul)[0].result_type.unwrap()
+        ),
         Some(16)
     );
 }
@@ -473,16 +527,14 @@ fn ir_float_dot_verifies_matching_scalar_and_rejects_mismatched_width() {
         globals: Vec::new(),
         functions: vec![Function {
             name: "dot_f16".to_owned(),
-            parameters: vec![
-                Parameter {
-                    value: ValueId(0),
-                    ty: Type::Pointer {
-                        space: AddressSpace::Constant,
-                        pointee: Box::new(half4.clone()),
-                    },
-                    name: "in".to_owned(),
+            parameters: vec![Parameter {
+                value: ValueId(0),
+                ty: Type::Pointer {
+                    space: AddressSpace::Constant,
+                    pointee: Box::new(half4.clone()),
                 },
-            ],
+                name: "in".to_owned(),
+            }],
             result: result_ty.clone(),
             values: vec![
                 Type::Pointer {
@@ -510,9 +562,9 @@ fn ir_float_dot_verifies_matching_scalar_and_rejects_mismatched_width() {
                         },
                     },
                 ],
-                terminator: metal_translate::ir::Terminator::Return(Some(Operand::Value(
-                    ValueId(2),
-                ))),
+                terminator: metal_translate::ir::Terminator::Return(Some(Operand::Value(ValueId(
+                    2,
+                )))),
             }],
         }],
         entries: vec![EntryPoint {

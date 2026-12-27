@@ -84,7 +84,7 @@ pub(super) fn entry_path(root: &Path, key: &[u8; 32]) -> PathBuf {
     let mut name = [0u8; 71];
     name[..64].copy_from_slice(&hex);
     name[64..].copy_from_slice(b".shader");
-    // SAFETY: `hex32` emits ASCII hex digits and `.shader` is ASCII.
+    // `hex32` emits ASCII hex digits and `.shader` is ASCII.
     let dir = std::str::from_utf8(&hex[..2]).expect("ascii hex");
     let file = std::str::from_utf8(&name).expect("ascii filename");
     let mut path = PathBuf::with_capacity(root.as_os_str().len() + 75);
@@ -317,32 +317,35 @@ fn drain(stop: bool) {
 /// full SHA-256 payload digest on read, so a sudden power loss before page
 /// cache writeback simply causes a safe retranslation instead of stalling
 /// cold shader compilation behind hundreds of synchronous disk barriers.
+pub(super) static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn write_entry_inner(path: &Path, key: &[u8; 32], library: &TranslatedLibrary) -> Option<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     let directory = path.parent()?;
-    let temporary = directory.join(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-
     let encoded = encode(key, library);
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(directory).ok()?;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .ok()?
+    let mut created_dir = false;
+    let mut attempts = 0usize;
+    let (temporary, mut file) = loop {
+        let candidate = directory.join(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !created_dir => {
+                std::fs::create_dir_all(directory).ok()?;
+                created_dir = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 => {
+                // Skip stale `.tmp` left behind by a crashed process with a reused PID.
+                attempts += 1;
+            }
+            Err(_) => return None,
         }
-        Err(_) => return None,
     };
     if file.write_all(&encoded).is_err() {
         drop(file);

@@ -555,20 +555,15 @@ fn msl_source_and_specialized_cached_share_the_same_disk_entry() {
     flush();
 
     let mut retranslated = false;
-    let from_direct = msl_cached(
-        root,
-        source,
-        &macros,
-        &target,
-        &passes,
-        &constants,
-        || {
-            retranslated = true;
-            crate::translate_msl_specialized(source, &macros, &target, &passes, &constants)
-        },
-    )
+    let from_direct = msl_cached(root, source, &macros, &target, &passes, &constants, || {
+        retranslated = true;
+        crate::translate_msl_specialized(source, &macros, &target, &passes, &constants)
+    })
     .unwrap();
-    assert!(!retranslated, "MslSource and msl_cached must share identical cache keys");
+    assert!(
+        !retranslated,
+        "MslSource and msl_cached must share identical cache keys"
+    );
     assert_eq!(from_source, from_direct);
 }
 
@@ -724,32 +719,89 @@ fn singleflight_recovers_if_leader_panics() {
     let target = TargetProfile::vulkan_1_3();
     let passes = PassPipeline::default();
     let constants = FunctionConstantValues::new();
-    let started = Arc::new(Barrier::new(2));
+    let key = key_from_digest(
+        Frontend::Msl,
+        &msl_input_digest(SOURCE, &[]),
+        &target,
+        &passes,
+        &constants,
+    );
+    let path = entry_path(&scratch.0, &key);
+    let map_key = (path.clone(), key);
+    let leader_ready = Arc::new(Barrier::new(2));
+    let panic_now = Arc::new(Barrier::new(2));
 
     let res = std::thread::scope(|scope| {
         let root = scratch.0.as_path();
         let target = &target;
         let passes = &passes;
         let constants = &constants;
-        let started_leader = Arc::clone(&started);
+        let leader_ready_a = Arc::clone(&leader_ready);
+        let panic_now_a = Arc::clone(&panic_now);
         let leader = scope.spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = msl_cached(Some(root), SOURCE, &[], target, passes, constants, || {
-                    started_leader.wait();
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    leader_ready_a.wait();
+                    panic_now_a.wait();
                     panic!("simulated leader failure");
                 });
             }));
         });
-        started.wait();
+        leader_ready.wait();
+        let map_key_ref = &map_key;
         let follower = scope.spawn(move || {
             msl_cached(Some(root), SOURCE, &[], target, passes, constants, || {
                 crate::translate_msl_with(SOURCE, target, passes)
             })
         });
+        // Wait until the follower has cloned the leader's Arc<InFlightEntry>
+        // (strong_count >= 3: map + guard + follower), then deterministically
+        // trigger the leader's panic with no sleep heuristic.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut attached = false;
+        while std::time::Instant::now() < deadline {
+            let refs = in_flight_map()
+                .lock()
+                .unwrap()
+                .get(map_key_ref)
+                .map(Arc::strong_count)
+                .unwrap_or(0);
+            if refs >= 3 {
+                attached = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        // Always release the leader barrier before asserting so thread::scope
+        // can never hang on failure.
+        panic_now.wait();
+        assert!(attached, "follower did not attach to in-flight entry");
         leader.join().unwrap();
         follower.join().unwrap()
     });
     flush();
-    assert!(res.is_ok(), "waiter must recover and translate after leader panic");
+    assert!(
+        res.is_ok(),
+        "waiter must recover and translate after leader panic"
+    );
+}
+
+#[test]
+fn stale_temp_file_does_not_block_cache_write() {
+    let scratch = Scratch::new("stale-tmp");
+    let key = [0x91; 32];
+    let path = entry_path(&scratch.0, &key);
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    // Seed stale `.pid.N.tmp` files starting from the live counter value so
+    // the retry loop is always exercised even after other tests increment it.
+    let pid = std::process::id();
+    let base = super::store::TEMP_COUNTER.load(Ordering::Relaxed);
+    for offset in 0..8 {
+        let _ = std::fs::write(dir.join(format!(".{pid}.{}.tmp", base + offset)), b"stale");
+    }
+    let expected = library();
+    queue_entry(path.clone(), key, &expected);
+    flush();
+    assert_eq!(read_entry(&path, &key), Some(expected));
 }

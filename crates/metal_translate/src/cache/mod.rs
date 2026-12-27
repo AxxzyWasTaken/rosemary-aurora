@@ -360,8 +360,15 @@ fn cached_in(
 
 /// Coalesces concurrent cold misses for the same `(path, key)` so parallel
 /// shader compilation workers do not duplicate work for the same shader.
+enum InFlightState {
+    Pending,
+    Finished(Result<Arc<TranslatedLibrary>, TranslateError>),
+    /// Leader unwound before publishing a result; waiters retry independently.
+    Abandoned,
+}
+
 struct InFlightEntry {
-    state: Mutex<Option<Result<Arc<TranslatedLibrary>, TranslateError>>>,
+    state: Mutex<InFlightState>,
     done: Condvar,
 }
 
@@ -382,18 +389,21 @@ struct InFlightGuard {
 
 impl InFlightGuard {
     fn finish(mut self, result: Result<Arc<TranslatedLibrary>, TranslateError>) {
-        {
-            let mut slot = self
-                .entry
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some(result);
-        }
+        // Remove from map first so future callers see the pending/disk entry
+        // directly, then publish under `entry.state` and wake waiters. Never
+        // nest `in_flight_map` and `entry.state`.
         in_flight_map()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.map_key);
+        {
+            let mut state = self
+                .entry
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *state = InFlightState::Finished(result);
+        }
         self.completed = true;
         self.entry.done.notify_all();
     }
@@ -406,8 +416,16 @@ impl Drop for InFlightGuard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.map_key);
-            // Leave `state` as `None` so waiters see the leader panicked and
-            // can retry independently instead of hanging forever.
+            // Publish `Abandoned` under `entry.state` so no waiter can miss
+            // the notification between checking state and entering `wait()`.
+            {
+                let mut state = self
+                    .entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *state = InFlightState::Abandoned;
+            }
             self.entry.done.notify_all();
         }
     }
@@ -446,10 +464,10 @@ fn cached_digest_in(
             if let Some(existing) = map.get(&map_key) {
                 Err(Arc::clone(existing))
             } else {
-                // Re-check pending/disk under no contention before claiming leadership
-                // in case the previous leader just finished and removed itself.
+                // Claim leadership; pending/disk are rechecked below once the
+                // map lock is released.
                 let entry = Arc::new(InFlightEntry {
-                    state: Mutex::new(None),
+                    state: Mutex::new(InFlightState::Pending),
                     done: Condvar::new(),
                 });
                 map.insert(map_key.clone(), Arc::clone(&entry));
@@ -459,30 +477,32 @@ fn cached_digest_in(
 
         match leader_or_waiter {
             Err(existing) => {
-                let mut slot = existing
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while slot.is_none() {
-                    let still_active = in_flight_map()
+                // Clone only the lightweight Arc/Error while holding the state
+                // mutex, then deep-clone the library outside the lock.
+                let outcome = {
+                    let mut state = existing
+                        .state
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&map_key)
-                        .is_some_and(|e| Arc::ptr_eq(e, &existing));
-                    if !still_active {
-                        break;
-                    }
-                    slot = existing
-                        .done
-                        .wait(slot)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-                match slot.as_ref() {
+                    while matches!(*state, InFlightState::Pending) {
+                        state = existing
+                            .done
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    match &*state {
+                        InFlightState::Finished(Ok(library)) => Some(Ok(Arc::clone(library))),
+                        InFlightState::Finished(Err(error)) => Some(Err(error.clone())),
+                        InFlightState::Abandoned => None,
+                        InFlightState::Pending => unreachable!(),
+                    }
+                };
+                match outcome {
                     Some(Ok(library)) => {
                         HITS.fetch_add(1, Ordering::Relaxed);
-                        return Ok((**library).clone());
+                        return Ok((*library).clone());
                     }
-                    Some(Err(error)) => return Err(error.clone()),
+                    Some(Err(error)) => return Err(error),
                     // Leader panicked before publishing a result; retry.
                     None => continue,
                 }
@@ -532,7 +552,13 @@ fn key(
     passes: &PassPipeline,
     constants: &FunctionConstantValues,
 ) -> [u8; 32] {
-    key_from_digest(frontend, &raw_input_digest(bytes), target, passes, constants)
+    key_from_digest(
+        frontend,
+        &raw_input_digest(bytes),
+        target,
+        passes,
+        constants,
+    )
 }
 
 /// The key naming this input, this target, the IR passes the translation

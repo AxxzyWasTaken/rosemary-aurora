@@ -397,8 +397,11 @@ fn emit_entry(
         .get(entry.function)
         .ok_or_else(|| emission("entry point refers to a missing function"))?;
     let mut function = function.clone();
-    if !target.shader_float16 && entry.stage == Stage::Fragment {
-        widen_half_struct_render_targets(&mut function, entry);
+    if !target.shader_float16 {
+        widen_half_dots(&mut function);
+        if entry.stage == Stage::Fragment {
+            widen_half_render_targets(&mut function, entry);
+        }
     }
     let mut function = single_exit(function);
     // Each restructuring pass can expose work for the others: separating a
@@ -604,12 +607,122 @@ fn widen_half_float(ty: &Type) -> Type {
 }
 
 /// When a target lacks `shaderFloat16` yet has a 16-bit buffer (so `widen::widen`
-/// left the module intact), a fragment shader returning a struct with a `half`
-/// render target field would otherwise build `Struct { half4 }` via
-/// `OpCompositeInsert`, which requires `Capability::Float16`. Widen those
-/// single-use return-struct chains to `float` using `ConvertOp::FloatResize`
-/// (which `SPV_KHR_16bit_storage` permits without `Float16`).
-fn widen_half_struct_render_targets(function: &mut Function, entry: &EntryPoint) {
+/// left the module intact), a `FloatDot` on `half` vectors would otherwise emit
+/// `OpDot` at 16-bit and fail capability checking. Widen each `half` `FloatDot`
+/// to `float` via `ConvertOp::FloatResize`, matching the legacy single-precision
+/// dot lowering while preserving native 16-bit dot on `shaderFloat16` targets.
+fn widen_half_dots(function: &mut Function) {
+    let has_half_dot = function.blocks.iter().any(|block| {
+        block.instructions.iter().any(|inst| {
+            matches!(inst.kind, InstructionKind::FloatDot { .. })
+                && inst
+                    .result
+                    .and_then(|v| function.values.get(v.0 as usize))
+                    .is_some_and(is_half_float)
+        })
+    });
+    if !has_half_dot {
+        return;
+    }
+
+    let values = &mut function.values;
+    for block in &mut function.blocks {
+        let old = std::mem::take(&mut block.instructions);
+        let mut rebuilt = Vec::with_capacity(old.len());
+        for inst in old {
+            let Some(res) = inst.result else {
+                rebuilt.push(inst);
+                continue;
+            };
+            if let InstructionKind::FloatDot { lhs, rhs } = &inst.kind
+                && is_half_float(&values[res.0 as usize])
+            {
+                let lhs_ty = match lhs {
+                    Operand::Value(v) => values.get(v.0 as usize).cloned(),
+                    Operand::Composite { ty, .. } | Operand::Undef(ty) => Some(ty.clone()),
+                    _ => None,
+                };
+                let Some(vec_ty) = lhs_ty.filter(is_half_float) else {
+                    rebuilt.push(inst);
+                    continue;
+                };
+                let wide_vec_ty = widen_half_float(&vec_ty);
+                let wide_lhs = ValueId(values.len() as u32);
+                values.push(wide_vec_ty.clone());
+                let wide_rhs = ValueId(values.len() as u32);
+                values.push(wide_vec_ty);
+                let wide_dot = ValueId(values.len() as u32);
+                values.push(Type::Float { bits: 32 });
+
+                rebuilt.push(crate::ir::Instruction {
+                    result: Some(wide_lhs),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::FloatResize,
+                        value: lhs.clone(),
+                    },
+                });
+                rebuilt.push(crate::ir::Instruction {
+                    result: Some(wide_rhs),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::FloatResize,
+                        value: rhs.clone(),
+                    },
+                });
+                rebuilt.push(crate::ir::Instruction {
+                    result: Some(wide_dot),
+                    kind: InstructionKind::FloatDot {
+                        lhs: Operand::Value(wide_lhs),
+                        rhs: Operand::Value(wide_rhs),
+                    },
+                });
+                rebuilt.push(crate::ir::Instruction {
+                    result: Some(res),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::FloatResize,
+                        value: Operand::Value(wide_dot),
+                    },
+                });
+                continue;
+            }
+            rebuilt.push(inst);
+        }
+        block.instructions = rebuilt;
+    }
+}
+
+/// When a target lacks `shaderFloat16` yet has a 16-bit buffer (so `widen::widen`
+/// left the module intact), a fragment shader returning `half` render target
+/// outputs would otherwise build a `half` exit phi (in `single_exit`) or a
+/// `Struct { half4 }` via `OpCompositeInsert`, both of which require
+/// `Capability::Float16`. Widen render target returns to `float` using
+/// `ConvertOp::FloatResize` (which `SPV_KHR_16bit_storage` permits without
+/// `Float16`).
+fn widen_half_render_targets(function: &mut Function, entry: &EntryPoint) {
+    if is_half_float(&function.result)
+        && entry.outputs.len() == 1
+        && entry.outputs[0].field.is_none()
+        && matches!(entry.outputs[0].binding, StageBinding::RenderTarget { .. })
+    {
+        let wide_result = widen_half_float(&function.result);
+        function.result = wide_result.clone();
+        let values = &mut function.values;
+        for block in &mut function.blocks {
+            if let Terminator::Return(Some(ret_op)) = &mut block.terminator {
+                let wide_val = ValueId(values.len() as u32);
+                values.push(wide_result.clone());
+                block.instructions.push(crate::ir::Instruction {
+                    result: Some(wide_val),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::FloatResize,
+                        value: ret_op.clone(),
+                    },
+                });
+                *ret_op = Operand::Value(wide_val);
+            }
+        }
+        return;
+    }
+
     let Type::Struct(ref structure) = function.result else {
         return;
     };

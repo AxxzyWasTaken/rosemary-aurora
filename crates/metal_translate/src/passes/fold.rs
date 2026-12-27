@@ -254,10 +254,7 @@ fn fold_with_defs(
         } => {
             let first_lanes = operand_vector_lanes(first, values)?;
             if operand_type_from_values(first, values).as_ref() == Some(ty)
-                && lanes
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &lane)| lane == i as u32)
+                && lanes.iter().enumerate().all(|(i, &lane)| lane == i as u32)
             {
                 return Some(first.clone());
             }
@@ -796,7 +793,9 @@ fn convert_to_float(op: ConvertOp, value: &Operand, to_bits: u8) -> Option<Opera
             if (raw & 0x7fff) > 0x7c00 {
                 return None;
             }
-            Some(float_op(u64::from(half::f16::from_bits(raw).to_f32().to_bits())))
+            Some(float_op(u64::from(
+                half::f16::from_bits(raw).to_f32().to_bits(),
+            )))
         }
         (
             ConvertOp::FloatResize,
@@ -813,7 +812,7 @@ fn convert_to_float(op: ConvertOp, value: &Operand, to_bits: u8) -> Option<Opera
                 half::f16::from_f32(f32::from_bits(raw)).to_bits(),
             )))
         }
-        (ConvertOp::UnsignedToFloat | ConvertOp::SignedToFloat, Operand::Bool(flag)) => {
+        (ConvertOp::UnsignedToFloat, Operand::Bool(flag)) => {
             let bits = match (flag, to_bits) {
                 (false, _) => 0,
                 (true, 16) => u64::from(half::f16::from_f32(1.0).to_bits()),

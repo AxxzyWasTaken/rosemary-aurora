@@ -361,23 +361,26 @@ fn promote_locals_eliminates_scalar_and_vector_allocas_across_diamonds_and_loops
                 },
             ],
             values: vec![
-                dev_f32_ptr,                // 0: out
-                Type::u32(),                // 1: n
-                f32_ptr,                    // 2: &acc
+                dev_f32_ptr,                   // 0: out
+                Type::u32(),                   // 1: n
+                f32_ptr,                       // 2: &acc
                 u32_ptr(AddressSpace::Thread), // 3: &i
-                Type::u32(),                // 4: load i
-                Type::Bool,                 // 5: i < n
-                f32_ty.clone(),             // 6: load acc
-                f32_ty.clone(),             // 7: acc + 1.0
-                Type::u32(),                // 8: load i
-                Type::u32(),                // 9: i + 1
-                f32_ty.clone(),             // 10: final load acc
+                Type::u32(),                   // 4: load i
+                Type::Bool,                    // 5: i < n
+                f32_ty.clone(),                // 6: load acc
+                f32_ty.clone(),                // 7: acc + 1.0
+                Type::u32(),                   // 8: load i
+                Type::u32(),                   // 9: i + 1
+                f32_ty.clone(),                // 10: final load acc
             ],
             blocks: vec![
                 block(
                     0,
                     vec![
-                        instruction(Some(2), InstructionKind::LocalVariable { ty: f32_ty.clone() }),
+                        instruction(
+                            Some(2),
+                            InstructionKind::LocalVariable { ty: f32_ty.clone() },
+                        ),
                         instruction(Some(3), InstructionKind::LocalVariable { ty: Type::u32() }),
                         instruction(
                             None,

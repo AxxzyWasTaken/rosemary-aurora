@@ -263,9 +263,7 @@ impl Emitter {
                         Some(lod) => self
                             .builder
                             .image_query_size_lod(size_type, result_id, image, lod),
-                        None => self
-                            .builder
-                            .image_query_size(size_type, result_id, image),
+                        None => self.builder.image_query_size(size_type, result_id, image),
                     }
                     .map_err(build_error)?;
                 } else {

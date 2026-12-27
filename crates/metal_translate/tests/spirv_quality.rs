@@ -18,7 +18,10 @@ fn borealis_target() -> TargetProfile {
 }
 
 fn validate_spirv(words: &[u32], target: &TargetProfile) {
-    let env = format!("vulkan{}.{}", target.vulkan_version.0, target.vulkan_version.1);
+    let env = format!(
+        "vulkan{}.{}",
+        target.vulkan_version.0, target.vulkan_version.1
+    );
     let mut child = match Command::new("spirv-val")
         .args(["--target-env", &env, "-"])
         .stdin(Stdio::piped())

@@ -323,38 +323,45 @@ pub(super) fn run(function: &mut Function) -> bool {
         incomings: Vec<(BlockId, Operand)>,
     }
     let mut block_phis: Vec<Vec<PendingPhi>> = (0..block_count).map(|_| Vec::new()).collect();
+    // Generation-stamped scratch arrays reused across locals so phi placement
+    // avoids O(locals * blocks) allocations on large inlined shaders.
+    let mut live_in_stamp = vec![0u32; block_count];
+    let mut has_phi_stamp = vec![0u32; block_count];
+    let mut queued_stamp = vec![0u32; block_count];
+    let mut live_worklist: Vec<usize> = Vec::new();
+    let mut worklist: Vec<usize> = Vec::new();
 
-    for &local_id in &needs_phi_placement {
+    for (gen_idx, &local_id) in needs_phi_placement.iter().enumerate() {
+        let stamp = (gen_idx as u32) + 1;
         let info = &promoted[local_id];
 
         // Backward liveness: a block needs a phi only if this local is live-in.
-        let mut live_in = vec![false; block_count];
-        let mut live_worklist: Vec<usize> = info.use_before_def.iter().copied().collect();
-        for &b in &live_worklist {
-            live_in[b] = true;
+        live_worklist.clear();
+        for &b in &info.use_before_def {
+            live_in_stamp[b] = stamp;
+            live_worklist.push(b);
         }
         while let Some(b_idx) = live_worklist.pop() {
             let b_id = function.blocks[b_idx].id;
             for &pred in &reach_preds[&b_id] {
                 let p_idx = block_index[&pred];
-                if !info.def_blocks.contains(&p_idx) && !live_in[p_idx] {
-                    live_in[p_idx] = true;
+                if !info.def_blocks.contains(&p_idx) && live_in_stamp[p_idx] != stamp {
+                    live_in_stamp[p_idx] = stamp;
                     live_worklist.push(p_idx);
                 }
             }
         }
 
         // Iterated dominance frontier worklist.
-        let mut has_phi = vec![false; block_count];
-        let mut ever_queued = vec![false; block_count];
-        let mut worklist: Vec<usize> = info.def_blocks.iter().copied().collect();
-        for &b in &worklist {
-            ever_queued[b] = true;
+        worklist.clear();
+        for &b in &info.def_blocks {
+            queued_stamp[b] = stamp;
+            worklist.push(b);
         }
         while let Some(b_idx) = worklist.pop() {
             for &y_idx in &df[b_idx] {
-                if live_in[y_idx] && !has_phi[y_idx] {
-                    has_phi[y_idx] = true;
+                if live_in_stamp[y_idx] == stamp && has_phi_stamp[y_idx] != stamp {
+                    has_phi_stamp[y_idx] = stamp;
                     let phi_val = ValueId(function.values.len() as u32);
                     function.values.push(info.ty.clone());
                     block_phis[y_idx].push(PendingPhi {
@@ -362,8 +369,8 @@ pub(super) fn run(function: &mut Function) -> bool {
                         value: phi_val,
                         incomings: Vec::with_capacity(all_preds[y_idx].len()),
                     });
-                    if !ever_queued[y_idx] {
-                        ever_queued[y_idx] = true;
+                    if queued_stamp[y_idx] != stamp {
+                        queued_stamp[y_idx] = stamp;
                         worklist.push(y_idx);
                     }
                 }

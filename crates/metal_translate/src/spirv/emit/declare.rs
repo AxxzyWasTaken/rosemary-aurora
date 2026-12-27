@@ -479,8 +479,7 @@ impl Emitter {
                 for operand in instruction_operands(&instruction.kind) {
                     if let Operand::Value(v) = operand {
                         uses[v.0 as usize] = uses[v.0 as usize].saturating_add(1);
-                        if self.parameter_pointers.contains_key(v)
-                            && base_pointer_only != Some(*v)
+                        if self.parameter_pointers.contains_key(v) && base_pointer_only != Some(*v)
                         {
                             direct_buffer_params.insert(*v);
                         }
@@ -642,7 +641,13 @@ impl Emitter {
             if matches!(parameter.ty, Type::Texture(_) | Type::Sampler) {
                 let handle = self.type_id(&parameter.ty)?;
                 self.builder
-                    .load(handle, Some(values[parameter.value.0 as usize]), variable, None, [])
+                    .load(
+                        handle,
+                        Some(values[parameter.value.0 as usize]),
+                        variable,
+                        None,
+                        [],
+                    )
                     .map_err(build_error)?;
                 continue;
             }

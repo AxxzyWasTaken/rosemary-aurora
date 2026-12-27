@@ -21,7 +21,10 @@ fn borealis_target() -> TargetProfile {
 }
 
 fn validate_spirv(words: &[u32], target: &TargetProfile) {
-    let env = format!("vulkan{}.{}", target.vulkan_version.0, target.vulkan_version.1);
+    let env = format!(
+        "vulkan{}.{}",
+        target.vulkan_version.0, target.vulkan_version.1
+    );
     let mut child = match Command::new("spirv-val")
         .args(["--target-env", &env, "-"])
         .stdin(Stdio::piped())
@@ -100,14 +103,9 @@ fn msl_locals_and_loops_promote_to_ssa_and_fold_dead_function_constant_branches(
     let target = borealis_target();
     let mut constants = FunctionConstantValues::new();
     constants.set_index(0, MTL_DATA_TYPE_BOOL, &[1]).unwrap();
-    let library = translate_msl_specialized(
-        source,
-        &[],
-        &target,
-        &PassPipeline::default(),
-        &constants,
-    )
-    .unwrap();
+    let library =
+        translate_msl_specialized(source, &[], &target, &PassPipeline::default(), &constants)
+            .unwrap();
     let entry = &library.entries[0];
     validate_spirv(&entry.words, &target);
 
@@ -206,18 +204,36 @@ fn simdgroup_barrier_emits_subgroup_execution_and_memory_scope() {
     assert_eq!(barriers.len(), 3);
 
     // 1. simdgroup_barrier(mem_threadgroup) -> Subgroup execution, Subgroup memory, WorkgroupMemory|AcqRel.
-    assert_eq!(constant_u32(&spv, &barriers[0].operands[0]), Scope::Subgroup as u32);
-    assert_eq!(constant_u32(&spv, &barriers[0].operands[1]), Scope::Subgroup as u32);
+    assert_eq!(
+        constant_u32(&spv, &barriers[0].operands[0]),
+        Scope::Subgroup as u32
+    );
+    assert_eq!(
+        constant_u32(&spv, &barriers[0].operands[1]),
+        Scope::Subgroup as u32
+    );
     assert_ne!(constant_u32(&spv, &barriers[0].operands[2]), 0);
 
     // 2. simdgroup_barrier(mem_none) -> Subgroup execution, Subgroup memory, 0 semantics.
-    assert_eq!(constant_u32(&spv, &barriers[1].operands[0]), Scope::Subgroup as u32);
-    assert_eq!(constant_u32(&spv, &barriers[1].operands[1]), Scope::Subgroup as u32);
+    assert_eq!(
+        constant_u32(&spv, &barriers[1].operands[0]),
+        Scope::Subgroup as u32
+    );
+    assert_eq!(
+        constant_u32(&spv, &barriers[1].operands[1]),
+        Scope::Subgroup as u32
+    );
     assert_eq!(constant_u32(&spv, &barriers[1].operands[2]), 0);
 
     // 3. threadgroup_barrier(mem_threadgroup) -> Workgroup execution, Workgroup memory.
-    assert_eq!(constant_u32(&spv, &barriers[2].operands[0]), Scope::Workgroup as u32);
-    assert_eq!(constant_u32(&spv, &barriers[2].operands[1]), Scope::Workgroup as u32);
+    assert_eq!(
+        constant_u32(&spv, &barriers[2].operands[0]),
+        Scope::Workgroup as u32
+    );
+    assert_eq!(
+        constant_u32(&spv, &barriers[2].operands[1]),
+        Scope::Workgroup as u32
+    );
     assert_ne!(constant_u32(&spv, &barriers[2].operands[2]), 0);
 }
 
@@ -239,10 +255,127 @@ fn fma_is_not_blocked_by_no_contraction_decorations() {
     let spv = rspirv::dr::load_words(&entry.words).unwrap();
     let has_no_contraction = spv.annotations.iter().any(|inst| {
         inst.class.opcode == Op::Decorate
-            && inst.operands.get(1) == Some(&rspirv::dr::Operand::Decoration(Decoration::NoContraction))
+            && inst.operands.get(1)
+                == Some(&rspirv::dr::Operand::Decoration(Decoration::NoContraction))
     });
     assert!(
         !has_no_contraction,
         "fast-math MSL shaders should not emit NoContraction blocking AGX3 ffma fusion"
     );
+}
+
+#[test]
+fn promote_locals_survives_complex_nested_cfg_restructuring_and_validates() {
+    // Contrasting stress test: nested loops and shared continue/selection
+    // paths with short-circuit `&&`/`||`, `break`, `continue`, and multi-return
+    // control flow — comparing default pipeline (with promote-locals) against
+    // `-promote-locals` and validating every emitted module with `spirv-val`.
+    let cases = [
+        "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        fragment float4 nested_loops(constant float4 *data [[buffer(0)]],\n\
+            constant uint &count [[buffer(1)]]) {\n\
+            float4 acc = float4(0.0f);\n\
+            uint hits = 0u;\n\
+            for (uint i = 0u; i < count; ++i) {\n\
+                float4 v = data[i];\n\
+                if (v.x > 0.0f && (v.y < 1.0f || v.z > 2.0f)) {\n\
+                    hits = hits + 1u;\n\
+                    for (uint j = 0u; j < 4u; ++j) {\n\
+                        if (j == 1u && v.w < 0.0f) { continue; }\n\
+                        acc = acc + v * float(j + 1u);\n\
+                        if (acc.x > 10.0f || hits > 3u) { break; }\n\
+                    }\n\
+                } else {\n\
+                    acc = acc - v;\n\
+                    if (acc.y < -5.0f) { break; }\n\
+                }\n\
+            }\n\
+            if (acc.z > 50.0f) { return acc; }\n\
+            return acc + float4(float(hits));\n\
+        }\0",
+        "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        kernel void shared_continue(device float *output [[buffer(0)]],\n\
+            uint index [[thread_position_in_grid]]) {\n\
+            float t = output[index];\n\
+            int i = 0;\n\
+            int mode = 0;\n\
+            int misses = 0;\n\
+            float result = 0.0f;\n\
+            while (true) {\n\
+                if (!(i < 16 && t < 100.0f)) { break; }\n\
+                if (t > 70.0f) { result = 0.0f; break; }\n\
+                if (mode == 0) {\n\
+                    if (output[i] > 0.0f) {\n\
+                        t -= 1.0f;\n\
+                        i += 1;\n\
+                        mode = -1;\n\
+                        continue;\n\
+                    } else {\n\
+                        t += 4.0f;\n\
+                    }\n\
+                    mode = 0;\n\
+                } else {\n\
+                    float density = output[i + 1];\n\
+                    if (density <= 0.0f) {\n\
+                        misses += 1;\n\
+                        mode = misses < 10 ? -1 : 0;\n\
+                    } else {\n\
+                        result += density;\n\
+                        if (result > 1.0f) { break; }\n\
+                        mode = -1;\n\
+                    }\n\
+                    t += 1.0f;\n\
+                }\n\
+                i += 1;\n\
+            }\n\
+            output[index] = result + t;\n\
+        }\0",
+        "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        uint helper_early_return(uint stop, constant float4 *data) {\n\
+            uint acc = 0u;\n\
+            if (stop > 6u) { return 17u; }\n\
+            for (uint i = 0u; i < 4u; ++i) {\n\
+                float4 v = data[i];\n\
+                if (v.x > 0.0f && (v.y > 0.0f || i == stop)) {\n\
+                    return acc + 100u + i;\n\
+                }\n\
+                acc = acc + 3u;\n\
+            }\n\
+            return acc + 4u;\n\
+        }\n\
+        kernel void probe_helper(device uint *output [[buffer(0)]],\n\
+            constant float4 *data [[buffer(1)]],\n\
+            uint index [[thread_position_in_grid]]) {\n\
+            if (index >= 8u) { return; }\n\
+            output[index] = helper_early_return(index, data);\n\
+        }\0",
+    ];
+
+    let target = borealis_target();
+    let default_pipe = PassPipeline::default();
+    let without_promote = PassPipeline::parse("-promote-locals").unwrap();
+
+    for source in cases {
+        let with_ssa = metal_translate::translate_msl_with(source, &target, &default_pipe).unwrap();
+        let without_ssa =
+            metal_translate::translate_msl_with(source, &target, &without_promote).unwrap();
+
+        validate_spirv(&with_ssa.entries[0].words, &target);
+        validate_spirv(&without_ssa.entries[0].words, &target);
+
+        let spv_with = rspirv::dr::load_words(&with_ssa.entries[0].words).unwrap();
+        let spv_without = rspirv::dr::load_words(&without_ssa.entries[0].words).unwrap();
+        assert_eq!(
+            count_function_variables(&spv_with),
+            0,
+            "all scalar/vector locals in nested CFG should promote cleanly"
+        );
+        assert!(
+            count_function_variables(&spv_without) > 0,
+            "baseline without promote-locals should have function-scope locals"
+        );
+    }
 }

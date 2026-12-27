@@ -3,8 +3,7 @@ use super::*;
 const HEADER_LEN: usize = MAGIC.len() + 32 + 32 + 8 + 32;
 
 fn cache_version_digest() -> &'static [u8; 32] {
-    static DIGEST: LazyLock<[u8; 32]> =
-        LazyLock::new(|| sha256::digest(CACHE_VERSION.as_bytes()));
+    static DIGEST: LazyLock<[u8; 32]> = LazyLock::new(|| sha256::digest(CACHE_VERSION.as_bytes()));
     &DIGEST
 }
 

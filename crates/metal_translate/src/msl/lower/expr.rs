@@ -740,13 +740,11 @@ impl Lowerer<'_, '_> {
         if from == to {
             return op;
         }
-        if let Some(number) = constant_number(&op)
-            .filter(|number| {
-                lanes == 1
-                    && !(matches!(to, Scalar::Int { .. })
-                        && matches!(number, Number::Float(value) if !value.is_finite()))
-            })
-        {
+        if let Some(number) = constant_number(&op).filter(|number| {
+            lanes == 1
+                && !(matches!(to, Scalar::Int { .. })
+                    && matches!(number, Number::Float(value) if !value.is_finite()))
+        }) {
             return number_operand(to, number);
         }
         let result = if lanes == 1 {

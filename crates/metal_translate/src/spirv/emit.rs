@@ -498,8 +498,14 @@ impl Emitter {
         let ty = self.type_id(&function.values[result.0 as usize])?;
         let lhs = self.operand(lhs, values)?;
         let rhs = self.operand(rhs, values)?;
-        emit(&mut self.builder, ty, Some(values[result.0 as usize]), lhs, rhs)
-            .map_err(build_error)?;
+        emit(
+            &mut self.builder,
+            ty,
+            Some(values[result.0 as usize]),
+            lhs,
+            rhs,
+        )
+        .map_err(build_error)?;
         Ok(())
     }
 
