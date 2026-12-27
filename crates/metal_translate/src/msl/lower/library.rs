@@ -382,31 +382,25 @@ impl Lowerer<'_, '_> {
             ("transpose", [m]) => self.transpose(m.clone(), line),
             ("dot", [a, b]) => {
                 let ty = self.float_common(&[a, b], line)?;
-                let Ty::Vector(scalar, lanes) = ty else {
+                let Ty::Vector(scalar, _) = ty else {
                     // dot of scalars is their product.
                     let a = self.convert(a.clone(), &ty, line)?;
                     let b = self.convert(b.clone(), &ty, line)?;
                     return self.arithmetic("*", a, b, line);
                 };
-                // The IR's dot is single precision.
-                let wide = Ty::Vector(Scalar::FLOAT, lanes);
-                let a = self.convert(a.clone(), &wide, line)?;
-                let b = self.convert(b.clone(), &wide, line)?;
+                let a = self.convert(a.clone(), &ty, line)?;
+                let b = self.convert(b.clone(), &ty, line)?;
                 let op = self.emit(
-                    Type::Float { bits: 32 },
+                    scalar_ir(scalar),
                     InstructionKind::FloatDot {
                         lhs: a.op,
                         rhs: b.op,
                     },
                 );
-                self.convert(
-                    Value {
-                        op,
-                        ty: Ty::Scalar(Scalar::FLOAT),
-                    },
-                    &Ty::Scalar(scalar),
-                    line,
-                )
+                Ok(Value {
+                    op,
+                    ty: Ty::Scalar(scalar),
+                })
             }
             ("length", [v]) => {
                 let v = self.floating(v.clone(), line)?;

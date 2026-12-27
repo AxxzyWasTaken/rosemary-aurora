@@ -98,6 +98,19 @@ impl Emitter {
     }
 
     pub(super) fn constant(&mut self, ty: &Type, value: u64) -> Result<u32, TranslateError> {
+        let value = match ty {
+            Type::Int { bits, signed } if *bits < 64 => {
+                if *signed {
+                    let shift = 64 - u32::from(*bits);
+                    (((value << shift) as i64) >> shift) as u64
+                } else {
+                    value & ((1u64 << bits) - 1)
+                }
+            }
+            Type::Float { bits: 16 } => value & 0xffff,
+            Type::Float { bits: 32 } => value & 0xffff_ffff,
+            _ => value,
+        };
         let key = (ty.clone(), value);
         if let Some(id) = self.constants.get(&key) {
             return Ok(*id);
@@ -107,7 +120,9 @@ impl Emitter {
             Type::Int { bits: 1..=32, .. } | Type::Float { bits: 16 | 32 } => {
                 self.builder.constant_bit32(ty_id, value as u32)
             }
-            Type::Int { bits: 33..=64, .. } => self.builder.constant_bit64(ty_id, value),
+            Type::Int { bits: 33..=64, .. } | Type::Float { bits: 64 } => {
+                self.builder.constant_bit64(ty_id, value)
+            }
             _ => return Err(emission("unsupported SPIR-V constant type")),
         };
         self.constants.insert(key, id);

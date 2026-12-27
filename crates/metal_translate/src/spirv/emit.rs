@@ -11,6 +11,15 @@ use std::collections::HashSet;
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct StageOutputVar {
+    pub(super) variable: u32,
+    /// When a `half` render target output must be declared as `float` because
+    /// the target lacks `StorageInputOutput16`, the widened SPIR-V type id to
+    /// convert into before storing.
+    pub(super) widen_to: Option<u32>,
+}
+
 pub(super) struct Emitter {
     pub(super) target: TargetProfile,
     pub(super) variable_pointers_storage_buffer: bool,
@@ -53,7 +62,7 @@ pub(super) struct Emitter {
     pub(super) signed_inputs: HashMap<ValueId, u32>,
     /// Output variables in the order of the entry point's output list; each
     /// receives one component of the returned value.
-    pub(super) stage_outputs: Vec<u32>,
+    pub(super) stage_outputs: Vec<StageOutputVar>,
     /// The Metal result type of the entry function, needed to decompose a
     /// returned structure into stage outputs.
     pub(super) return_type: Option<Type>,
@@ -530,8 +539,8 @@ impl Emitter {
                 if self.stage_outputs.is_empty() {
                     return self.builder.ret_value(value).map_err(build_error);
                 }
-                for (position, variable) in self.stage_outputs.clone().into_iter().enumerate() {
-                    let component = match &operand_type {
+                for (position, output) in self.stage_outputs.clone().into_iter().enumerate() {
+                    let mut component = match &operand_type {
                         Some(Type::Struct(structure)) => {
                             let field = structure.fields.get(position).ok_or_else(|| {
                                 emission("stage output has no matching returned field")
@@ -543,8 +552,14 @@ impl Emitter {
                         }
                         _ => value,
                     };
+                    if let Some(wide_ty) = output.widen_to {
+                        component = self
+                            .builder
+                            .f_convert(wide_ty, None, component)
+                            .map_err(build_error)?;
+                    }
                     self.builder
-                        .store(variable, component, None, [])
+                        .store(output.variable, component, None, [])
                         .map_err(build_error)?;
                 }
                 self.builder.ret().map_err(build_error)

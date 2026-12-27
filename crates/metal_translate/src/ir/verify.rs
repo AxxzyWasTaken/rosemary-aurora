@@ -658,8 +658,12 @@ fn arithmetic_is_well_typed(
         }
         InstructionKind::FloatDot { lhs, rhs } => {
             operand_type(function, lhs) == operand_type(function, rhs)
-                && matches!(operand_type(function, lhs), Some(Type::Vector { element, .. }) if matches!(element.as_ref(), Type::Float { .. }))
-                && result == Some(Type::Float { bits: 32 })
+                && matches!(
+                    operand_type(function, lhs),
+                    Some(Type::Vector { element, .. })
+                        if matches!(element.as_ref(), Type::Float { .. })
+                            && result.as_ref() == Some(element.as_ref())
+                )
         }
         InstructionKind::FloatRefract {
             incident,

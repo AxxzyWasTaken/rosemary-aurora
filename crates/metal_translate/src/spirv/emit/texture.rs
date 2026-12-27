@@ -140,43 +140,43 @@ impl Emitter {
                             )
                             .map_err(build_error)?;
                     }
-                    return Ok(());
-                }
-                match gather {
-                    Some(component) => {
-                        let component = self.constant(&Type::u32(), u64::from(*component))?;
-                        self.builder
-                            .image_gather(
-                                ty,
-                                result_id,
-                                sampled,
-                                coordinate,
-                                component,
-                                Some(mask),
-                                extra,
-                            )
-                            .map_err(build_error)?;
-                    }
-                    // An implicit level of detail needs the fragment stage's
-                    // derivatives; AIR requests an explicit level otherwise.
-                    None if lod.is_some() || gradient.is_some() => {
-                        self.builder
-                            .image_sample_explicit_lod(
-                                ty, result_id, sampled, coordinate, mask, extra,
-                            )
-                            .map_err(build_error)?;
-                    }
-                    None => {
-                        self.builder
-                            .image_sample_implicit_lod(
-                                ty,
-                                result_id,
-                                sampled,
-                                coordinate,
-                                Some(mask),
-                                extra,
-                            )
-                            .map_err(build_error)?;
+                } else {
+                    match gather {
+                        Some(component) => {
+                            let component = self.constant(&Type::u32(), u64::from(*component))?;
+                            self.builder
+                                .image_gather(
+                                    ty,
+                                    result_id,
+                                    sampled,
+                                    coordinate,
+                                    component,
+                                    Some(mask),
+                                    extra,
+                                )
+                                .map_err(build_error)?;
+                        }
+                        // An implicit level of detail needs the fragment stage's
+                        // derivatives; AIR requests an explicit level otherwise.
+                        None if lod.is_some() || gradient.is_some() => {
+                            self.builder
+                                .image_sample_explicit_lod(
+                                    ty, result_id, sampled, coordinate, mask, extra,
+                                )
+                                .map_err(build_error)?;
+                        }
+                        None => {
+                            self.builder
+                                .image_sample_implicit_lod(
+                                    ty,
+                                    result_id,
+                                    sampled,
+                                    coordinate,
+                                    Some(mask),
+                                    extra,
+                                )
+                                .map_err(build_error)?;
+                        }
                     }
                 }
                 self.narrow_texels(narrowed, result_id)?;

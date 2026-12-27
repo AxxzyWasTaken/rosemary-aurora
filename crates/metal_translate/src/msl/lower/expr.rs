@@ -740,7 +740,13 @@ impl Lowerer<'_, '_> {
         if from == to {
             return op;
         }
-        if let Some(number) = constant_number(&op).filter(|_| lanes == 1) {
+        if let Some(number) = constant_number(&op)
+            .filter(|number| {
+                lanes == 1
+                    && !(matches!(to, Scalar::Int { .. })
+                        && matches!(number, Number::Float(value) if !value.is_finite()))
+            })
+        {
             return number_operand(to, number);
         }
         let result = if lanes == 1 {
@@ -919,9 +925,25 @@ impl Lowerer<'_, '_> {
         match op {
             "+" => Ok(value),
             "-" => {
+                if let Operand::Float {
+                    ty: ty @ Type::Float { bits },
+                    bits: raw,
+                } = value.op
+                {
+                    // IEEE-754 negation flips only the sign bit, preserving
+                    // -0.0, +/-Inf and NaN payloads at every width.
+                    let sign_bit = 1u64 << (u32::from(bits) - 1);
+                    return Ok(Value {
+                        op: Operand::Float {
+                            ty,
+                            bits: raw ^ sign_bit,
+                        },
+                        ty: value.ty,
+                    });
+                }
                 if let Some(number) = constant_number(&value.op) {
                     let negated = match number {
-                        Number::Int(n) => Number::Int(-n),
+                        Number::Int(n) => Number::Int(n.wrapping_neg()),
                         Number::Float(f) => Number::Float(-f),
                     };
                     return Ok(Value {
@@ -1574,9 +1596,19 @@ fn constant_number(op: &Operand) -> Option<Number> {
         }
         Operand::Bool(value) => Some(Number::Int(i64::from(*value))),
         Operand::Float {
+            ty: Type::Float { bits: 16 },
+            bits,
+        } => {
+            let value = half::f16::from_bits(*bits as u16).to_f64();
+            (!value.is_nan()).then_some(Number::Float(value))
+        }
+        Operand::Float {
             ty: Type::Float { bits: 32 },
             bits,
-        } => Some(Number::Float(f64::from(f32::from_bits(*bits as u32)))),
+        } => {
+            let value = f64::from(f32::from_bits(*bits as u32));
+            (!value.is_nan()).then_some(Number::Float(value))
+        }
         _ => None,
     }
 }

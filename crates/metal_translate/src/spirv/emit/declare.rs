@@ -246,8 +246,12 @@ impl Emitter {
         }
         for (position, output) in entry.outputs.iter().enumerate() {
             let ty = output_type(function, output, position)?;
-            self.storage_type(&ty, StorageClass::Output)?;
-            let ty_id = self.type_id(&ty)?;
+            let widen = !self.target.storage_input_output16
+                && matches!(output.binding, StageBinding::RenderTarget { .. })
+                && is_half_float(&ty);
+            let emitted_ty = if widen { widen_half_float(&ty) } else { ty };
+            self.storage_type(&emitted_ty, StorageClass::Output)?;
+            let ty_id = self.type_id(&emitted_ty)?;
             let pointer = self.builder.type_pointer(None, StorageClass::Output, ty_id);
             let variable = self
                 .builder
@@ -257,7 +261,10 @@ impl Emitter {
                 self.builder.decorate(variable, Decoration::Invariant, []);
             }
             self.interface.push(variable);
-            self.stage_outputs.push(variable);
+            self.stage_outputs.push(StageOutputVar {
+                variable,
+                widen_to: widen.then_some(ty_id),
+            });
         }
         Ok(())
     }

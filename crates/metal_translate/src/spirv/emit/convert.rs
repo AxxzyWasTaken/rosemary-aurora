@@ -57,7 +57,9 @@ impl Emitter {
                 // a widening or a conversion to floating point yields one.
                 let set = match (op, &result_type) {
                     (ConvertOp::SignExtend, Type::Int { .. }) => u64::MAX,
+                    (_, Type::Float { bits: 16 }) => u64::from(half::f16::from_f32(1.0).to_bits()),
                     (_, Type::Float { bits: 32 }) => u64::from(1.0f32.to_bits()),
+                    (_, Type::Float { bits: 64 }) => 1.0f64.to_bits(),
                     _ => 1,
                 };
                 let one = self.constant(&result_type, set)?;

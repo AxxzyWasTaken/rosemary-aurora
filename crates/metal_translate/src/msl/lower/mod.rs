@@ -1679,7 +1679,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                             .iter()
                             .any(|attribute| attribute.name == "invariant"),
                     });
-                    let ty = interface_ty(&field.ty, field.line)?;
+                    let ty = output_interface_ty(&field.ty, binding, field.line)?;
                     layout.push(StructField {
                         name: Some(field.name.clone()),
                         ty: self.context.ir(&ty),
@@ -1710,7 +1710,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     name: None,
                     invariant: false,
                 });
-                let interface = interface_ty(ty, line)?;
+                let interface = output_interface_ty(ty, binding, line)?;
                 self.result = self.context.ir(&interface);
                 self.returns = Returns::Single {
                     source: ty.clone(),
@@ -1800,6 +1800,21 @@ fn user_name(attribute: &Attribute) -> Result<String> {
         ExprKind::Ident(ref name) => Ok(format!("user({name})")),
         _ => Err(syntax_error(attribute.line, "user() takes a name")),
     }
+}
+
+/// Stage output interface type: fragment color outputs keep native `half`
+/// so targets with `StorageInputOutput16` avoid widening to `float`, while
+/// vertex outputs, varyings, built-ins and integer render targets stay 32-bit.
+fn output_interface_ty(ty: &Ty, binding: StageBinding, line: usize) -> Result<Ty> {
+    if matches!(binding, StageBinding::RenderTarget { .. })
+        && matches!(
+            ty,
+            Ty::Scalar(Scalar::Float { bits: 16 }) | Ty::Vector(Scalar::Float { bits: 16 }, _)
+        )
+    {
+        return Ok(ty.clone());
+    }
+    interface_ty(ty, line)
 }
 
 /// The type a stage interface variable is declared with: 32-bit wherever the
