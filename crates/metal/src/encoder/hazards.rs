@@ -268,6 +268,13 @@ pub(super) struct LazyPass {
     /// Whether a texture an earlier pass wrote has been bound since this
     /// pass was last ordered after the passes before it.
     pub read_hazard: bool,
+    /// Whether this pass began while `command.hazards` was non-empty and
+    /// therefore stored all attachments in case a later binding splits it.
+    pub splittable: bool,
+    /// Bitmask of attachments backed by `MTLStorageModeMemoryless` (bits 0..8
+    /// for colour slots, bit 8 for depth, bit 9 for stencil) so late
+    /// `set*StoreAction:` calls never turn them into `STORE`.
+    pub memoryless_mask: u16,
 }
 
 /// The image a texture's memory is reached through, where no other image
@@ -465,11 +472,15 @@ impl Encoder {
             return true;
         };
         let must_flush = self.must_flush(lazy);
-        let command = self.command();
         if lazy.begun {
             if !must_flush {
                 return true;
             }
+            debug_assert!(
+                lazy.splittable,
+                "a pass can only split when hazards were pending when it began"
+            );
+            let command = self.command();
             end_pass(command.gpu, command.command_buffer);
             // What the pass drew so far is what its continuation loads.
             for &(image, aspect) in &self.attachments {
@@ -480,6 +491,7 @@ impl Encoder {
             command.flush_hazards();
             let lazy = self.lazy.as_mut().expect("a lazy pass");
             lazy.read_hazard = false;
+            lazy.splittable = false;
             let resumed = lazy
                 .target
                 .resume(command.gpu, command.command_buffer, lazy.area);
@@ -499,6 +511,15 @@ impl Encoder {
             }
             return true;
         }
+        self.begin_lazy_pass(must_flush, true);
+        true
+    }
+
+    /// Begin a lazy pass that has not started yet. `allow_split` is false when
+    /// ending an undrawn pass immediately, where no later draw can trigger a
+    /// mid-pass split.
+    fn begin_lazy_pass(&mut self, must_flush: bool, allow_split: bool) {
+        let command = self.command();
         let rereads = self
             .attachments
             .iter()
@@ -523,16 +544,18 @@ impl Encoder {
                 command.order_attachment_writes(&rewritten);
             }
         }
+        let splittable = allow_split && !command.hazards.is_empty();
         let lazy = self.lazy.as_mut().expect("a lazy pass");
         lazy.read_hazard = false;
         lazy.begun = true;
+        lazy.splittable = splittable;
         lazy.target
-            .begin(command.gpu, command.command_buffer, lazy.area, false);
-        true
+            .begin(command.gpu, command.command_buffer, lazy.area, false, splittable);
     }
 
     /// End a render pass which began lazily. A pass which drew nothing and
-    /// neither clears nor resolves changes nothing, and is not recorded.
+    /// neither clears a stored attachment nor resolves changes nothing, and is
+    /// not recorded.
     ///
     /// `false` where the pass was dropped.
     pub(super) fn end_lazy_pass(&mut self) -> bool {
@@ -544,8 +567,9 @@ impl Encoder {
                 stats::count(Counter::EmptyPasses);
                 return false;
             }
-            // Only a split can fail, and this pass has not begun.
-            self.ensure_pass();
+            let must_flush = self.must_flush(lazy);
+            // Ending immediately: no later draw can split this pass.
+            self.begin_lazy_pass(must_flush, false);
         }
         let command = self.command();
         end_pass(command.gpu, command.command_buffer);

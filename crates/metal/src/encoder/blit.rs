@@ -289,6 +289,12 @@ fn record_copy_buffer_to_texture_options(
     if to.is_texture_buffer() {
         return refuse("copyFromBuffer:toTexture:", "a texture buffer has no image");
     }
+    if !to.image.usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+        return refuse(
+            "copyFromBuffer:toTexture:",
+            "a memoryless texture cannot be a transfer destination",
+        );
+    }
     let checked = match to.image.region(gpu::Region {
         level,
         slice,
@@ -453,6 +459,12 @@ fn record_copy_texture_to_buffer_options(
     if from.is_texture_buffer() {
         return refuse("copyFromTexture:toBuffer:", "a texture buffer has no image");
     }
+    if !from.image.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+        return refuse(
+            "copyFromTexture:toBuffer:",
+            "a memoryless texture cannot be a transfer source",
+        );
+    }
     let checked = match from.image.region(gpu::Region {
         level,
         slice,
@@ -585,6 +597,14 @@ fn record_copy_texture_to_texture(
             "a texture buffer has no image",
         );
     }
+    if !from.image.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        || !to.image.usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+    {
+        return refuse(
+            "copyFromTexture:toTexture:",
+            "a memoryless texture cannot participate in transfer copies",
+        );
+    }
     let source_region = gpu::Region {
         level: source_level,
         slice: source_slice,
@@ -685,6 +705,15 @@ fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
     let image = unsafe { object::body_ref::<Texture>(texture) };
     if image.is_texture_buffer() {
         return gpu::trace("generateMipmapsForTexture: of a texture buffer, which has no image");
+    }
+    if !image
+        .image
+        .usage
+        .contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+    {
+        return gpu::trace(
+            "generateMipmapsForTexture: of a memoryless texture is not supported",
+        );
     }
     let whole = Operand::Texture(texture, image.image.image, Texels::all(&image.image));
     encoder.track_copy(whole, whole);

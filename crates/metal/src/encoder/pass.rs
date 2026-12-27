@@ -53,6 +53,9 @@ pub(crate) struct DepthStencilBridge {
     /// Preserve the original aspect before the pass. Clear and DontCare do
     /// not need an inbound copy.
     pub load: bool,
+    /// Copy the aspect back to the original texture after the pass. DontCare
+    /// without a resolve skips the outbound copy-back.
+    pub store: bool,
 }
 
 /// Record one direction of a separate-depth/stencil bridge.
@@ -220,9 +223,11 @@ const MTL_STORE_ACTION_DONT_CARE: u64 = 0;
 const MTL_STORE_ACTION_STORE: u64 = 1;
 const MTL_STORE_ACTION_MULTISAMPLE_RESOLVE: u64 = 2;
 const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: u64 = 3;
+#[cfg(test)]
+const MTL_STORE_ACTION_UNKNOWN: u64 = 4;
+#[cfg(test)]
+const MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE: u64 = 5;
 
-// FIXME (ACCURACY): DONT_CARE semantics probably follow the same rule for loads as they
-// do for stores that caused us lots of problems. TODO: should we just remove DONT_CARE here?
 pub(super) fn load_op(metal: u64) -> vk::AttachmentLoadOp {
     match metal {
         MTL_LOAD_ACTION_LOAD => vk::AttachmentLoadOp::LOAD,
@@ -239,23 +244,53 @@ pub(super) fn resolves(metal: u64) -> bool {
     )
 }
 
-/// What becomes of the attachment the pass rendered into: always `STORE`,
-/// whatever `MTLStoreAction` the pass names.
+/// Map `MTLStoreAction` to Vulkan `VkAttachmentStoreOp`.
 ///
-/// Metal's `DontCare` is permission to discard, not an instruction to. On the
-/// immediate-mode GPUs Metal runs on an attachment is plain memory whose
-/// contents outlive the pass, so a game writes `DontCare` on every pass which
-/// does not need the attachment kept and then reads that same texture later,
-/// and it works. Vulkan's `DONT_CARE` is not a hint: on the NVIDIA driver this
-/// runs on it invalidates the surface's compression metadata, and what the
-/// texture then reads back as is a sparse, dithered version of whatever it held
-/// before.
+/// On tile-based unified-memory GPUs (Apple Silicon G16C / Borealis),
+/// `MTLStoreActionDontCare` and hardware MSAA `MTLStoreActionMultisampleResolve`
+/// map to `DONT_CARE` so tile memory is not written back to DRAM (EOT writes
+/// only the 1x resolve target for `MultisampleResolve`).
 ///
-/// Storing costs the write-back of an attachment nothing reads again. It was
-/// not measurable: at a matched 9,070 draws a second that scene spends 388 ms
-/// of device time a second of wall clock discarding and 389 ms storing.
-pub(super) fn store_op() -> vk::AttachmentStoreOp {
-    vk::AttachmentStoreOp::STORE
+/// Safety guards preserved here:
+/// - `MTLStorageModeMemoryless` attachments always discard (`DONT_CARE`).
+/// - Post-pass `ROSEMARY_PASS_OUT` captures require `STORE` on non-memoryless
+///   attachments so the readback sees rendered pixels.
+/// - Single-sample `PendingCopy` resolves and dropped incompatible resolves
+///   have `has_subpass_resolve == false` and keep `STORE`.
+/// - `MTLStoreActionStore`, `StoreAndMultisampleResolve`, `Unknown`, and
+///   `CustomSampleDepthStore` keep `STORE`.
+/// - Discrete immediate-mode GPUs (`!allow_discard`) keep `STORE` for
+///   non-memoryless `DontCare` to avoid surface compression invalidation when
+///   legacy desktop apps read back discarded attachments, while still allowing
+///   `DONT_CARE` on hardware MSAA resolve-only attachments.
+pub(super) fn store_op(
+    metal: u64,
+    has_subpass_resolve: bool,
+    capturing: bool,
+    memoryless: bool,
+    allow_discard: bool,
+) -> vk::AttachmentStoreOp {
+    if memoryless {
+        return vk::AttachmentStoreOp::DONT_CARE;
+    }
+    if capturing {
+        return vk::AttachmentStoreOp::STORE;
+    }
+    match metal {
+        MTL_STORE_ACTION_DONT_CARE if allow_discard => vk::AttachmentStoreOp::DONT_CARE,
+        MTL_STORE_ACTION_MULTISAMPLE_RESOLVE if has_subpass_resolve => {
+            vk::AttachmentStoreOp::DONT_CARE
+        }
+        _ => vk::AttachmentStoreOp::STORE,
+    }
+}
+
+fn is_memoryless_texture(texture: &Texture) -> bool {
+    texture.descriptor.storage_mode == crate::constants::MTL_STORAGE_MODE_MEMORYLESS
+        || texture
+            .image
+            .usage
+            .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
 }
 
 /// Where one colour attachment is resolved to, when the store action asks for
@@ -742,8 +777,21 @@ fn gather_attachments(
         // Where the attachment has one sample the same store action means a
         // plain copy, which is recorded once the pass has ended.
         let subpass_resolve = resolve.as_ref().filter(|_| multisampled);
+        let memoryless = is_memoryless_texture(texture);
+        let can_capture = capturing
+            && texture
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let color_store = store_op(
+            color.store_action,
+            subpass_resolve.is_some(),
+            can_capture,
+            memoryless,
+            gpu.unified_memory,
+        );
         key.colors
-            .push((format, load_op(color.load_action), store_op()));
+            .push((format, load_op(color.load_action), color_store));
         key.color_resolves
             .push(subpass_resolve.map(|target| target.format));
         if let Some(target) = &resolve {
@@ -751,7 +799,11 @@ fn gather_attachments(
             if multisampled {
                 resolve_mask |= 1 << packed_index;
                 resolve_views.push(target.view);
-            } else {
+            } else if texture
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+            {
                 copies.push(PendingCopy {
                     source: source_image,
                     source_level: level,
@@ -765,7 +817,7 @@ fn gather_attachments(
                 });
             }
         }
-        if capturing {
+        if can_capture {
             capture_targets.push(crate::capture::Target {
                 image: source_image,
                 aspect: vk::ImageAspectFlags::COLOR,
@@ -893,6 +945,40 @@ fn gather_attachments(
         )?;
         // SAFETY: the texture this function just made.
         let image = unsafe { object::body_ref::<Texture>(combined) }.image.image;
+        let depth_memoryless = is_memoryless_texture(depth);
+        let stencil_memoryless = is_memoryless_texture(stencil);
+        let depth_can_capture = capturing
+            && depth
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let stencil_can_capture = capturing
+            && stencil
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let depth_bridge_store = store_op(
+            descriptor.depth.store_action,
+            false,
+            depth_can_capture,
+            depth_memoryless,
+            gpu.unified_memory,
+        ) == vk::AttachmentStoreOp::STORE
+            && depth
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_DST);
+        let stencil_bridge_store = store_op(
+            descriptor.stencil.store_action,
+            false,
+            stencil_can_capture,
+            stencil_memoryless,
+            gpu.unified_memory,
+        ) == vk::AttachmentStoreOp::STORE
+            && stencil
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_DST);
         bridges.extend([
             DepthStencilBridge {
                 original: depth.image.image,
@@ -904,7 +990,12 @@ fn gather_attachments(
                 aspect: vk::ImageAspectFlags::DEPTH,
                 bytes_per_texel: depth_bytes,
                 staging: vk::Buffer::null(),
-                load: load_op(descriptor.depth.load_action) == vk::AttachmentLoadOp::LOAD,
+                load: load_op(descriptor.depth.load_action) == vk::AttachmentLoadOp::LOAD
+                    && depth
+                        .image
+                        .usage
+                        .contains(vk::ImageUsageFlags::TRANSFER_SRC),
+                store: depth_bridge_store,
             },
             DepthStencilBridge {
                 original: stencil.image.image,
@@ -916,7 +1007,12 @@ fn gather_attachments(
                 aspect: vk::ImageAspectFlags::STENCIL,
                 bytes_per_texel: 1,
                 staging: vk::Buffer::null(),
-                load: load_op(descriptor.stencil.load_action) == vk::AttachmentLoadOp::LOAD,
+                load: load_op(descriptor.stencil.load_action) == vk::AttachmentLoadOp::LOAD
+                    && stencil
+                        .image
+                        .usage
+                        .contains(vk::ImageUsageFlags::TRANSFER_SRC),
+                store: stencil_bridge_store,
             },
         ]);
         textures.push(combined);
@@ -935,11 +1031,6 @@ fn gather_attachments(
         let pass_texture = bridge_texture.map_or(texture, |bridge| unsafe {
             object::body_ref::<Texture>(bridge)
         });
-        key.depth = Some((
-            pass_texture.image.format,
-            load_op(attachment.load_action),
-            store_op(),
-        ));
         let first = key.colors.is_empty();
         samples(&mut key, pass_texture.image.samples, first);
         let level = attachment.level as u32 + texture.image.base_level;
@@ -957,6 +1048,28 @@ fn gather_attachments(
         } else {
             aspect_resolve(gpu, attachment, format, vk::ImageAspectFlags::DEPTH)
         };
+        let has_depth_subpass_resolve = multisampled
+            && resolve
+                .as_ref()
+                .is_some_and(|r| !r.resolve.depth_mode.is_empty());
+        let depth_memoryless = is_memoryless_texture(texture);
+        let can_capture = capturing
+            && texture
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let depth_store = store_op(
+            attachment.store_action,
+            has_depth_subpass_resolve,
+            can_capture,
+            depth_memoryless,
+            gpu.unified_memory,
+        );
+        key.depth = Some((
+            pass_texture.image.format,
+            load_op(attachment.load_action),
+            depth_store,
+        ));
         if let Some(resolve) = resolve {
             textures.push(resolve.texture);
             if multisampled {
@@ -967,7 +1080,11 @@ fn gather_attachments(
                 if !resolve.resolve.stencil_mode.is_empty() {
                     stencil_resolve_view = Some(resolve.view);
                 }
-            } else {
+            } else if texture
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+            {
                 // A subpass resolves only a multisampled attachment; with one
                 // sample the same store action means a plain copy, as it does
                 // for a colour attachment.
@@ -1029,7 +1146,7 @@ fn gather_attachments(
         });
         width = width.min(level_extent(texture.image.width, level));
         height = height.min(level_extent(texture.image.height, level));
-        if capturing {
+        if can_capture {
             capture_targets.push(crate::capture::Target {
                 image: texture.image.image,
                 aspect: vk::ImageAspectFlags::DEPTH,
@@ -1052,15 +1169,11 @@ fn gather_attachments(
         let pass_texture = bridge_texture.map_or(texture, |bridge| unsafe {
             object::body_ref::<Texture>(bridge)
         });
-        key.stencil = Some((
-            pass_texture.image.format,
-            load_op(attachment.load_action),
-            store_op(),
-        ));
         let first = key.colors.is_empty() && key.depth.is_none();
         samples(&mut key, pass_texture.image.samples, first);
         let level = attachment.level as u32 + texture.image.base_level;
         let stencil_slice = attachment.slice as u32 + texture.image.base_layer;
+        let mut has_stencil_subpass_resolve = false;
         if !pass_depth_stencil_shared {
             views.push(texture.attachment_view(level, stencil_slice));
             clears.push(vk::ClearValue {
@@ -1077,12 +1190,17 @@ fn gather_attachments(
             {
                 textures.push(resolve.texture);
                 if multisampled {
+                    has_stencil_subpass_resolve = !resolve.resolve.stencil_mode.is_empty();
                     match &mut key.depth_resolve {
                         Some(combined) => combined.stencil_mode = resolve.resolve.stencil_mode,
                         None => key.depth_resolve = Some(resolve.resolve),
                     }
                     stencil_resolve_view = Some(resolve.view);
-                } else {
+                } else if texture
+                    .image
+                    .usage
+                    .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                {
                     copies.push(PendingCopy {
                         source: source_image,
                         source_level: level,
@@ -1109,6 +1227,12 @@ fn gather_attachments(
                     });
                 }
             }
+        } else if shared_depth_stencil && texture.image.samples != vk::SampleCountFlags::TYPE_1 {
+            // Combined multisampled depth/stencil resolve was gathered in the
+            // depth block above.
+            has_stencil_subpass_resolve = key
+                .depth_resolve
+                .is_some_and(|resolve| !resolve.stencil_mode.is_empty());
         } else if (bridge_texture.is_some()
             || (shared_depth_stencil && texture.image.samples == vk::SampleCountFlags::TYPE_1))
             && let Some(resolve) = aspect_resolve(
@@ -1122,17 +1246,23 @@ fn gather_attachments(
             // runs after the aspect was copied back into the original image;
             // a combined source can copy its stencil aspect directly.
             textures.push(resolve.texture);
-            copies.push(PendingCopy {
-                source: texture.image.image,
-                source_level: level,
-                source_slice: stencil_slice,
-                destination: resolve.image,
-                destination_level: resolve.level,
-                destination_slice: resolve.slice,
-                width: level_extent(texture.image.width, level),
-                height: level_extent(texture.image.height, level),
-                aspect: vk::ImageAspectFlags::STENCIL,
-            });
+            if texture
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+            {
+                copies.push(PendingCopy {
+                    source: texture.image.image,
+                    source_level: level,
+                    source_slice: stencil_slice,
+                    destination: resolve.image,
+                    destination_level: resolve.level,
+                    destination_slice: resolve.slice,
+                    width: level_extent(texture.image.width, level),
+                    height: level_extent(texture.image.height, level),
+                    aspect: vk::ImageAspectFlags::STENCIL,
+                });
+            }
             if capturing {
                 capture_targets.push(crate::capture::Target {
                     image: resolve.image,
@@ -1147,9 +1277,27 @@ fn gather_attachments(
                 });
             }
         }
+        let stencil_memoryless = is_memoryless_texture(texture);
+        let can_capture = capturing
+            && texture
+                .image
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let stencil_store = store_op(
+            attachment.store_action,
+            has_stencil_subpass_resolve,
+            can_capture,
+            stencil_memoryless,
+            gpu.unified_memory,
+        );
+        key.stencil = Some((
+            pass_texture.image.format,
+            load_op(attachment.load_action),
+            stencil_store,
+        ));
         width = width.min(level_extent(texture.image.width, level));
         height = height.min(level_extent(texture.image.height, level));
-        if capturing {
+        if can_capture {
             capture_targets.push(crate::capture::Target {
                 image: texture.image.image,
                 aspect: vk::ImageAspectFlags::STENCIL,
@@ -1305,13 +1453,31 @@ pub(crate) fn begin_render_pass(
             &mut encoder.depth_bias,
             &mut encoder.viewports,
         );
-        let is_clear = |op: vk::AttachmentLoadOp| op == vk::AttachmentLoadOp::CLEAR;
-        let works_undrawn = key.colors.iter().any(|color| is_clear(color.1))
-            || key.depth.is_some_and(|depth| is_clear(depth.1))
-            || key.stencil.is_some_and(|stencil| is_clear(stencil.1))
-            || resolve_mask != 0
-            || key.depth_resolve.is_some()
-            || !copies.is_empty();
+        let mut memoryless_mask = 0u16;
+        for (index, color) in descriptor.colors.iter().enumerate() {
+            if !color.texture.is_null() {
+                // SAFETY: only textures of this crate's are attached.
+                let texture = unsafe { object::body_ref::<Texture>(color.texture) };
+                if is_memoryless_texture(texture) {
+                    memoryless_mask |= 1 << index;
+                }
+            }
+        }
+        if !descriptor.depth.texture.is_null() {
+            // SAFETY: only textures of this crate's are attached.
+            let texture = unsafe { object::body_ref::<Texture>(descriptor.depth.texture) };
+            if is_memoryless_texture(texture) {
+                memoryless_mask |= 1 << 8;
+            }
+        }
+        if !descriptor.stencil.texture.is_null() {
+            // SAFETY: only textures of this crate's are attached.
+            let texture = unsafe { object::body_ref::<Texture>(descriptor.stencil.texture) };
+            if is_memoryless_texture(texture) {
+                memoryless_mask |= 1 << 9;
+            }
+        }
+        let works_undrawn = target.works_undrawn() || !copies.is_empty();
         encoder.lazy = Some(LazyPass {
             target,
             area,
@@ -1319,6 +1485,8 @@ pub(crate) fn begin_render_pass(
             works_undrawn,
             reads: Vec::new(),
             read_hazard: false,
+            splittable: false,
+            memoryless_mask,
         });
         encoder.pending_copies = copies;
         encoder.capture_targets = capture_targets;
@@ -1343,7 +1511,7 @@ pub(crate) fn begin_render_pass(
             }
         }
     }
-    target.begin(gpu, command.command_buffer, area, secondary);
+    target.begin(gpu, command.command_buffer, area, secondary, false);
     if secondary {
         encoder.inheritance = Some((target.inheritance(&key), area));
     } else {
@@ -1736,6 +1904,70 @@ pub(super) fn assign_attachment(
     objc::arc::release(previous.resolve_texture);
 }
 
+/// `-[MTLRenderCommandEncoder setColorStoreAction:atIndex:]`.
+pub(super) unsafe extern "C" fn set_color_store_action(
+    receiver: Id,
+    _sel: Sel,
+    action: u64,
+    index: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.call(move |encoder| {
+        if index < RENDER_TARGETS as u64 {
+            encoder.set_late_store_action(StoreSlot::Color(index as usize), action);
+        }
+    });
+}
+
+/// `-[MTLRenderCommandEncoder setDepthStoreAction:]`.
+pub(super) unsafe extern "C" fn set_depth_store_action(receiver: Id, _sel: Sel, action: u64) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.call(move |encoder| encoder.set_late_store_action(StoreSlot::Depth, action));
+}
+
+/// `-[MTLRenderCommandEncoder setStencilStoreAction:]`.
+pub(super) unsafe extern "C" fn set_stencil_store_action(receiver: Id, _sel: Sel, action: u64) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.call(move |encoder| encoder.set_late_store_action(StoreSlot::Stencil, action));
+}
+
+impl Encoder {
+    fn set_late_store_action(&mut self, slot: StoreSlot, action: u64) {
+        if self.kind != Kind::Render
+            || self.capture_pass.is_some()
+            || !self.pending_copies.is_empty()
+        {
+            return;
+        }
+        let gpu = self.command().gpu;
+        let Some(lazy) = self.lazy.as_mut() else {
+            return;
+        };
+        if lazy.begun {
+            return;
+        }
+        let bit = match slot {
+            StoreSlot::Color(index) => 1u16 << index,
+            StoreSlot::Depth => 1u16 << 8,
+            StoreSlot::Stencil => 1u16 << 9,
+        };
+        let memoryless = lazy.memoryless_mask & bit != 0;
+        let has_subpass_resolve = lazy.target.has_subpass_resolve(slot);
+        let op = store_op(
+            action,
+            has_subpass_resolve,
+            false,
+            memoryless,
+            gpu.unified_memory,
+        );
+        lazy.target.set_store_op(gpu, slot, op);
+        lazy.works_undrawn = lazy.target.works_undrawn();
+    }
+}
+
 /// `-[MTLRenderPassDescriptor setDepthAttachment:]` and its stencil twin.
 pub(super) unsafe extern "C" fn set_pass_single_attachment(receiver: Id, sel: Sel, value: Id) {
     // SAFETY: a render pass descriptor of this crate's.
@@ -1907,6 +2139,76 @@ mod tests {
             independent_none: false,
             independent: false,
         }
+    }
+
+    #[test]
+    fn load_op_preserves_load_clear_and_dont_care() {
+        assert_eq!(load_op(MTL_LOAD_ACTION_DONT_CARE), vk::AttachmentLoadOp::DONT_CARE);
+        assert_eq!(load_op(MTL_LOAD_ACTION_LOAD), vk::AttachmentLoadOp::LOAD);
+        assert_eq!(load_op(MTL_LOAD_ACTION_CLEAR), vk::AttachmentLoadOp::CLEAR);
+    }
+
+    #[test]
+    fn store_op_truth_table_covers_tbdr_msaa_capture_memoryless_and_discrete() {
+        let dont_care = vk::AttachmentStoreOp::DONT_CARE;
+        let store = vk::AttachmentStoreOp::STORE;
+
+        // Unified-memory TBDR (Apple Silicon): DontCare and MSAA subpass
+        // resolve discard tile memory; Store/StoreAndResolve/Unknown/1x resolve
+        // preserve STORE.
+        assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, true), dont_care);
+        assert_eq!(store_op(MTL_STORE_ACTION_STORE, false, false, false, true), store);
+        assert_eq!(
+            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, false, false, true),
+            dont_care
+        );
+        assert_eq!(
+            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, false, false, false, true),
+            store
+        );
+        assert_eq!(
+            store_op(
+                MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE,
+                true,
+                false,
+                false,
+                true
+            ),
+            store
+        );
+        assert_eq!(store_op(MTL_STORE_ACTION_UNKNOWN, false, false, false, true), store);
+        assert_eq!(
+            store_op(MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE, false, false, false, true),
+            store
+        );
+
+        // Discrete immediate-mode GPU fallback: non-memoryless DontCare keeps
+        // STORE to avoid compression metadata invalidation, while hardware MSAA
+        // MultisampleResolve still discards the multisampled attachment.
+        assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, false), store);
+        assert_eq!(
+            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, false, false, false),
+            dont_care
+        );
+        assert_eq!(
+            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, false, false, false, false),
+            store
+        );
+
+        // Pass capture requires STORE for non-memoryless attachments.
+        assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, true, false, true), store);
+        assert_eq!(
+            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, true, false, true),
+            store
+        );
+
+        // Memoryless attachments always discard regardless of capture or GPU class.
+        assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, false, true, false), dont_care);
+        assert_eq!(store_op(MTL_STORE_ACTION_STORE, false, true, true, false), dont_care);
+        assert_eq!(
+            store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, false, true, true),
+            dont_care
+        );
     }
 
     #[test]

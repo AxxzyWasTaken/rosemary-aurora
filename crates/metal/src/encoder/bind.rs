@@ -101,7 +101,8 @@ impl Encoder {
             visibility::resolve(encoder);
             let mut bridges = std::mem::take(&mut encoder.pending_depth_stencil_bridges);
             let copies = std::mem::take(&mut encoder.pending_copies);
-            if !bridges.is_empty() || !copies.is_empty() {
+            let stores_bridge = bridges.iter().any(|bridge| bridge.store);
+            if stores_bridge || !copies.is_empty() {
                 // The copies read what the pass just drew.
                 for &(image, aspect) in &encoder.attachments {
                     command
@@ -110,7 +111,7 @@ impl Encoder {
                 }
                 command.flush_hazards();
             }
-            for bridge in &mut bridges {
+            for bridge in bridges.iter_mut().filter(|bridge| bridge.store) {
                 if let Err(reason) = record_depth_stencil_bridge(command, bridge, false) {
                     gpu::trace(format!("depth/stencil bridge store failed: {reason}"));
                     continue;

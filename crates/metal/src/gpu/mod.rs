@@ -608,6 +608,33 @@ pub struct RenderPassKey {
 }
 
 impl RenderPassKey {
+    /// Whether any attachment in this key discards its output (`DONT_CARE`).
+    pub fn has_discard_store(&self) -> bool {
+        self.colors
+            .iter()
+            .any(|(_, _, store)| *store == vk::AttachmentStoreOp::DONT_CARE)
+            || self
+                .depth
+                .is_some_and(|(_, _, store)| store == vk::AttachmentStoreOp::DONT_CARE)
+            || self
+                .stencil
+                .is_some_and(|(_, _, store)| store == vk::AttachmentStoreOp::DONT_CARE)
+    }
+
+    /// Force every attachment in this key to `STORE` so the first half of a
+    /// splittable render pass preserves its rendered contents for `resume`.
+    pub fn force_store_all(&mut self) {
+        for color in &mut self.colors {
+            color.2 = vk::AttachmentStoreOp::STORE;
+        }
+        if let Some(depth) = &mut self.depth {
+            depth.2 = vk::AttachmentStoreOp::STORE;
+        }
+        if let Some(stencil) = &mut self.stencil {
+            stencil.2 = vk::AttachmentStoreOp::STORE;
+        }
+    }
+
     /// The Vulkan formats declared for the depth and stencil slots. They are
     /// the same when both are present, including a bridged Metal pair.
     pub fn depth_stencil_formats(&self) -> (vk::Format, vk::Format) {
@@ -1107,6 +1134,10 @@ pub const USAGE_SHADER_READ: u64 = 1;
 pub const USAGE_SHADER_WRITE: u64 = 2;
 pub const USAGE_RENDER_TARGET: u64 = 4;
 pub const USAGE_PIXEL_FORMAT_VIEW: u64 = 0x10;
+/// Internal `ImageDescription::usage` flag for render-target-only
+/// `MTLStorageModeMemoryless` attachments backed by
+/// `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`.
+pub const USAGE_TRANSIENT_ATTACHMENT: u64 = 1 << 63;
 
 pub struct GpuBuffer {
     pub buffer: vk::Buffer,

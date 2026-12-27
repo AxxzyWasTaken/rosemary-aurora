@@ -18,19 +18,37 @@ pub(super) struct RenderingAttachment {
     resolve_view: vk::ImageView,
 }
 
+/// Which attachment a late `set*StoreAction:` call targets.
+#[derive(Clone, Copy)]
+pub(super) enum StoreSlot {
+    Color(usize),
+    Depth,
+    Stencil,
+}
+
 impl RenderingAttachment {
     /// What the pass stored is what its continuation loads.
-    fn info(&self, resume: bool) -> vk::RenderingAttachmentInfo<'static> {
-        let load = if resume && self.store == vk::AttachmentStoreOp::STORE {
+    ///
+    /// When `force_store` is true (first half of a splittable pass), every
+    /// bound attachment stores so a mid-pass split can reload it in `resume`
+    /// even when the pass's final store action is `DONT_CARE`.
+    fn info(&self, resume: bool, force_store: bool) -> vk::RenderingAttachmentInfo<'static> {
+        let bound = self.view != vk::ImageView::null();
+        let load = if resume && bound {
             vk::AttachmentLoadOp::LOAD
         } else {
             self.load
+        };
+        let store = if force_store && bound {
+            vk::AttachmentStoreOp::STORE
+        } else {
+            self.store
         };
         vk::RenderingAttachmentInfo::default()
             .image_view(self.view)
             .image_layout(vk::ImageLayout::GENERAL)
             .load_op(load)
-            .store_op(self.store)
+            .store_op(store)
             .clear_value(self.clear)
             .resolve_mode(self.resolve_mode)
             .resolve_image_view(self.resolve_view)
@@ -201,16 +219,166 @@ impl PassTarget {
         }
     }
 
+    /// Whether `slot` uses a hardware subpass resolve.
+    pub(super) fn has_subpass_resolve(&self, slot: StoreSlot) -> bool {
+        match self {
+            Self::RenderPass { key, .. } => match slot {
+                StoreSlot::Color(index) => key
+                    .color_slots
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .and_then(|packed| key.color_resolves.get(packed as usize))
+                    .is_some_and(Option::is_some),
+                StoreSlot::Depth => key
+                    .depth_resolve
+                    .is_some_and(|resolve| !resolve.depth_mode.is_empty()),
+                StoreSlot::Stencil => key
+                    .depth_resolve
+                    .is_some_and(|resolve| !resolve.stencil_mode.is_empty()),
+            },
+            Self::Rendering {
+                colors,
+                depth,
+                stencil,
+            } => match slot {
+                StoreSlot::Color(index) => colors
+                    .get(index)
+                    .is_some_and(|color| color.resolve_mode != vk::ResolveModeFlags::NONE),
+                StoreSlot::Depth => depth
+                    .is_some_and(|depth| depth.resolve_mode != vk::ResolveModeFlags::NONE),
+                StoreSlot::Stencil => stencil
+                    .is_some_and(|stencil| stencil.resolve_mode != vk::ResolveModeFlags::NONE),
+            },
+        }
+    }
+
+    /// Update an attachment's store op before a lazy pass has begun (for
+    /// `MTLStoreActionUnknown` settled by `set*StoreAction:`).
+    pub(super) fn set_store_op(
+        &mut self,
+        gpu: &Gpu,
+        slot: StoreSlot,
+        op: vk::AttachmentStoreOp,
+    ) {
+        match self {
+            Self::RenderPass { key, pass, .. } => {
+                let mut updated_key = key.clone();
+                let target = match slot {
+                    StoreSlot::Color(index) => updated_key
+                        .color_slots
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .and_then(|packed| updated_key.colors.get_mut(packed as usize))
+                        .map(|color| &mut color.2),
+                    StoreSlot::Depth => updated_key.depth.as_mut().map(|depth| &mut depth.2),
+                    StoreSlot::Stencil => {
+                        updated_key.stencil.as_mut().map(|stencil| &mut stencil.2)
+                    }
+                };
+                if let Some(store) = target
+                    && *store != op
+                {
+                    *store = op;
+                    if let Ok(updated) = gpu.render_pass(&updated_key) {
+                        *key = updated_key;
+                        *pass = updated;
+                    }
+                }
+            }
+            Self::Rendering {
+                colors,
+                depth,
+                stencil,
+            } => {
+                let target = match slot {
+                    StoreSlot::Color(index) => colors
+                        .get_mut(index)
+                        .filter(|color| color.view != vk::ImageView::null())
+                        .map(|color| &mut color.store),
+                    StoreSlot::Depth => depth.as_mut().map(|depth| &mut depth.store),
+                    StoreSlot::Stencil => stencil.as_mut().map(|stencil| &mut stencil.store),
+                };
+                if let Some(store) = target {
+                    *store = op;
+                }
+            }
+        }
+    }
+
+    /// Whether the pass produces any observable output with nothing drawn:
+    /// clearing a stored attachment, or performing a subpass resolve.
+    pub(super) fn works_undrawn(&self) -> bool {
+        let keeps_clear = |load: vk::AttachmentLoadOp, store: vk::AttachmentStoreOp| {
+            load == vk::AttachmentLoadOp::CLEAR && store == vk::AttachmentStoreOp::STORE
+        };
+        match self {
+            Self::RenderPass { key, .. } => {
+                key.colors
+                    .iter()
+                    .any(|&(_, load, store)| keeps_clear(load, store))
+                    || key
+                        .depth
+                        .is_some_and(|(_, load, store)| keeps_clear(load, store))
+                    || key
+                        .stencil
+                        .is_some_and(|(_, load, store)| keeps_clear(load, store))
+                    || key.color_resolves.iter().any(Option::is_some)
+                    || key.depth_resolve.is_some()
+            }
+            Self::Rendering {
+                colors,
+                depth,
+                stencil,
+            } => {
+                colors.iter().any(|color| {
+                    color.view != vk::ImageView::null()
+                        && (keeps_clear(color.load, color.store)
+                            || color.resolve_mode != vk::ResolveModeFlags::NONE)
+                }) || depth.is_some_and(|depth| {
+                    keeps_clear(depth.load, depth.store)
+                        || depth.resolve_mode != vk::ResolveModeFlags::NONE
+                }) || stencil.is_some_and(|stencil| {
+                    keeps_clear(stencil.load, stencil.store)
+                        || stencil.resolve_mode != vk::ResolveModeFlags::NONE
+                })
+            }
+        }
+    }
+
     /// Begin the pass over `area`; `secondary` a pass whose draws are
     /// recorded into secondary command buffers.
+    ///
+    /// When `splittable` is true, earlier pending hazards mean a later
+    /// binding could split this pass; attachments are stored in the first half
+    /// so `resume` can reload them, then discarded with their true `store` op
+    /// when the continuation ends.
     pub(super) fn begin(
         &self,
         gpu: &Gpu,
         command_buffer: vk::CommandBuffer,
         area: vk::Rect2D,
         secondary: bool,
+        splittable: bool,
     ) {
-        self.record(gpu, command_buffer, area, None, secondary);
+        let split_pass = match self {
+            Self::RenderPass { key, .. } if splittable && key.has_discard_store() => {
+                let mut stored = key.clone();
+                stored.force_store_all();
+                gpu.render_pass(&stored).ok()
+            }
+            _ => None,
+        };
+        self.record(
+            gpu,
+            command_buffer,
+            area,
+            split_pass,
+            false,
+            splittable,
+            secondary,
+        );
     }
 
     /// Begin the pass's continuation after a split, which keeps what it drew
@@ -235,22 +403,25 @@ impl PassTarget {
                 }
                 // Load operations aside the pass is the same one, so the
                 // framebuffer and every pipeline made for it still fit.
-                gpu.render_pass(&key)?
+                Some(gpu.render_pass(&key)?)
             }
-            Self::Rendering { .. } => vk::RenderPass::null(),
+            Self::Rendering { .. } => None,
         };
-        self.record(gpu, command_buffer, area, Some(pass), false);
+        self.record(gpu, command_buffer, area, pass, true, false, false);
         Ok(())
     }
 
-    /// `resumed` is the render pass a continuation begins, null where the
-    /// device renders dynamically, and `None` for the pass's first beginning.
+    /// `override_pass` replaces the cached `vk::RenderPass` for a splittable
+    /// first half or a resumed continuation.
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
         gpu: &Gpu,
         command_buffer: vk::CommandBuffer,
         area: vk::Rect2D,
-        resumed: Option<vk::RenderPass>,
+        override_pass: Option<vk::RenderPass>,
+        resume: bool,
+        force_store: bool,
         secondary: bool,
     ) {
         match self {
@@ -261,10 +432,10 @@ impl PassTarget {
                 ..
             } => {
                 let mut begin = vk::RenderPassBeginInfo::default()
-                    .render_pass(resumed.unwrap_or(*pass))
+                    .render_pass(override_pass.unwrap_or(*pass))
                     .framebuffer(*framebuffer)
                     .render_area(area);
-                if resumed.is_none() {
+                if !resume {
                     begin = begin.clear_values(clears);
                 }
                 let contents = if secondary {
@@ -283,13 +454,12 @@ impl PassTarget {
                 depth,
                 stencil,
             } => {
-                let resume = resumed.is_some();
                 let colors = colors
                     .iter()
-                    .map(|color| color.info(resume))
+                    .map(|color| color.info(resume, force_store))
                     .collect::<Vec<_>>();
-                let depth = depth.map(|depth| depth.info(resume));
-                let stencil = stencil.map(|stencil| stencil.info(resume));
+                let depth = depth.map(|depth| depth.info(resume, force_store));
+                let stencil = stencil.map(|stencil| stencil.info(resume, force_store));
                 let mut info = vk::RenderingInfo::default()
                     .render_area(area)
                     .layer_count(1)

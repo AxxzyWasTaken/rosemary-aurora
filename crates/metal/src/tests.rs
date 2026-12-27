@@ -6959,3 +6959,404 @@ fn staging_snapshot_buffers_are_recycled_through_the_pool() {
     );
     gpu.release_staging_buffer(reused);
 }
+
+/// Memoryless render-target-only textures receive `TRANSIENT_ATTACHMENT`
+/// without `TRANSFER_SRC`/`TRANSFER_DST`, refuse transfer operations safely,
+/// and fall back to normal usage if `USAGE_SHADER_READ` is also requested.
+#[test]
+fn memoryless_attachment_uses_transient_usage_and_refuses_transfers() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let make_tex = |format: u64, usage: u64| {
+        resource::new_texture(
+            gpu,
+            resource::TextureDescriptor {
+                texture_type: MTL_TEXTURE_TYPE_2D,
+                pixel_format: format,
+                width: 8,
+                height: 8,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: 1,
+                array_length: 1,
+                storage_mode: MTL_STORAGE_MODE_MEMORYLESS,
+                usage,
+            },
+        )
+    };
+    let transient_color = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, gpu::USAGE_RENDER_TARGET);
+    let transient_depth = make_tex(252, gpu::USAGE_RENDER_TARGET); // Depth32Float
+    let sampled_fallback = make_tex(
+        MTL_PIXEL_FORMAT_BGRA8_UNORM,
+        gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
+    );
+    assert!(!transient_color.is_null());
+    assert!(!transient_depth.is_null());
+    assert!(!sampled_fallback.is_null());
+    // SAFETY: textures this test made.
+    unsafe {
+        let color_usage = object::body_ref::<resource::Texture>(transient_color)
+            .image
+            .usage;
+        assert_eq!(
+            color_usage,
+            ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | ash::vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
+        );
+        let depth_usage = object::body_ref::<resource::Texture>(transient_depth)
+            .image
+            .usage;
+        assert_eq!(
+            depth_usage,
+            ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | ash::vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
+        );
+        let fallback_usage = object::body_ref::<resource::Texture>(sampled_fallback)
+            .image
+            .usage;
+        assert!(!fallback_usage.contains(ash::vk::ImageUsageFlags::TRANSIENT_ATTACHMENT));
+        assert!(fallback_usage.contains(
+            ash::vk::ImageUsageFlags::COLOR_ATTACHMENT | ash::vk::ImageUsageFlags::SAMPLED
+        ));
+
+        // Transfer calls on a transient texture are safely refused without
+        // emitting invalid Vulkan commands.
+        let region = resource::Region {
+            origin: [0; 3],
+            size: [1, 1, 1],
+        };
+        let mut pixel = [0xAAu8; 4];
+        let (replace, replace_sel) =
+            method::<unsafe extern "C" fn(Id, Sel, resource::Region, u64, *const u8, u64)>(
+                transient_color,
+                "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+            );
+        replace(transient_color, replace_sel, region, 0, pixel.as_ptr(), 4);
+        let (read, read_sel) =
+            method::<unsafe extern "C" fn(Id, Sel, *mut u8, u64, resource::Region, u64)>(
+                transient_color,
+                "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+            );
+        read(transient_color, read_sel, pixel.as_mut_ptr(), 4, region, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        let scratch = new_buffer(device, std::ptr::null(), 8 * 8 * 4, 0);
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_texture_to_buffer(blit, transient_color, scratch, 8);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(send_number_result(command, "status"), 4);
+
+        objc::arc::release(scratch);
+        objc::arc::release(transient_color);
+        objc::arc::release(transient_depth);
+        objc::arc::release(sampled_fallback);
+    }
+}
+
+/// Hardware MSAA `MTLStoreActionMultisampleResolve` discards the MSAA target
+/// while writing the resolved image (with memoryless depth/stencil), and
+/// `MTLStoreActionStoreAndMultisampleResolve` preserves both MSAA samples and
+/// the resolve target across passes.
+#[test]
+fn msaa_multisample_resolve_and_store_and_resolve_preserve_expected_pixels() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let supported = gpu.limits.framebuffer_color_sample_counts
+        & gpu.limits.framebuffer_depth_sample_counts;
+    if !supported.contains(ash::vk::SampleCountFlags::TYPE_4) {
+        return;
+    }
+    const SIZE: u64 = 8;
+    const MTL_TEXTURE_TYPE_2D_MULTISAMPLE: u64 = 4;
+    const MTL_PIXEL_FORMAT_DEPTH32_FLOAT: u64 = 252;
+    let make_tex = |format: u64, samples: u64, storage: u64| {
+        resource::new_texture(
+            gpu,
+            resource::TextureDescriptor {
+                texture_type: if samples == 1 {
+                    MTL_TEXTURE_TYPE_2D
+                } else {
+                    MTL_TEXTURE_TYPE_2D_MULTISAMPLE
+                },
+                pixel_format: format,
+                width: SIZE,
+                height: SIZE,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: samples,
+                array_length: 1,
+                storage_mode: storage,
+                usage: gpu::USAGE_RENDER_TARGET,
+            },
+        )
+    };
+    let msaa_discard = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 4, MTL_STORAGE_MODE_MEMORYLESS);
+    let depth_memoryless = make_tex(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, 4, MTL_STORAGE_MODE_MEMORYLESS);
+    let msaa_stored = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 4, MTL_STORAGE_MODE_PRIVATE);
+    let resolved_a = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 1, MTL_STORAGE_MODE_PRIVATE);
+    let resolved_b = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 1, MTL_STORAGE_MODE_PRIVATE);
+    let resolved_c = make_tex(MTL_PIXEL_FORMAT_BGRA8_UNORM, 1, MTL_STORAGE_MODE_PRIVATE);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let readback = new_buffer(device, std::ptr::null(), (SIZE * SIZE * 4) as usize, 0);
+
+        // Pass 1: Memoryless 4x MSAA + memoryless depth with MultisampleResolve
+        // (both discard MSAA/depth tile memory while resolving into resolved_a).
+        let pass = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let color = element_at(send(pass, "colorAttachments"), 0);
+        send_with_object(color, "setTexture:", msaa_discard);
+        send_number(color, "setLoadAction:", LOAD_CLEAR);
+        send_number(color, "setStoreAction:", 2); // MultisampleResolve
+        send_with_object(color, "setResolveTexture:", resolved_a);
+        object::body::<encoder::RenderPassDescriptor>(pass).colors[0].clear_color =
+            [0.0, 1.0, 0.0, 1.0];
+        let depth = send(pass, "depthAttachment");
+        send_with_object(depth, "setTexture:", depth_memoryless);
+        send_number(depth, "setLoadAction:", LOAD_CLEAR);
+        send_number(depth, "setStoreAction:", 0); // DontCare
+
+        let command = send(queue, "commandBuffer");
+        send_void(render_encoder(command, pass), "endEncoding");
+        let blit = send(command, "blitCommandEncoder");
+        copy_texture_to_buffer(blit, resolved_a, readback, SIZE);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(send_number_result(command, "status"), 4);
+        let px = object::body::<resource::Buffer>(readback)
+            .inner
+            .contents
+            .cast::<[u8; 4]>()
+            .read();
+        assert_eq!(px, [0, 255, 0, 255], "MultisampleResolve writes resolved_a");
+
+        // Pass 2: StoreAndMultisampleResolve preserves BOTH resolved_b AND msaa_stored.
+        let pass2 = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let color2 = element_at(send(pass2, "colorAttachments"), 0);
+        send_with_object(color2, "setTexture:", msaa_stored);
+        send_number(color2, "setLoadAction:", LOAD_CLEAR);
+        send_number(color2, "setStoreAction:", 3); // StoreAndMultisampleResolve
+        send_with_object(color2, "setResolveTexture:", resolved_b);
+        object::body::<encoder::RenderPassDescriptor>(pass2).colors[0].clear_color =
+            [1.0, 0.0, 0.0, 1.0];
+
+        // Pass 3: Load the stored 4x MSAA attachment and resolve again into resolved_c
+        // without clearing — succeeds only if Pass 2 actually stored the MSAA samples!
+        let pass3 = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let color3 = element_at(send(pass3, "colorAttachments"), 0);
+        send_with_object(color3, "setTexture:", msaa_stored);
+        send_number(color3, "setLoadAction:", 1); // Load
+        send_number(color3, "setStoreAction:", 2); // MultisampleResolve
+        send_with_object(color3, "setResolveTexture:", resolved_c);
+
+        let command = send(queue, "commandBuffer");
+        send_void(render_encoder(command, pass2), "endEncoding");
+        send_void(render_encoder(command, pass3), "endEncoding");
+        let blit = send(command, "blitCommandEncoder");
+        copy_texture_to_buffer(blit, resolved_c, readback, SIZE);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(send_number_result(command, "status"), 4);
+        let px = object::body::<resource::Buffer>(readback)
+            .inner
+            .contents
+            .cast::<[u8; 4]>()
+            .read();
+        assert_eq!(
+            px,
+            [0, 0, 255, 255],
+            "StoreAndMultisampleResolve must preserve MSAA samples for a subsequent Load pass"
+        );
+    }
+}
+
+fn check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device: Id) {
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu
+        .limits
+        .framebuffer_color_sample_counts
+        .contains(ash::vk::SampleCountFlags::TYPE_4)
+    {
+        return;
+    }
+    const MTL_TEXTURE_TYPE_2D_MULTISAMPLE: u64 = 4;
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let drawn = fixture.target();
+    let resolved = fixture.target();
+    let msaa = resource::new_texture(
+        gpu,
+        resource::TextureDescriptor {
+            texture_type: MTL_TEXTURE_TYPE_2D_MULTISAMPLE,
+            pixel_format: MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            width: HAZARD_SIZE,
+            height: HAZARD_SIZE,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 4,
+            array_length: 1,
+            storage_mode: MTL_STORAGE_MODE_PRIVATE,
+            usage: gpu::USAGE_RENDER_TARGET,
+        },
+    );
+    assert!(!msaa.is_null());
+    // Build a 4x MSAA pipeline matching SamplingDraw's shader.
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        const FLOAT4: u64 = 31; // MTLVertexFormatFloat4
+        let library = source_library(device, RESOURCE_DRAW_SOURCE);
+        let vs = new_function_with_name(
+            library,
+            std::ptr::null(),
+            foundation::string::from_str("resource_vertex"),
+        );
+        let fs = new_function_with_name(
+            library,
+            std::ptr::null(),
+            foundation::string::from_str("resource_fragment"),
+        );
+        let vertex_descriptor = object::make(
+            c"MTLVertexDescriptor",
+            resource::VertexDescriptor {
+                layouts: [resource::VertexLayout::default(); resource::VERTEX_SLOTS],
+                attributes: [resource::VertexAttribute::default(); resource::VERTEX_SLOTS],
+                layout_objects: std::ptr::null_mut(),
+                attribute_objects: std::ptr::null_mut(),
+            },
+        );
+        send_number(
+            element_at(send(vertex_descriptor, "layouts"), 0),
+            "setStride:",
+            16,
+        );
+        let attribute = element_at(send(vertex_descriptor, "attributes"), 0);
+        send_number(attribute, "setFormat:", FLOAT4);
+        send_number(attribute, "setBufferIndex:", 0);
+        let desc = object::make(
+            c"MTLRenderPipelineDescriptor",
+            pipeline::RenderPipelineDescriptor {
+                vertex_buffers: std::ptr::null_mut(),
+                fragment_buffers: std::ptr::null_mut(),
+                vertex_function: vs,
+                fragment_function: fs,
+                vertex_descriptor,
+                colors: [pipeline::ColorAttachment::fresh(); pipeline::COLOR_ATTACHMENTS],
+                depth_format: 0,
+                stencil_format: 0,
+                sample_count: 4,
+                alpha_to_coverage: false,
+                alpha_to_one: false,
+                rasterization: true,
+                input_topology: 0,
+                color_objects: std::ptr::null_mut(),
+            },
+        );
+        let color_desc = element_at(send(desc, "colorAttachments"), 0);
+        send_number(color_desc, "setPixelFormat:", MTL_PIXEL_FORMAT_BGRA8_UNORM);
+        let mut error = std::ptr::null_mut();
+        let msaa_pipeline = new_render_pipeline(device, std::ptr::null(), desc, &mut error);
+        assert!(!msaa_pipeline.is_null(), "4x MSAA render pipeline");
+
+        let command = send(fixture.queue, "commandBuffer");
+        // Pass 1 leaves `drawn` in `command.hazards` so Pass 2 is splittable!
+        let clear = render_encoder(command, single_target_pass(drawn, LOAD_CLEAR, BLUE));
+        send_void(clear, "endEncoding");
+        let before = recorded_barriers(command);
+
+        // Pass 2 renders into 4x MSAA with MultisampleResolve (store_op = DONT_CARE).
+        let pass_desc = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let color = element_at(send(pass_desc, "colorAttachments"), 0);
+        send_with_object(color, "setTexture:", msaa);
+        send_number(color, "setLoadAction:", LOAD_CLEAR);
+        send_number(color, "setStoreAction:", 2); // MultisampleResolve -> DONT_CARE
+        send_with_object(color, "setResolveTexture:", resolved);
+        let pass = render_encoder(command, pass_desc);
+        fixture.prepare(pass, red);
+        send_with_object(pass, "setRenderPipelineState:", msaa_pipeline);
+        let (set_scissor, scissor_sel) =
+            method::<unsafe extern "C" fn(Id, Sel, encoder::ScissorRect)>(pass, "setScissorRect:");
+        // Half 1: draw red on the left half.
+        set_scissor(
+            pass,
+            scissor_sel,
+            encoder::ScissorRect {
+                x: 0,
+                y: 0,
+                width: HAZARD_SIZE / 2,
+                height: HAZARD_SIZE,
+            },
+        );
+        draw(pass, 3);
+        // Binding `drawn` triggers a mid-pass split!
+        fixture.bind(pass, drawn);
+        // Half 2: draw blue on the right half.
+        set_scissor(
+            pass,
+            scissor_sel,
+            encoder::ScissorRect {
+                x: HAZARD_SIZE / 2,
+                y: 0,
+                width: HAZARD_SIZE / 2,
+                height: HAZARD_SIZE,
+            },
+        );
+        draw(pass, 3);
+        send_void(pass, "endEncoding");
+        assert_eq!(recorded_barriers(command) - before, 1, "one mid-pass split");
+
+        let pixels = fixture.read(command, &[resolved]);
+        let size = HAZARD_SIZE as usize;
+        for y in 0..size {
+            for x in 0..size {
+                let expected = if x < size / 2 { RED_PIXEL } else { BLUE_PIXEL };
+                assert_eq!(
+                    pixels[0][y * size + x],
+                    expected,
+                    "pixel ({x},{y}) must survive mid-pass split even when storeAction discards MSAA"
+                );
+            }
+        }
+    }
+}
+
+/// Contrasting soundness test: when a pass whose storeAction discards MSAA
+/// (`MultisampleResolve` -> `DONT_CARE`) splits mid-pass, Half-1 must still be
+/// preserved into Half-2 under dynamic rendering.
+#[test]
+fn mid_pass_split_preserves_half_one_when_store_is_dont_care() {
+    isolate_metal_fixture!();
+    if let Some(device) = gpu_device() {
+        check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device);
+    }
+}
+
+/// Same mid-pass split soundness test on the legacy `VkRenderPass` path.
+#[test]
+fn mid_pass_split_preserves_half_one_when_store_is_dont_care_without_dynamic_rendering() {
+    isolate_metal_fixture!();
+    if let Some(device) = gpu_device_without_dynamic_rendering() {
+        check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device);
+    }
+}

@@ -11,6 +11,7 @@ pub(crate) const MTL_TEXTURE_TYPE_TEXTURE_BUFFER: u64 = 9;
 pub(crate) const MTL_STORAGE_MODE_SHARED: u64 = 0;
 pub(crate) const MTL_STORAGE_MODE_MANAGED: u64 = 1;
 pub(crate) const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
+pub(crate) const MTL_STORAGE_MODE_MEMORYLESS: u64 = 3;
 
 pub(crate) const MTL_RESOURCE_STORAGE_MODE_SHIFT: u64 = 4;
 pub(crate) const MTL_RESOURCE_STORAGE_MODE_MASK: u64 = 0xf << MTL_RESOURCE_STORAGE_MODE_SHIFT;

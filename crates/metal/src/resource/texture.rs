@@ -282,6 +282,13 @@ pub(crate) fn image_description(descriptor: &TextureDescriptor) -> Option<ImageD
         return None;
     }
     let (image_type, view_type, layers, cube) = descriptor.shape();
+    let mut usage = descriptor.usage;
+    if descriptor.storage_mode == MTL_STORAGE_MODE_MEMORYLESS
+        && (usage & gpu::USAGE_RENDER_TARGET != 0)
+        && (usage & (gpu::USAGE_SHADER_READ | gpu::USAGE_SHADER_WRITE) == 0)
+    {
+        usage |= gpu::USAGE_TRANSIENT_ATTACHMENT;
+    }
     Some(ImageDescription {
         image_type,
         view_type,
@@ -296,7 +303,7 @@ pub(crate) fn image_description(descriptor: &TextureDescriptor) -> Option<ImageD
         levels: descriptor.mipmap_level_count.max(1) as u32,
         layers,
         samples: descriptor.sample_count,
-        usage: descriptor.usage,
+        usage,
         cube,
         components: gpu::pixel_format_components(descriptor.pixel_format),
     })
@@ -527,6 +534,13 @@ pub(super) unsafe extern "C" fn replace_region(
         // `-contents`; an image copy here would name a null `VkImage`.
         return gpu::trace("replaceRegion: of a texture buffer is not supported");
     }
+    if !texture
+        .image
+        .usage
+        .contains(vk::ImageUsageFlags::TRANSFER_DST)
+    {
+        return gpu::trace("replaceRegion: of a memoryless texture is not supported");
+    }
     // Every number below this line came from the guest. A region outside the
     // texture, or a size which overflows, is a Metal programming error and
     // becomes a diagnostic here rather than an invalid `vkCmdCopyBufferToImage`
@@ -691,6 +705,9 @@ pub(super) unsafe extern "C" fn get_bytes_slice(
         return gpu::trace("getBytes: of a texture buffer is not supported".to_string());
     }
     let image = &texture.image;
+    if !image.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+        return gpu::trace("getBytes: of a memoryless texture is not supported".to_string());
+    }
     if image.samples != vk::SampleCountFlags::TYPE_1 {
         return gpu::trace("getBytes: of a multisampled texture".to_string());
     }

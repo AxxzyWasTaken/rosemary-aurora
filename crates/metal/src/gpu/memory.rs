@@ -357,21 +357,31 @@ impl Gpu {
 
     /// Bind a fresh image into a range of the private-image heap, or into
     /// memory of its own where the driver asks for that or the heap cannot
-    /// grow.
+    /// grow. Transient attachments prefer `LAZILY_ALLOCATED` memory where the
+    /// device exposes it.
     fn bind_private_image(
         &self,
         image: vk::Image,
         requirements: &vk::MemoryRequirements,
         dedicated: bool,
+        transient: bool,
     ) -> Result<(Option<vk::DeviceMemory>, Option<(u32, Allocation)>), String> {
-        let memory_type = self
-            .private_memory_type(requirements.memory_type_bits)
-            .ok_or("no Vulkan memory type admits the texture")?;
+        let memory_type = if transient {
+            select_transient_image_memory_type(&self.memory, requirements.memory_type_bits)
+        } else {
+            self.private_memory_type(requirements.memory_type_bits)
+        }
+        .ok_or("no Vulkan memory type admits the texture")?;
+        let lazy_memory = self.memory.memory_types[memory_type as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED);
         let heap = &self.private_images[memory_type as usize];
         let heap = heap.get_or_init(|| Heap::new(memory_type, false));
         // A heap which cannot allocate another block may still leave room
-        // for an allocation of exactly this image's size.
-        let pooled = match dedicated {
+        // for an allocation of exactly this image's size. Lazily allocated
+        // memory is bound directly so tile-only attachments do not reserve a
+        // 64 MiB suballocator block.
+        let pooled = match dedicated || lazy_memory {
             true => None,
             false => heap
                 .allocate(&self.device, requirements.size, requirements.alignment)
@@ -498,28 +508,7 @@ impl Gpu {
                 description.samples
             )
         })?;
-        let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        if description.usage & USAGE_SHADER_READ != 0 {
-            usage |= vk::ImageUsageFlags::SAMPLED;
-        }
-        if description.usage & USAGE_SHADER_WRITE != 0 {
-            usage |= vk::ImageUsageFlags::STORAGE;
-        }
-        if description.usage & USAGE_RENDER_TARGET != 0 || description.usage == 0 {
-            usage |= match aspect_of(description.format) {
-                aspect
-                    if aspect.intersects(
-                        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
-                    ) =>
-                {
-                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                }
-                _ => vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            };
-        }
-        if description.usage == 0 {
-            usage |= vk::ImageUsageFlags::SAMPLED;
-        }
+        let usage = select_image_usage(description.format, description.usage);
         let mut flags = vk::ImageCreateFlags::empty();
         if description.cube {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
@@ -589,10 +578,12 @@ impl Gpu {
             // SAFETY: an image of this device's, referred to by nothing.
             unsafe { self.device.destroy_image(image, None) };
         });
+        let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
         let (requirements, dedicated) = self.image_memory_requirements(*image);
         let (memory, placement) = match placed {
             None => {
-                let memory = self.bind_private_image(*image, &requirements, dedicated)?;
+                let memory =
+                    self.bind_private_image(*image, &requirements, dedicated, transient)?;
                 let memory = Guard::new(memory, |(memory, heap)| {
                     if let Some(memory) = memory {
                         // SAFETY: memory of this device's, bound to nothing
@@ -624,10 +615,14 @@ impl Gpu {
         let levels = description.levels.max(1);
         let layers = description.layers.max(1);
         // Metal's new textures read as zeros; a reused heap range does not.
-        let reused = memory
-            .as_ref()
-            .and_then(|memory| memory.1)
-            .is_some_and(|(_, allocation)| !allocation.pristine);
+        // Transient (memoryless) attachments omit TRANSFER_DST per Vulkan
+        // VUID-VkImageCreateInfo-usage-00963 and have undefined initial contents
+        // in Metal, so they are never cleared via transfer commands.
+        let reused = !transient
+            && memory
+                .as_ref()
+                .and_then(|memory| memory.1)
+                .is_some_and(|(_, allocation)| !allocation.pristine);
         let zeros = match reused && block_extent(description.format) != (1, 1) {
             true => Some(self.zero_source()?),
             false => None,
@@ -1088,9 +1083,17 @@ impl Gpu {
                     .format(resolve.format)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .store_op(if resolve.depth_mode.is_empty() {
+                        vk::AttachmentStoreOp::DONT_CARE
+                    } else {
+                        vk::AttachmentStoreOp::STORE
+                    })
                     .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .stencil_store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_store_op(if resolve.stencil_mode.is_empty() {
+                        vk::AttachmentStoreOp::DONT_CARE
+                    } else {
+                        vk::AttachmentStoreOp::STORE
+                    })
                     .initial_layout(vk::ImageLayout::GENERAL)
                     .final_layout(vk::ImageLayout::GENERAL),
             );
@@ -1372,6 +1375,60 @@ pub(super) fn select_private_memory_type(
         .or_else(|| find_memory_type(memory, bits, empty, empty))
 }
 
+/// Choose Vulkan `VkImageUsageFlags` for an `ImageDescription`.
+///
+/// Render-target-only `MTLStorageModeMemoryless` attachments receive
+/// `TRANSIENT_ATTACHMENT` without `TRANSFER`/`SAMPLED`/`STORAGE` usages so
+/// TBDR drivers can keep them entirely in on-chip tile memory while obeying
+/// VUID-VkImageCreateInfo-usage-00963.
+pub(super) fn select_image_usage(
+    format: vk::Format,
+    description_usage: u64,
+) -> vk::ImageUsageFlags {
+    let attachment = match aspect_of(format) {
+        aspect
+            if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) =>
+        {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        }
+        _ => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+    };
+    let transient = (description_usage & USAGE_TRANSIENT_ATTACHMENT != 0)
+        && (description_usage & USAGE_RENDER_TARGET != 0)
+        && (description_usage & (USAGE_SHADER_READ | USAGE_SHADER_WRITE) == 0);
+    if transient {
+        return attachment | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+    }
+    let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    if description_usage & USAGE_SHADER_READ != 0 {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
+    if description_usage & USAGE_SHADER_WRITE != 0 {
+        usage |= vk::ImageUsageFlags::STORAGE;
+    }
+    if description_usage & USAGE_RENDER_TARGET != 0 || description_usage == 0 {
+        usage |= attachment;
+    }
+    if description_usage == 0 {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
+    usage
+}
+
+/// Choose the memory type for a `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`
+/// image: prefer `LAZILY_ALLOCATED` memory when the device offers it, falling
+/// back to the standard private device-local memory type otherwise.
+pub(super) fn select_transient_image_memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+) -> Option<u32> {
+    let lazy = vk::MemoryPropertyFlags::LAZILY_ALLOCATED;
+    let empty = vk::MemoryPropertyFlags::empty();
+    find_memory_type(memory, bits, vk::MemoryPropertyFlags::DEVICE_LOCAL | lazy, empty)
+        .or_else(|| find_memory_type(memory, bits, lazy, empty))
+        .or_else(|| select_private_memory_type(memory, bits))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1423,6 +1480,48 @@ mod tests {
         // Fallback when only DEVICE_LOCAL host-visible types are admissible
         // even with unified_memory = false (e.g. Lavapipe discrete test mode).
         assert_eq!(select_shared_memory_type(&borealis, u32::MAX, false), Some(0));
+    }
+
+    #[test]
+    fn transient_image_usage_and_memory_type_obey_vuid_and_prefer_lazily_allocated() {
+        use vk::ImageUsageFlags as U;
+        use vk::MemoryPropertyFlags as M;
+
+        let color = select_image_usage(
+            vk::Format::B8G8R8A8_UNORM,
+            USAGE_RENDER_TARGET | USAGE_TRANSIENT_ATTACHMENT,
+        );
+        assert_eq!(color, U::COLOR_ATTACHMENT | U::TRANSIENT_ATTACHMENT);
+        assert!(!color.intersects(U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::STORAGE));
+
+        let depth = select_image_usage(
+            vk::Format::D32_SFLOAT_S8_UINT,
+            USAGE_RENDER_TARGET | USAGE_TRANSIENT_ATTACHMENT,
+        );
+        assert_eq!(depth, U::DEPTH_STENCIL_ATTACHMENT | U::TRANSIENT_ATTACHMENT);
+
+        // Combining SHADER_READ or SHADER_WRITE must drop TRANSIENT_ATTACHMENT
+        // to stay compliant with VUID-VkImageCreateInfo-usage-00963.
+        let sampled = select_image_usage(
+            vk::Format::B8G8R8A8_UNORM,
+            USAGE_RENDER_TARGET | USAGE_SHADER_READ | USAGE_TRANSIENT_ATTACHMENT,
+        );
+        assert!(!sampled.contains(U::TRANSIENT_ATTACHMENT));
+        assert!(sampled.contains(U::COLOR_ATTACHMENT | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST));
+
+        // Prefer DEVICE_LOCAL | LAZILY_ALLOCATED when available, otherwise fall
+        // back cleanly to the Borealis/private memory type.
+        let with_lazy = memory_properties(&[
+            M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
+            M::DEVICE_LOCAL | M::LAZILY_ALLOCATED,
+        ]);
+        assert_eq!(select_transient_image_memory_type(&with_lazy, u32::MAX), Some(1));
+
+        let borealis = memory_properties(&[
+            M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
+            M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
+        ]);
+        assert_eq!(select_transient_image_memory_type(&borealis, u32::MAX), Some(0));
     }
 
     #[test]
