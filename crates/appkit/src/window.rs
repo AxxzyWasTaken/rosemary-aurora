@@ -3379,6 +3379,9 @@ unsafe extern "C" fn user_space_scale_factor(receiver: Id, sel: Sel) -> f64 {
 /// FIXME (ACCURACY): AppKit does not document the scale a view outside every
 /// window converts by.
 pub(crate) fn backing_scale_of_sdl(sdl: sdl3::Window) -> f64 {
+    if let Some(scale) = crate::screen::backing_scale_override() {
+        return scale;
+    }
     if sdl.is_null() {
         return crate::screen::main_window_scale();
     }

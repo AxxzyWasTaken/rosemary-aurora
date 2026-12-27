@@ -182,7 +182,37 @@ fn backing_scale_from_mode(
     }
 }
 
+fn parse_backing_scale(value: &str) -> Option<CGFloat> {
+    match value.trim().parse::<f64>() {
+        Ok(scale) if scale.is_finite() && scale > 0.0 => Some(scale),
+        _ => None,
+    }
+}
+
+/// Optional guest backing scale override from `ROSEMARY_BACKING_SCALE`.
+///
+/// Overrides the `backingScaleFactor` reported to guests via `NSScreen`,
+/// `NSWindow`, `NSView`, and `CAMetalLayer`, while leaving the host swapchain
+/// at its native physical pixel extent so the Metal presenter scales the
+/// rendered drawable across the window.
+pub(crate) fn backing_scale_override() -> Option<CGFloat> {
+    static SCALE: std::sync::LazyLock<Option<CGFloat>> = std::sync::LazyLock::new(|| {
+        let value = std::env::var("ROSEMARY_BACKING_SCALE").ok()?;
+        match parse_backing_scale(&value) {
+            Some(scale) => Some(scale),
+            None => {
+                eprintln!("rosemary: invalid ROSEMARY_BACKING_SCALE {value} - ignoring.");
+                None
+            }
+        }
+    });
+    *SCALE
+}
+
 fn display_backing_scale(display: u32) -> CGFloat {
+    if let Some(scale) = backing_scale_override() {
+        return scale;
+    }
     let is_wayland = sdl3::video::is_wayland();
     let mode_density = if is_wayland {
         sdl3::video::desktop_mode(display).map(|mode| mode.pixel_density)
@@ -201,6 +231,9 @@ fn display_backing_scale(display: u32) -> CGFloat {
 pub(crate) fn main_window_scale() -> CGFloat {
     #[cfg(test)]
     if let Some(scale) = *tests::MAIN_WINDOW_SCALE.lock().unwrap() {
+        return scale;
+    }
+    if let Some(scale) = backing_scale_override() {
         return scale;
     }
     sdl3::video::displays().first().map_or(1.0, |display| {
@@ -1355,6 +1388,18 @@ pub(crate) mod tests {
         assert_eq!(backing_scale_from_mode(false, Some(1.0), 2.0), 2.0);
         assert_eq!(backing_scale_from_mode(false, Some(2.0), 2.0), 2.0);
         assert_eq!(backing_scale_from_mode(false, None, 0.0), 1.0);
+    }
+
+    #[test]
+    fn parse_backing_scale_accepts_positive_finite_and_rejects_invalid() {
+        assert_eq!(parse_backing_scale("1.4"), Some(1.4));
+        assert_eq!(parse_backing_scale(" 1.5 "), Some(1.5));
+        assert_eq!(parse_backing_scale("2"), Some(2.0));
+        assert_eq!(parse_backing_scale("0"), None);
+        assert_eq!(parse_backing_scale("-1.2"), None);
+        assert_eq!(parse_backing_scale("NaN"), None);
+        assert_eq!(parse_backing_scale("inf"), None);
+        assert_eq!(parse_backing_scale("abc"), None);
     }
 
     #[test]
