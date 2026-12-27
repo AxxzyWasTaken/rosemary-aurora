@@ -303,6 +303,8 @@ pub fn bootstrap() {
             "newFunctionWithName:" => new_function_with_name, c"@24@0:8@16";
             "newFunctionWithName:constantValues:error:" => new_function_with_constants,
                 c"@40@0:8@16@24^@32";
+            "newFunctionWithDescriptor:error:" => new_function_with_descriptor,
+                c"@32@0:8@16^@24";
             "newFunctionWithName:constantValues:completionHandler:"
                 => compile::new_function_with_constants, c"v40@0:8@16@24@?32";
             "functionNames" => library_function_names, c"@16@0:8";
@@ -349,6 +351,7 @@ pub fn bootstrap() {
         present::install();
         event::install();
         install_function_constants();
+        install_function_descriptor();
         install_stubs();
         install_labels();
     });
@@ -458,7 +461,7 @@ fn install_stubs() {
 /// Every Metal object and descriptor answers `-label` and `-setLabel:`. A
 /// label is a debugging aid nothing here displays, so it is not kept.
 fn install_labels() {
-    let names: [&std::ffi::CStr; 28] = [
+    let names: [&std::ffi::CStr; 29] = [
         c"RosemaryMTLFence",
         c"RosemaryMTLEvent",
         c"RosemaryMTLSharedEvent",
@@ -466,6 +469,7 @@ fn install_labels() {
         c"MTLHeapDescriptor",
         c"RosemaryMTLHeap",
         c"MTLDepthStencilDescriptor",
+        c"MTLFunctionDescriptor",
         c"MTLRenderPassDescriptor",
         c"MTLRenderPipelineDescriptor",
         c"MTLSamplerDescriptor",

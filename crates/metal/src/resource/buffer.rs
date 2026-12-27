@@ -1,6 +1,7 @@
 use super::*;
 use crate::constants::{MTL_STORAGE_MODE_MANAGED, MTL_STORAGE_MODE_PRIVATE, storage_mode};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Every `MTLBuffer` made and destroyed, with its
 /// length, its `MTLResourceOptions` and how many are live.
@@ -220,6 +221,7 @@ pub(crate) fn wrap_buffer(
             options,
             host,
             mirror: None,
+            gpu_address: AtomicU64::new(0),
         },
     )
 }
@@ -239,6 +241,39 @@ impl Buffer {
             Some(pages) => self.gpu.host_buffer(pages),
             None => self.inner.buffer,
         }
+    }
+
+    /// 64-bit GPU device address of this buffer (`-[MTLBuffer gpuAddress]`),
+    /// cached once resolved.
+    ///
+    /// - `HostPages`: forces a single whole-buffer host import via
+    ///   [`Gpu::host_buffer`] so the returned pointer covers the entire buffer.
+    /// - Managed buffers: addresses the device copy (`mirror`) on discrete
+    ///   GPUs or the single UMA buffer on unified memory.
+    /// - Unmapped private buffers: flushes any pending deferred zero-fill or
+    ///   initial upload before handing out the raw address.
+    /// - Placed heap buffers: `vkGetBufferDeviceAddress` returns the address
+    ///   at the buffer's bound memory offset.
+    pub(crate) fn gpu_address(&self) -> u64 {
+        let cached = self.gpu_address.load(Ordering::Acquire);
+        if cached != 0 {
+            return cached;
+        }
+        if !self.gpu.buffer_device_address {
+            return 0;
+        }
+        let buffer = self.device_buffer();
+        if buffer == vk::Buffer::null() {
+            return 0;
+        }
+        if self.inner.private && self.inner.allocation.contents.is_null() {
+            self.gpu.flush_deferred_buffer(buffer);
+        }
+        let address = self.gpu.buffer_device_address(buffer);
+        if address != 0 {
+            self.gpu_address.store(address, Ordering::Release);
+        }
+        address
     }
 
     /// The buffer and offset the device sees `offset..offset + size` of this
@@ -288,6 +323,12 @@ pub(super) unsafe extern "C" fn buffer_length(receiver: Id, _sel: Sel) -> usize 
 pub(super) unsafe extern "C" fn buffer_storage_mode(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
     storage_mode(unsafe { object::body::<Buffer>(receiver) }.options)
+}
+
+/// `-[MTLBuffer gpuAddress]`.
+pub(super) unsafe extern "C" fn buffer_gpu_address(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: a buffer of this crate's.
+    unsafe { object::body_ref::<Buffer>(receiver) }.gpu_address()
 }
 
 /// `-[MTLBuffer dealloc]`.

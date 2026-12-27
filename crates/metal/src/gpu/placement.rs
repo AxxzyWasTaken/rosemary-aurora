@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use super::memory::BUFFER_USAGE;
 use super::*;
 
 /// A placement heap's memory. Every resource placed in it holds a reference,
@@ -30,9 +29,14 @@ impl Placement {
         let memory_type = gpu
             .private_memory_type(bits)
             .ok_or("no device-local Vulkan memory type holds both buffers and images")?;
-        let info = vk::MemoryAllocateInfo::default()
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(memory_type);
+        if gpu.buffer_device_address {
+            info = info.push_next(&mut flags);
+        }
         // SAFETY: a well-formed allocation on this live device.
         let memory = unsafe { gpu.device.allocate_memory(&info, None) }
             .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
@@ -55,9 +59,14 @@ impl Placement {
         let memory_type = gpu
             .shared_memory_type(bits)
             .ok_or("no host-visible coherent memory type holds both buffers and images")?;
-        let info = vk::MemoryAllocateInfo::default()
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(memory_type);
+        if gpu.buffer_device_address {
+            info = info.push_next(&mut flags);
+        }
         // SAFETY: a well-formed allocation on this live device.
         let memory = unsafe { gpu.device.allocate_memory(&info, None) }
             .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
@@ -164,7 +173,7 @@ impl Gpu {
     fn new_buffer(&self, length: u64) -> Result<vk::Buffer, String> {
         let info = vk::BufferCreateInfo::default()
             .size(length.max(4))
-            .usage(BUFFER_USAGE)
+            .usage(self.buffer_usage())
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a well-formed create info on this live device.
         unsafe { self.device.create_buffer(&info, None) }

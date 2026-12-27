@@ -1,6 +1,7 @@
 use super::*;
 use crate::constants::*;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) struct Texture {
     pub argument: crate::argument::Token,
@@ -18,6 +19,9 @@ pub(crate) struct Texture {
     /// retained; null for a texture with an image.
     pub texel_view: vk::BufferView,
     buffer: Id,
+    /// Slot in the global bindless descriptor set (`1..capacity`), or `0`
+    /// before first query / when bindless textures are unavailable.
+    bindless_slot: AtomicU32,
 }
 
 impl Texture {
@@ -46,6 +50,36 @@ impl Texture {
     /// Whether this is a view of a buffer's memory, which has no image.
     pub fn is_texture_buffer(&self) -> bool {
         self.texel_view != vk::BufferView::null()
+    }
+
+    /// The texture's slot in the device's global bindless sampled-image table
+    /// (`1..capacity`), allocated lazily on first use, or `0` if this is a
+    /// texture buffer or bindless textures are unavailable.
+    pub fn bindless_slot(&self) -> u32 {
+        let existing = self.bindless_slot.load(Ordering::Acquire);
+        if existing != 0 {
+            return existing;
+        }
+        if self.is_texture_buffer() || self.image.view == vk::ImageView::null() {
+            return 0;
+        }
+        let allocated = self.gpu.allocate_bindless_texture(self.image.view);
+        if allocated == 0 {
+            return 0;
+        }
+        match self.bindless_slot.compare_exchange(
+            0,
+            allocated,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => allocated,
+            Err(winner) => {
+                // Another thread won the lazy initialization race.
+                self.gpu.retire_bindless_texture(allocated);
+                winner
+            }
+        }
     }
 
     /// The bytes `-[MTLDevice currentAllocatedSize]` counts this texture as.
@@ -138,6 +172,10 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
         .argument
         .unregister();
     let texture = unsafe { object::body::<Texture>(receiver) };
+    let bindless_slot = texture.bindless_slot.swap(0, Ordering::AcqRel);
+    if bindless_slot != 0 && !leaking() {
+        texture.gpu.retire_bindless_texture(bindless_slot);
+    }
     crate::account(-texture.accounted());
     heap::leave(receiver);
     let views = texture
@@ -229,6 +267,7 @@ pub(crate) fn new_internal_attachment(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            bindless_slot: AtomicU32::new(0),
         },
     );
     // SAFETY: the texture this function just made.
@@ -267,6 +306,7 @@ pub(crate) fn new_texture_in(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            bindless_slot: AtomicU32::new(0),
         },
     );
     // SAFETY: the texture this call just made.
@@ -335,6 +375,7 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            bindless_slot: AtomicU32::new(0),
         },
     )
 }
@@ -1293,6 +1334,7 @@ fn texture_view(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            bindless_slot: AtomicU32::new(0),
         },
     )
 }
@@ -1300,6 +1342,13 @@ fn texture_view(
 pub(super) unsafe extern "C" fn texture_parent(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a texture of this crate's.
     unsafe { object::body_ref::<Texture>(receiver) }.parent
+}
+
+/// `-[MTLTexture gpuResourceID]`: returns `MTLResourceID` (`uint64_t _impl`)
+/// carrying the texture's slot in the global bindless descriptor set.
+pub(super) unsafe extern "C" fn texture_gpu_resource_id(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: a texture of this crate's.
+    u64::from(unsafe { object::body_ref::<Texture>(receiver) }.bindless_slot())
 }
 
 /// `+[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:width:resourceOptions:usage:]`.
@@ -1392,6 +1441,7 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
             attachment_views: Mutex::default(),
             texel_view,
             buffer: objc::arc::retain(receiver),
+            bindless_slot: AtomicU32::new(0),
         },
     )
 }

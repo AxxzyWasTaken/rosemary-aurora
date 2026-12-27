@@ -123,6 +123,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         "MTLPipelineBufferDescriptor",
         "MTLPipelineBufferDescriptorArray",
         "MTLFunctionConstantValues",
+        "MTLFunctionDescriptor",
         "MTLStageInputOutputDescriptor",
         "MTLSharedEventListener",
         "MTLCommandBufferDescriptor",

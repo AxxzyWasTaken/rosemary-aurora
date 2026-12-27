@@ -9,36 +9,51 @@ use std::sync::RwLock;
 // Argument bytes are guest-writable and may be copied. Never interpret a
 // word supplied by the guest as an object pointer or a Vulkan handle.
 #[derive(Default)]
-pub(crate) struct Token(OnceLock<u64>);
+pub(crate) struct Token(OnceLock<(usize, u64)>);
 
 #[static_init::dynamic]
-static RESOURCES: RwLock<FastMap<u64, (usize, Kind, usize)>> = RwLock::new(FastMap::default());
+static RESOURCES: RwLock<FastMap<(usize, u64), (usize, Kind)>> = RwLock::new(FastMap::default());
+
+/// First synthetic argument token, strictly above the global bindless texture
+/// table range (`1..MAX_BINDLESS_TEXTURES`) so texture bindless slots and
+/// synthetic buffer/sampler tokens never collide.
+const FIRST_SYNTHETIC_TOKEN: u64 = 0x1_0000;
 
 impl Token {
-    fn register(&self, id: Id, kind: Kind, gpu: &Gpu) -> u64 {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        *self.0.get_or_init(|| {
-            let token = NEXT.fetch_add(1, Ordering::Relaxed);
-            RESOURCES
-                .write()
-                .unwrap()
-                .insert(token, (id as usize, kind, std::ptr::from_ref(gpu) as usize));
-            token
-        })
+    pub(crate) fn register(&self, id: Id, kind: Kind, gpu: &Gpu) -> u64 {
+        self.register_with(id, kind, gpu, None)
+    }
+
+    pub(crate) fn register_with(&self, id: Id, kind: Kind, gpu: &Gpu, preferred: Option<u64>) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(FIRST_SYNTHETIC_TOKEN);
+        let owner = std::ptr::from_ref(gpu) as usize;
+        self.0
+            .get_or_init(|| {
+                let token = preferred
+                    .filter(|&slot| slot != 0)
+                    .unwrap_or_else(|| NEXT.fetch_add(1, Ordering::Relaxed));
+                RESOURCES
+                    .write()
+                    .unwrap()
+                    .insert((owner, token), (id as usize, kind));
+                (owner, token)
+            })
+            .1
     }
 
     pub(crate) fn unregister(&self) {
-        if let Some(token) = self.0.get() {
-            RESOURCES.write().unwrap().remove(token);
+        if let Some(key) = self.0.get() {
+            RESOURCES.write().unwrap().remove(key);
         }
     }
 }
 
 /// A +1 reference, held until the command buffer takes ownership.
 pub(crate) fn resolve(token: u64, kind: Kind, gpu: &Gpu) -> Option<Id> {
+    let owner = std::ptr::from_ref(gpu) as usize;
     let resources = RESOURCES.read().unwrap();
-    let &(address, actual, owner) = resources.get(&token)?;
-    if actual != kind || owner != std::ptr::from_ref(gpu) as usize {
+    let &(address, actual) = resources.get(&(owner, token))?;
+    if actual != kind {
         return None;
     }
     let id = address as Id;
@@ -416,7 +431,9 @@ impl Encoder {
                     if !std::ptr::eq(t.gpu, gpu) {
                         return None;
                     }
-                    t.argument.register(id, kind, gpu)
+                    let slot = t.bindless_slot();
+                    t.argument
+                        .register_with(id, kind, gpu, (slot != 0).then_some(u64::from(slot)))
                 }
                 Kind::Sampler if object::is_kind(id, c"RosemaryMTLSamplerState") => {
                     let s = unsafe { object::body_ref::<resource::SamplerState>(id) };

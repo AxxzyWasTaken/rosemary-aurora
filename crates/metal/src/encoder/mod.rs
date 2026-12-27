@@ -56,8 +56,9 @@ use crate::gpu::{
 };
 use crate::object::{self, methods};
 use crate::pipeline::{
-    BUFFER_SET, ComputePipeline, DepthStencilKey, Layouts, RenderDynamicState, RenderPipeline,
-    RenderVariantKey, SETS, STAGES, SlotSet, Table, binding_type, stage_slot,
+    BUFFER_SET, ComputeAbi, ComputePipeline, DepthStencilKey, Layouts, PsbPushConstants,
+    RenderDynamicState, RenderPipeline, RenderVariantKey, SETS, STAGES, SlotSet, Table,
+    binding_type, bucket_workgroup_mem_u32_count, stage_slot,
 };
 use crate::resource::{Buffer, DepthStencilState, SamplerState, Texture};
 use crate::stats::{self, Counter};
@@ -240,6 +241,10 @@ const UPLOAD_ALIGNMENT: u64 = 16;
 #[derive(Default)]
 struct BindPoint {
     pipeline: vk::Pipeline,
+    /// Whether the currently bound descriptor sets on this bind point belong
+    /// to a PSB pipeline layout (which carries a 48-byte push-constant range
+    /// and is therefore incompatible with logical descriptor-set layouts).
+    psb: bool,
     layouts: [vk::DescriptorSetLayout; SETS],
     sets: [vk::DescriptorSet; SETS],
     /// The buffer set's dynamic offsets, bound with it.
@@ -325,6 +330,9 @@ pub(crate) struct Encoder {
     buffers: [[BufferBinding; SLOTS]; STAGES],
     textures: [[Id; SLOTS]; STAGES],
     samplers: [[Id; SLOTS]; STAGES],
+    /// Dynamic threadgroup shared memory lengths in bytes, set via
+    /// `-setThreadgroupMemoryLength:atIndex:`.
+    threadgroup_memory_lengths: [u64; SLOTS],
     stencil_reference: u32,
     cull_mode: u64,
     winding: u64,
@@ -371,7 +379,7 @@ pub(crate) struct Encoder {
     /// The per-draw state this encoder last recorded, where the device sets
     /// it per draw; `None` until the first draw, as nothing is inherited.
     render_dynamic: Option<RenderDynamicState>,
-    compute_variant: Option<(Id, [u32; 3], vk::Pipeline)>,
+    compute_variant: Option<(Id, ([u32; 3], u32), vk::Pipeline)>,
     /// A render encoder's attachment images, all of them written.
     attachments: Vec<(vk::Image, vk::ImageAspectFlags)>,
     /// The tracked images a blit encoder's copies wrote and read.
@@ -1006,8 +1014,11 @@ pub(crate) fn install() {
         "memoryBarrierWithResources:count:" => memory_barrier, c"v32@0:8^@16Q24";
         "memoryBarrierWithResources:count:afterStages:beforeStages:" => memory_barrier,
             c"v48@0:8^@16Q24Q32Q40";
-        "useResource:usage:stages:" => order_after_earlier_passes, c"v40@0:8@16Q24Q32";
-        "useHeap:" => order_after_earlier_passes, c"v24@0:8@16";
+        "useResource:usage:stages:" => use_resource_stages, c"v40@0:8@16Q24Q32";
+        "useHeap:" => use_heap, c"v24@0:8@16";
+        "useHeap:stages:" => use_heap_stages, c"v32@0:8@16Q24";
+        "useHeaps:count:" => use_heaps, c"v32@0:8r^@16Q24";
+        "useHeaps:count:stages:" => use_heaps_stages, c"v40@0:8r^@16Q24Q32";
         "setStencilFrontReferenceValue:backReferenceValue:" => set_stencil_references,
             c"v24@0:8I16I20";
         "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
@@ -1027,10 +1038,10 @@ pub(crate) fn install() {
         "popDebugGroup" => crate::no_op, c"v16@0:8";
         "insertDebugSignpost:" => crate::no_op, c"v24@0:8@16";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
-        "useResource:usage:" => order_after_earlier_passes, c"v32@0:8@16Q24";
-        "useResources:count:usage:" => order_after_earlier_passes, c"v40@0:8r^@16Q24Q32";
-        "useResources:count:usage:stages:" => order_after_earlier_passes, c"v48@0:8r^@16Q24Q32Q40";
-        "setThreadgroupMemoryLength:atIndex:" => crate::no_op, c"v32@0:8Q16Q24";
+        "useResource:usage:" => use_resource, c"v32@0:8@16Q24";
+        "useResources:count:usage:" => use_resources, c"v40@0:8r^@16Q24Q32";
+        "useResources:count:usage:stages:" => use_resources_stages, c"v48@0:8r^@16Q24Q32Q40";
+        "setThreadgroupMemoryLength:atIndex:" => set_threadgroup_memory_length, c"v32@0:8Q16Q24";
         "fillBuffer:range:value:" => fill_buffer, c"v48@0:8@16{_NSRange=QQ}24C40";
         "setVisibilityResultMode:offset:" => set_visibility_result_mode, c"v32@0:8Q16Q24";
     });

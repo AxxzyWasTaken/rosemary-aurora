@@ -1,3 +1,4 @@
+mod bindless;
 mod clock;
 mod deferred;
 mod format;
@@ -62,6 +63,8 @@ pub(crate) fn combined_depth_stencil_format(
         _ => None,
     }
 }
+#[cfg(test)]
+pub(crate) use bindless::{MAX_BINDLESS_TEXTURES, STATIC_SAMPLER_SPECS};
 pub(crate) use guard::{Guard, GuardedVec};
 pub use host::HostPages;
 pub use memory::Fill;
@@ -77,6 +80,7 @@ type DescriptorLayouts = HashMap<DescriptorLayoutKey, vk::DescriptorSetLayout>;
 // structures and structure types alias the EXT spellings exactly, so only the
 // extension name needs spelling locally until ash carries the newer headers.
 const ROBUSTNESS_2_KHR: &std::ffi::CStr = c"VK_KHR_robustness2";
+const SHADER_ATOMIC_FLOAT_EXT: &std::ffi::CStr = c"VK_EXT_shader_atomic_float";
 
 #[derive(Clone, Copy)]
 struct DeviceCapabilities {
@@ -89,6 +93,13 @@ struct DeviceCapabilities {
     sampler_mirror_clamp_to_edge: bool,
     host_query_reset: bool,
     timeline_semaphores: bool,
+    buffer_device_address: bool,
+    scalar_block_layout: bool,
+    vulkan_memory_model: bool,
+    bindless_textures: bool,
+    subgroup_size_control: bool,
+    compute_full_subgroups: bool,
+    atomic_float_add: bool,
     /// Whether culling, winding, depth and stencil state may be set per draw,
     /// as `VK_EXT_extended_dynamic_state` - core in Vulkan 1.3 - allows.
     extended_dynamic_state: bool,
@@ -296,6 +307,24 @@ pub struct Gpu {
     pub(crate) host_image_copy: Option<ash::ext::host_image_copy::Device>,
     /// Bytes of host pages imported, for `ROSEMARY_METAL_STATS`.
     host_imported: std::sync::atomic::AtomicU64,
+    /// Whether `VK_KHR_buffer_device_address` / Vulkan 1.2 `bufferDeviceAddress`
+    /// is enabled on this logical device.
+    pub buffer_device_address: bool,
+    /// Whether Vulkan 1.2 `scalarBlockLayout` is enabled.
+    pub scalar_block_layout: bool,
+    /// Whether Vulkan 1.2 `vulkanMemoryModel` is enabled.
+    pub vulkan_memory_model: bool,
+    /// Whether the global bindless sampled-image descriptor table is enabled.
+    pub bindless_textures: bool,
+    /// Whether compute pipelines may request `requiredSubgroupSize = 32` with
+    /// `REQUIRE_FULL_SUBGROUPS`.
+    pub subgroup_size_32: bool,
+    /// Whether `VK_EXT_shader_atomic_float` `shaderBufferFloat32AtomicAdd` is
+    /// enabled.
+    pub atomic_float_add: bool,
+    /// Global bindless sampled-image and static-sampler set (Set 0 for PSB
+    /// compute pipelines), when `bindless_textures` is enabled.
+    bindless: Option<bindless::BindlessTable>,
 }
 
 /// What importing a dma-buf as an image takes.
@@ -466,11 +495,26 @@ fn create_device(
         sampler_mirror_clamp_to_edge: capabilities.sampler_mirror_clamp_to_edge.into(),
         host_query_reset: capabilities.host_query_reset.into(),
         timeline_semaphore: capabilities.timeline_semaphores.into(),
+        buffer_device_address: capabilities.buffer_device_address.into(),
+        scalar_block_layout: capabilities.scalar_block_layout.into(),
+        vulkan_memory_model: capabilities.vulkan_memory_model.into(),
+        descriptor_indexing: capabilities.bindless_textures.into(),
+        runtime_descriptor_array: capabilities.bindless_textures.into(),
+        shader_sampled_image_array_non_uniform_indexing: capabilities.bindless_textures.into(),
+        descriptor_binding_partially_bound: capabilities.bindless_textures.into(),
+        descriptor_binding_sampled_image_update_after_bind: capabilities.bindless_textures.into(),
+        descriptor_binding_variable_descriptor_count: capabilities.bindless_textures.into(),
         ..Default::default()
     };
     let mut v13 = vk::PhysicalDeviceVulkan13Features {
         shader_demote_to_helper_invocation: target.demote_to_helper_invocation.into(),
         dynamic_rendering: capabilities.dynamic_rendering.into(),
+        subgroup_size_control: capabilities.subgroup_size_control.into(),
+        compute_full_subgroups: capabilities.compute_full_subgroups.into(),
+        ..Default::default()
+    };
+    let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT {
+        shader_buffer_float32_atomic_add: capabilities.atomic_float_add.into(),
         ..Default::default()
     };
     let mut extended_dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {
@@ -587,6 +631,9 @@ fn create_device(
     }
     if capabilities.host_image_copy {
         create_info = create_info.push_next(&mut host_image_copy);
+    }
+    if capabilities.atomic_float_add {
+        create_info = create_info.push_next(&mut atomic_float);
     }
     // SAFETY: all feature structures and borrowed create-info data live
     // across the call, and every enabled bit came from the adapter query.
@@ -819,6 +866,40 @@ impl Gpu {
         let host_query_reset = v12.is_some_and(|v12| v12.host_query_reset == vk::TRUE);
         // `MTLEvent`s are timeline semaphores, which Vulkan 1.2 requires.
         let timeline_semaphores = v12.is_some_and(|v12| v12.timeline_semaphore == vk::TRUE);
+        let buffer_device_address = v12.is_some_and(|v12| v12.buffer_device_address == vk::TRUE);
+        let scalar_block_layout = v12.is_some_and(|v12| v12.scalar_block_layout == vk::TRUE);
+        let vulkan_memory_model = v12.is_some_and(|v12| v12.vulkan_memory_model == vk::TRUE);
+        let bindless_textures_supported = v12.is_some_and(|v12| {
+            v12.descriptor_indexing == vk::TRUE
+                && v12.runtime_descriptor_array == vk::TRUE
+                && v12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+                && v12.descriptor_binding_partially_bound == vk::TRUE
+                && v12.descriptor_binding_sampled_image_update_after_bind == vk::TRUE
+                && v12.descriptor_binding_variable_descriptor_count == vk::TRUE
+        });
+        let max_bindless_sampled_images = if bindless_textures_supported {
+            let mut v12_props = vk::PhysicalDeviceVulkan12Properties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v12_props);
+            // SAFETY: the device reports Vulkan 1.2 and both structures live
+            // across the query.
+            unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+            v12_props.max_descriptor_set_update_after_bind_sampled_images
+        } else {
+            0
+        };
+        let bindless_textures_requested =
+            bindless_textures_supported && max_bindless_sampled_images >= 2;
+        let atomic_float_add = has(SHADER_ATOMIC_FLOAT_EXT) && {
+            let mut atomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut atomic);
+            // SAFETY: the extension is advertised and both structures live
+            // across the query.
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+            atomic.shader_buffer_float32_atomic_add == vk::TRUE
+        };
+        if atomic_float_add {
+            enabled.push(SHADER_ATOMIC_FLOAT_EXT.as_ptr());
+        }
         let (mirror_clamp_feature, mirror_clamp_extension) = mirror_clamp_support(
             mirror_clamp_feature,
             has(ash::khr::sampler_mirror_clamp_to_edge::NAME),
@@ -1000,13 +1081,28 @@ impl Gpu {
         // its feature are enabled. Enabling them is legal on 1.3 and makes the
         // PS epilog path work; keep it behind the feature query so a driver
         // which does not offer it falls back to pipeline-per-state.
-        let dynamic_rendering = target.vulkan_version >= (1, 3) && {
+        let v13 = (target.vulkan_version >= (1, 3)).then(|| {
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut v13);
             // SAFETY: the device reports Vulkan 1.3 and both structures live
             // across the query.
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
-            v13.dynamic_rendering == vk::TRUE
+            v13
+        });
+        let dynamic_rendering = v13.is_some_and(|v13| v13.dynamic_rendering == vk::TRUE);
+        let subgroup_size_control = v13.is_some_and(|v13| v13.subgroup_size_control == vk::TRUE);
+        let compute_full_subgroups = v13.is_some_and(|v13| v13.compute_full_subgroups == vk::TRUE);
+        let subgroup_size_32 = subgroup_size_control && compute_full_subgroups && {
+            let mut v13_props = vk::PhysicalDeviceVulkan13Properties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v13_props);
+            // SAFETY: the device reports Vulkan 1.3 and both structures live
+            // across the query.
+            unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+            v13_props.min_subgroup_size <= 32
+                && v13_props.max_subgroup_size >= 32
+                && v13_props
+                    .required_subgroup_size_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE)
         };
         #[cfg(test)]
         let dynamic_rendering = dynamic_rendering
@@ -1075,6 +1171,13 @@ impl Gpu {
                 sampler_mirror_clamp_to_edge: mirror_clamp_feature,
                 host_query_reset,
                 timeline_semaphores,
+                buffer_device_address,
+                scalar_block_layout,
+                vulkan_memory_model,
+                bindless_textures: bindless_textures_requested,
+                subgroup_size_control,
+                compute_full_subgroups,
+                atomic_float_add,
                 extended_dynamic_state,
                 dynamic_rendering,
                 dynamic_raster,
@@ -1155,8 +1258,20 @@ impl Gpu {
         } else {
             vk::Sampler::null()
         };
+        let bindless = if bindless_textures_requested {
+            match bindless::BindlessTable::new(&device, max_bindless_sampled_images) {
+                Ok(table) => Some(table),
+                Err(reason) => {
+                    trace(format!("bindless texture table disabled: {reason}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let bindless_textures = bindless.is_some();
 
-        Ok(Self {
+        let gpu = Self {
             device,
             physical,
             queue_family,
@@ -1225,8 +1340,81 @@ impl Gpu {
             host_import,
             host_image_copy,
             host_imported: std::sync::atomic::AtomicU64::new(0),
+            buffer_device_address,
+            scalar_block_layout,
+            vulkan_memory_model,
+            bindless_textures,
+            subgroup_size_32,
+            atomic_float_add,
+            bindless,
             calibration,
-        })
+        };
+        trace(format!(
+            "metal3 capabilities: bda={} scalar={} memory_model={} bindless={} subgroup32={} atomic_f32_add={}",
+            gpu.buffer_device_address,
+            gpu.scalar_block_layout,
+            gpu.vulkan_memory_model,
+            gpu.bindless_textures,
+            gpu.subgroup_size_32,
+            gpu.atomic_float_add,
+        ));
+        Ok(gpu)
+    }
+}
+
+impl Gpu {
+    /// Descriptor set layout of the global bindless Set 0, or null if bindless
+    /// textures are unavailable.
+    pub(crate) fn bindless_layout(&self) -> vk::DescriptorSetLayout {
+        self.bindless
+            .as_ref()
+            .map_or(vk::DescriptorSetLayout::null(), |table| table.layout)
+    }
+
+    /// Global bindless descriptor set (Set 0), or null if unavailable.
+    pub(crate) fn bindless_set(&self) -> vk::DescriptorSet {
+        self.bindless
+            .as_ref()
+            .map_or(vk::DescriptorSet::null(), |table| table.set)
+    }
+
+    /// Allocate a non-zero bindless sampled-image slot for `view`, returning
+    /// `0` if bindless textures are unavailable or exhausted.
+    pub(crate) fn allocate_bindless_texture(&self, view: vk::ImageView) -> u32 {
+        let Some(table) = &self.bindless else {
+            return 0;
+        };
+        table
+            .allocate(
+                &self.device,
+                view,
+                self.submissions.completed_serial(),
+                self.deferred_in_flight_idle(),
+            )
+            .unwrap_or(0)
+    }
+
+    /// Defer recycling of `slot` until every currently submitted GPU batch has
+    /// retired.
+    pub(crate) fn retire_bindless_texture(&self, slot: u32) {
+        if let Some(table) = &self.bindless {
+            table.retire(slot, self.submissions.current_serial());
+        }
+    }
+
+    /// Reclaim retired bindless texture slots whose GPU work has completed.
+    pub(crate) fn reclaim_bindless_slots(&self) {
+        if let Some(table) = &self.bindless {
+            table.reclaim(
+                self.submissions.completed_serial(),
+                self.deferred_in_flight_idle(),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bindless_capacity(&self) -> u32 {
+        self.bindless.as_ref().map_or(0, |table| table.capacity())
     }
 }
 

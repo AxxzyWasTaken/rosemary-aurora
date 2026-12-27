@@ -269,8 +269,11 @@ impl Submission {
             command_buffer: self.command_buffer,
             fence: self.fence,
         });
+        let completed_serial = self.serial;
+        let gpu = self.gpu;
         self.completion
             .finish(if result.is_ok() { 4 } else { 5 }, gpu_times);
+        gpu.submissions.mark_completed(completed_serial);
         let object = self.object.as_id();
         for block in self.completed_handlers.drain(..) {
             // SAFETY: `objc_retainBlock` returned a live block, whose reference this

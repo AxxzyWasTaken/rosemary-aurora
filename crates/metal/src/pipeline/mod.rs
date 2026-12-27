@@ -29,7 +29,11 @@ use descriptor::*;
 use enums::*;
 use render::render_pipeline_dealloc;
 
-pub(crate) use compute::ComputePipeline;
+#[cfg(test)]
+pub(crate) use compute::WORKGROUP_MEM_SPEC_ID;
+pub(crate) use compute::{
+    ComputeAbi, ComputePipeline, PsbPushConstants, bucket_workgroup_mem_u32_count,
+};
 pub(crate) use render::{
     COLOR_ATTACHMENTS, ColorAttachment, DepthStencilKey, RenderDynamicState, RenderPipeline,
     RenderPipelineDescriptor, RenderVariantKey,

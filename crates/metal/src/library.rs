@@ -836,6 +836,180 @@ pub(super) fn install_function_constants() {
     });
 }
 
+/// `MTLFunctionDescriptor`: describes a Metal function lookup and optional
+/// specialization constants (`-[MTLLibrary newFunctionWithDescriptor:error:]`).
+pub(super) struct FunctionDescriptor {
+    name: Id,
+    specialized_name: Id,
+    constant_values: Id,
+    options: u64,
+    binary_archives: Id,
+}
+
+impl FunctionDescriptor {
+    fn empty() -> Self {
+        Self {
+            name: std::ptr::null_mut(),
+            specialized_name: std::ptr::null_mut(),
+            constant_values: std::ptr::null_mut(),
+            options: 0,
+            binary_archives: std::ptr::null_mut(),
+        }
+    }
+}
+
+unsafe extern "C" fn function_descriptor_factory(_class: Id, _sel: Sel) -> Id {
+    objc::arc::autorelease(object::make(
+        c"MTLFunctionDescriptor",
+        FunctionDescriptor::empty(),
+    ))
+}
+
+unsafe extern "C" fn function_descriptor_init(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a freshly allocated `MTLFunctionDescriptor`.
+    unsafe { object::init(receiver, FunctionDescriptor::empty()) };
+    receiver
+}
+
+unsafe extern "C" fn function_descriptor_dealloc(receiver: Id, _sel: Sel) {
+    // SAFETY: an `MTLFunctionDescriptor` initialized by `init` or `make`.
+    let desc = unsafe { object::body::<FunctionDescriptor>(receiver) };
+    objc::arc::release(std::mem::replace(&mut desc.name, std::ptr::null_mut()));
+    objc::arc::release(std::mem::replace(
+        &mut desc.specialized_name,
+        std::ptr::null_mut(),
+    ));
+    objc::arc::release(std::mem::replace(
+        &mut desc.constant_values,
+        std::ptr::null_mut(),
+    ));
+    objc::arc::release(std::mem::replace(
+        &mut desc.binary_archives,
+        std::ptr::null_mut(),
+    ));
+    objc::arc::finalize(receiver);
+}
+
+unsafe extern "C" fn function_descriptor_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: an `MTLFunctionDescriptor` of this crate's.
+    let desc = unsafe { object::body_ref::<FunctionDescriptor>(receiver) };
+    object::make(
+        c"MTLFunctionDescriptor",
+        FunctionDescriptor {
+            name: objc::arc::retain(desc.name),
+            specialized_name: objc::arc::retain(desc.specialized_name),
+            constant_values: objc::arc::retain(desc.constant_values),
+            options: desc.options,
+            binary_archives: objc::arc::retain(desc.binary_archives),
+        },
+    )
+}
+
+unsafe extern "C" fn function_descriptor_object(receiver: Id, sel: Sel) -> Id {
+    // SAFETY: an `MTLFunctionDescriptor` of this crate's.
+    let desc = unsafe { object::body_ref::<FunctionDescriptor>(receiver) };
+    // SAFETY: a selector the runtime owns.
+    match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
+        b"name" => desc.name,
+        b"specializedName" => desc.specialized_name,
+        b"constantValues" => desc.constant_values,
+        b"binaryArchives" => desc.binary_archives,
+        _ => unreachable!("only registered MTLFunctionDescriptor getters reach this method"),
+    }
+}
+
+unsafe extern "C" fn function_descriptor_set_object(receiver: Id, sel: Sel, value: Id) {
+    // SAFETY: an `MTLFunctionDescriptor` of this crate's.
+    let desc = unsafe { object::body::<FunctionDescriptor>(receiver) };
+    // SAFETY: a selector the runtime owns.
+    let slot = match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
+        b"setName:" => &mut desc.name,
+        b"setSpecializedName:" => &mut desc.specialized_name,
+        b"setConstantValues:" => &mut desc.constant_values,
+        b"setBinaryArchives:" => &mut desc.binary_archives,
+        _ => unreachable!("only registered MTLFunctionDescriptor setters reach this method"),
+    };
+    objc::arc::release(std::mem::replace(slot, objc::arc::retain(value)));
+}
+
+unsafe extern "C" fn function_descriptor_options(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: an `MTLFunctionDescriptor` of this crate's.
+    unsafe { object::body_ref::<FunctionDescriptor>(receiver) }.options
+}
+
+unsafe extern "C" fn function_descriptor_set_options(receiver: Id, _sel: Sel, value: u64) {
+    // SAFETY: an `MTLFunctionDescriptor` of this crate's.
+    unsafe { object::body::<FunctionDescriptor>(receiver) }.options = value;
+}
+
+pub(super) fn install_function_descriptor() {
+    let class = object::register::<FunctionDescriptor>(c"MTLFunctionDescriptor");
+    methods!(class.metaclass(), {
+        "functionDescriptor" => function_descriptor_factory, c"@16@0:8";
+    });
+    methods!(class, {
+        "init" => function_descriptor_init, c"@16@0:8";
+        "dealloc" => function_descriptor_dealloc, c"v16@0:8";
+        "copyWithZone:" => function_descriptor_copy, c"@24@0:8^{_NSZone=}16";
+        "name" => function_descriptor_object, c"@16@0:8";
+        "setName:" => function_descriptor_set_object, c"v24@0:8@16";
+        "specializedName" => function_descriptor_object, c"@16@0:8";
+        "setSpecializedName:" => function_descriptor_set_object, c"v24@0:8@16";
+        "constantValues" => function_descriptor_object, c"@16@0:8";
+        "setConstantValues:" => function_descriptor_set_object, c"v24@0:8@16";
+        "options" => function_descriptor_options, c"Q16@0:8";
+        "setOptions:" => function_descriptor_set_options, c"v24@0:8Q16";
+        "binaryArchives" => function_descriptor_object, c"@16@0:8";
+        "setBinaryArchives:" => function_descriptor_set_object, c"v24@0:8@16";
+    });
+}
+
+/// `-[MTLLibrary newFunctionWithDescriptor:error:]`.
+pub(super) unsafe extern "C" fn new_function_with_descriptor(
+    receiver: Id,
+    _sel: Sel,
+    descriptor: Id,
+    error: *mut Id,
+) -> Id {
+    if !error.is_null() {
+        // SAFETY: the guest passed a writable `NSError **`.
+        unsafe { *error = std::ptr::null_mut() };
+    }
+    if !object::is_kind(descriptor, c"MTLFunctionDescriptor") {
+        return fail_library(
+            error,
+            "newFunctionWithDescriptor:error: requires an MTLFunctionDescriptor",
+        );
+    }
+    // SAFETY: checked `MTLFunctionDescriptor` above.
+    let desc = unsafe { object::body_ref::<FunctionDescriptor>(descriptor) };
+    if desc.name.is_null() {
+        return fail_library(
+            error,
+            "newFunctionWithDescriptor:error: requires a function name",
+        );
+    }
+    // SAFETY: `desc.name` and `desc.constant_values` are guest ObjC objects or nil.
+    let (name, values) = unsafe { constant_inputs(desc.name, desc.constant_values) };
+    // SAFETY: `receiver` is a `RosemaryMTLLibrary` and `error` is writable or null.
+    let function = unsafe { function_with_constants(receiver, &name, values, error) };
+    if !function.is_null() && !desc.specialized_name.is_null() {
+        // SAFETY: `desc.specialized_name` is a non-null `NSString`.
+        let specialized_name = unsafe { foundation::string::bytes(desc.specialized_name) };
+        if let Ok(specialized_name) = std::str::from_utf8(&specialized_name)
+            && !specialized_name.is_empty()
+        {
+            // SAFETY: freshly created `RosemaryMTLFunction`.
+            unsafe { object::body::<Function>(function) }.name = specialized_name.to_owned();
+        }
+    }
+    function
+}
+
 /// Say why a function the library declares has no translation, if it does.
 fn report_rejected(library: &Library, name: &str) {
     if let Some(rejected) = library

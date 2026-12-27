@@ -49,6 +49,9 @@ pub(crate) struct Buffer {
     host: Option<gpu::HostPages>,
     /// A managed buffer's copy in device memory; see [`Mirror`].
     mirror: Option<Mirror>,
+    /// Cached 64-bit Vulkan buffer device address (`0` when unqueried or
+    /// unsupported).
+    gpu_address: std::sync::atomic::AtomicU64,
 }
 
 impl Default for SamplerDescriptor {
@@ -105,6 +108,7 @@ pub(crate) fn install() {
         "contents" => buffer_contents, c"^v16@0:8";
         "length" => buffer_length, c"Q16@0:8";
         "storageMode" => buffer_storage_mode, c"Q16@0:8";
+        "gpuAddress" => buffer_gpu_address, c"Q16@0:8";
         "didModifyRange:" => buffer_did_modify_range, c"v32@0:8{_NSRange=QQ}16";
         "addDebugMarker:range:" => crate::no_op, c"v40@0:8@16{_NSRange=QQ}24";
     });
@@ -201,6 +205,7 @@ pub(crate) fn install() {
     methods!(texture, {
         "parentTexture" => texture_parent, c"@16@0:8";
         "rootResource" => texture_parent, c"@16@0:8";
+        "gpuResourceID" => texture_gpu_resource_id, c"{MTLResourceID=Q}16@0:8";
     });
 
     let sampler_descriptor = object::register::<SamplerDescriptor>(c"MTLSamplerDescriptor");

@@ -29,6 +29,7 @@ mod control_flow;
 mod depth_stencil;
 mod geometry;
 mod half_fallback;
+mod metal3_bda;
 mod nonshared_events;
 mod pipeline_buffers;
 mod queue_order;

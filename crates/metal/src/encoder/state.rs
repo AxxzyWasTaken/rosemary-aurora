@@ -15,9 +15,10 @@ pub(super) unsafe extern "C" fn set_compute_pipeline(receiver: Id, _sel: Sel, pi
     encoder.keep(pipeline);
     if !pipeline.is_null() {
         // SAFETY: only a pipeline of this crate's is ever set.
-        encoder.record_indirect_here(
-            &unsafe { object::body_ref::<ComputePipeline>(pipeline) }.layouts,
-        );
+        let state = unsafe { object::body_ref::<ComputePipeline>(pipeline) };
+        if state.abi == ComputeAbi::Logical {
+            encoder.record_indirect_here(&state.layouts);
+        }
     }
     encoder.call(move |encoder| encoder.compute_pipeline = pipeline);
 }
@@ -105,13 +106,8 @@ pub(super) unsafe extern "C" fn set_texture<const STAGE: usize>(
     unsafe { EncoderHandle::of(receiver) }.set_texture(STAGE, index, texture);
 }
 
-/// `-waitForFence:`, `-useResource:` and `-useHeap:` and their forms with
-/// stages: an encoder reads what earlier work wrote through a resource it
-/// does not name, so it waits for all the work before it. A compute encoder
-/// already does.
-pub(super) unsafe extern "C" fn order_after_earlier_passes(receiver: Id, _sel: Sel) {
-    // SAFETY: an encoder of this crate's.
-    unsafe { EncoderHandle::of(receiver) }.call(|encoder| match encoder.kind {
+fn mark_ordered_after_earlier_passes(encoder: &mut EncoderHandle) {
+    encoder.call(|encoder| match encoder.kind {
         // A blit's copies wait as they are recorded, so this one waits now.
         Kind::Blit => {
             if encoder.command().flush_hazards() {
@@ -119,6 +115,163 @@ pub(super) unsafe extern "C" fn order_after_earlier_passes(receiver: Id, _sel: S
             }
         }
         Kind::Compute | Kind::Render => encoder.writes_elsewhere = true,
+    });
+}
+
+/// `-waitForFence:` and `-waitForFence:beforeStages:`: an encoder reads what
+/// earlier work wrote through a resource it does not name, so it waits for
+/// all the work before it. A compute encoder already does.
+pub(super) unsafe extern "C" fn order_after_earlier_passes(receiver: Id, _sel: Sel) {
+    // SAFETY: an encoder of this crate's.
+    mark_ordered_after_earlier_passes(unsafe { EncoderHandle::of(receiver) });
+}
+
+/// `-useResource:usage:` — retain `resource` on the command buffer until GPU
+/// retirement and order after earlier passes.
+pub(super) unsafe extern "C" fn use_resource(
+    receiver: Id,
+    _sel: Sel,
+    resource: Id,
+    _usage: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(resource);
+    mark_ordered_after_earlier_passes(encoder);
+}
+
+/// `-useResource:usage:stages:` — retain `resource` on the command buffer
+/// until GPU retirement and order after earlier passes.
+pub(super) unsafe extern "C" fn use_resource_stages(
+    receiver: Id,
+    _sel: Sel,
+    resource: Id,
+    _usage: u64,
+    _stages: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(resource);
+    mark_ordered_after_earlier_passes(encoder);
+}
+
+/// `-useResources:count:usage:` — retain every non-null resource in `resources`
+/// on the command buffer until GPU retirement and order after earlier passes.
+pub(super) unsafe extern "C" fn use_resources(
+    receiver: Id,
+    _sel: Sel,
+    resources: *const Id,
+    count: u64,
+    _usage: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    if !resources.is_null() {
+        for index in 0..count as usize {
+            // SAFETY: the guest passed `count` object pointers.
+            encoder.keep(unsafe { *resources.add(index) });
+        }
+    }
+    mark_ordered_after_earlier_passes(encoder);
+}
+
+/// `-useResources:count:usage:stages:` — retain every non-null resource in
+/// `resources` on the command buffer until GPU retirement and order after
+/// earlier passes.
+pub(super) unsafe extern "C" fn use_resources_stages(
+    receiver: Id,
+    _sel: Sel,
+    resources: *const Id,
+    count: u64,
+    _usage: u64,
+    _stages: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    if !resources.is_null() {
+        for index in 0..count as usize {
+            // SAFETY: the guest passed `count` object pointers.
+            encoder.keep(unsafe { *resources.add(index) });
+        }
+    }
+    mark_ordered_after_earlier_passes(encoder);
+}
+
+/// `-useHeap:` — retain `heap` on the command buffer until GPU retirement and
+/// order after earlier passes.
+pub(super) unsafe extern "C" fn use_heap(receiver: Id, _sel: Sel, heap: Id) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(heap);
+    mark_ordered_after_earlier_passes(encoder);
+}
+
+/// `-useHeap:stages:` — retain `heap` on the command buffer until GPU
+/// retirement and order after earlier passes.
+pub(super) unsafe extern "C" fn use_heap_stages(
+    receiver: Id,
+    _sel: Sel,
+    heap: Id,
+    _stages: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(heap);
+    mark_ordered_after_earlier_passes(encoder);
+}
+
+/// `-useHeaps:count:` — retain every non-null heap in `heaps` on the command
+/// buffer until GPU retirement and order after earlier passes.
+pub(super) unsafe extern "C" fn use_heaps(
+    receiver: Id,
+    _sel: Sel,
+    heaps: *const Id,
+    count: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    if !heaps.is_null() {
+        for index in 0..count as usize {
+            // SAFETY: the guest passed `count` heap pointers.
+            encoder.keep(unsafe { *heaps.add(index) });
+        }
+    }
+    mark_ordered_after_earlier_passes(encoder);
+}
+
+/// `-useHeaps:count:stages:` — retain every non-null heap in `heaps` on the
+/// command buffer until GPU retirement and order after earlier passes.
+pub(super) unsafe extern "C" fn use_heaps_stages(
+    receiver: Id,
+    _sel: Sel,
+    heaps: *const Id,
+    count: u64,
+    _stages: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    if !heaps.is_null() {
+        for index in 0..count as usize {
+            // SAFETY: the guest passed `count` heap pointers.
+            encoder.keep(unsafe { *heaps.add(index) });
+        }
+    }
+    mark_ordered_after_earlier_passes(encoder);
+}
+
+/// `-setThreadgroupMemoryLength:atIndex:` — track dynamic threadgroup shared
+/// memory allocation sizes for compute dispatches.
+pub(super) unsafe extern "C" fn set_threadgroup_memory_length(
+    receiver: Id,
+    _sel: Sel,
+    length: u64,
+    index: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }.call(move |encoder| {
+        if let Some(slot) = encoder.threadgroup_memory_lengths.get_mut(index as usize) {
+            *slot = length;
+        }
     });
 }
 

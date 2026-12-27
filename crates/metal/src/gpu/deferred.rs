@@ -309,6 +309,32 @@ impl Gpu {
         self.flush_deferred(*queue);
     }
 
+    /// Flush the pending deferred batch if it contains a fill or copy naming
+    /// `buffer` (e.g., an unmapped private buffer whose `gpuAddress` is being
+    /// exposed to shaders via buffer device address).
+    pub(crate) fn flush_deferred_buffer(&self, buffer: vk::Buffer) {
+        let needs_flush = self
+            .deferred
+            .pending
+            .lock()
+            .expect("deferred transfers")
+            .as_ref()
+            .is_some_and(|batch| batch.buffers_named.contains(&buffer));
+        if needs_flush {
+            self.flush_deferred_now();
+        }
+    }
+
+    /// Whether no deferred transfer batch is currently in flight on the queue.
+    pub(crate) fn deferred_in_flight_idle(&self) -> bool {
+        self.retire_deferred();
+        self.deferred
+            .in_flight
+            .lock()
+            .expect("deferred transfers")
+            .is_empty()
+    }
+
     /// Give back every batch the device has finished, oldest first.
     pub(super) fn retire_deferred(&self) {
         self.trim_staging_buffers();
