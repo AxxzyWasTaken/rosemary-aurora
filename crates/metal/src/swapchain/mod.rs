@@ -311,6 +311,10 @@ struct Swapchain {
     composite_dirty_since: Option<Instant>,
     compositor_batch_delay: Duration,
     last_wsi_error: Option<vk::Result>,
+    /// Anti-loop rate-limiter and latch for `VK_SUBOPTIMAL_KHR` rebuilds at
+    /// unchanged `(extent, see_through)` (e.g., Wayland direct-scanout dmabuf
+    /// feedback tranches).
+    suboptimal_rebuild: SuboptimalRebuildPolicy,
     /// A maintenance1 present fence did not signal even after reacquiring
     /// its image. Queue idle is the fallback at retirement for this driver.
     stalled_present_fence: bool,
@@ -324,6 +328,8 @@ struct Swapchain {
     injected_stage_vk_error: Option<vk::Result>,
     #[cfg(test)]
     injected_post_scene_record_error: Option<vk::Result>,
+    #[cfg(test)]
+    injected_acquire_suboptimal: usize,
     #[cfg(test)]
     injected_queue_present_error: Option<vk::Result>,
     #[cfg(test)]
@@ -781,24 +787,76 @@ fn handle_terminal_error(gpu: &'static Gpu, entry: &WindowSwapchain, error: vk::
     }
 }
 
-/// Whether a `VK_SUBOPTIMAL_KHR` present outcome should trigger a swapchain
-/// rebuild.
+/// Minimum interval between `VK_SUBOPTIMAL_KHR` swapchain rebuilds when the
+/// swapchain extent and alpha/see-through state have not changed.
+const SUBOPTIMAL_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Anti-loop state for `VK_SUBOPTIMAL_KHR` swapchain rebuilds at unchanged
+/// `(extent, see_through)`.
 ///
-/// Wayland compositors with direct scanout enabled send continuous dmabuf
-/// feedback tranche updates that surface as `VK_SUBOPTIMAL_KHR` even when the
-/// swapchain extent and alpha mode already match the requested window state.
-/// Rebuilding at an unchanged extent and alpha mode replaces `self.handle`,
-/// leaves `composite_dirty` set, and drives an endless synchronous queue-idle
-/// and recreate loop. Ignore `VK_SUBOPTIMAL_KHR` when `extent == requested`
-/// and `see_through_changed` is false; genuine surface invalidation reports
-/// `VK_ERROR_OUT_OF_DATE_KHR` or updates `requested` / window alpha state.
+/// Wayland compositors advertising direct-scanout tranches via
+/// `zwp_linux_dmabuf_feedback_v1` signal `VK_SUBOPTIMAL_KHR` without changing
+/// the window extent or alpha mode so the swapchain can reallocate with a
+/// scanout-compatible DRM modifier. Allowing one rebuild per transition unlocks
+/// direct scanout, while combining a post-rebuild latch with
+/// [`SUBOPTIMAL_REBUILD_COOLDOWN`] ensures a compositor that continuously
+/// reports `VK_SUBOPTIMAL_KHR` (or oscillates rapidly) triggers at most one
+/// rebuild and never drives a queue-idle / recreate loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SuboptimalRebuildPolicy {
+    /// Latched after an unchanged-state suboptimal rebuild until a clean
+    /// (`!suboptimal`) acquire+present succeeds or extent/alpha changes.
+    unchanged_rebuild_latched: bool,
+    /// When the last unchanged-state suboptimal rebuild was triggered.
+    last_unchanged_rebuild: Option<Instant>,
+}
+
+impl SuboptimalRebuildPolicy {
+    fn reset(&mut self) {
+        self.unchanged_rebuild_latched = false;
+        self.last_unchanged_rebuild = None;
+    }
+}
+
+/// Whether a `VK_SUBOPTIMAL_KHR` outcome (from either `vkAcquireNextImageKHR`
+/// or `vkQueuePresentKHR`) should trigger a swapchain rebuild.
+///
+/// - Clean (`!suboptimal`) frames never rebuild and clear the unchanged-state
+///   anti-loop latch so future tranche transitions (e.g. entering/leaving
+///   fullscreen direct scanout) can rebuild cleanly once cooldown elapses.
+/// - Extent or `see_through` changes always rebuild immediately and reset the
+///   policy regardless of latch or cooldown.
+/// - Unchanged `(extent, see_through)` `VK_SUBOPTIMAL_KHR` rebuilds at most
+///   once until a clean `!suboptimal` frame succeeds AND
+///   [`SUBOPTIMAL_REBUILD_COOLDOWN`] has elapsed.
 fn should_rebuild_on_suboptimal(
     suboptimal: bool,
     extent: vk::Extent2D,
     requested: vk::Extent2D,
     see_through_changed: bool,
+    policy: &mut SuboptimalRebuildPolicy,
+    now: Instant,
 ) -> bool {
-    suboptimal && (extent != requested || see_through_changed)
+    if !suboptimal {
+        policy.unchanged_rebuild_latched = false;
+        return false;
+    }
+    if extent != requested || see_through_changed {
+        policy.reset();
+        return true;
+    }
+    if policy.unchanged_rebuild_latched {
+        return false;
+    }
+    if policy
+        .last_unchanged_rebuild
+        .is_some_and(|last| now.saturating_duration_since(last) < SUBOPTIMAL_REBUILD_COOLDOWN)
+    {
+        return false;
+    }
+    policy.unchanged_rebuild_latched = true;
+    policy.last_unchanged_rebuild = Some(now);
+    true
 }
 
 // Zero extent and out-of-date surfaces need a later retry, not a terminal
@@ -5109,6 +5167,7 @@ impl Swapchain {
             composite_dirty_since: None,
             compositor_batch_delay: Duration::from_millis(4),
             last_wsi_error: None,
+            suboptimal_rebuild: SuboptimalRebuildPolicy::default(),
             stalled_present_fence: false,
             #[cfg(test)]
             injected_unsignaled_present_fence: false,
@@ -5120,6 +5179,8 @@ impl Swapchain {
             injected_stage_vk_error: None,
             #[cfg(test)]
             injected_post_scene_record_error: None,
+            #[cfg(test)]
+            injected_acquire_suboptimal: 0,
             #[cfg(test)]
             injected_queue_present_error: None,
             #[cfg(test)]
@@ -5414,6 +5475,13 @@ impl Swapchain {
         for present in std::mem::replace(&mut self.presented, presented) {
             // SAFETY: `idle` waited every pending use of this fence.
             unsafe { self.gpu.device.destroy_fence(present.fence, None) };
+        }
+        let geometry_or_alpha_changed = self.extent != extent
+            || self.requested != requested
+            || self.requested_see_through != want_see_through
+            || corners_changed;
+        if geometry_or_alpha_changed {
+            self.suboptimal_rebuild.reset();
         }
         self.requested = requested;
         self.requested_see_through = want_see_through;
@@ -5769,12 +5837,19 @@ impl Swapchain {
             Ok(acquired) => acquired,
             Err(error) => return Ok(Some(error)),
         };
-        let Some((index, _suboptimal)) = acquired else {
+        let Some((index, acquire_suboptimal)) = acquired else {
             // The swapchain was rebuilt underneath the acquisition. The frame
             // the guest drew is gone, which is what a resize costs; the next
             // one lands in the new swapchain.
             self.rebuild(self.requested)?;
             return Ok(None);
+        };
+        #[cfg(test)]
+        let acquire_suboptimal = if self.injected_acquire_suboptimal > 0 {
+            self.injected_acquire_suboptimal -= 1;
+            true
+        } else {
+            acquire_suboptimal
         };
         let PreparedPresent {
             slot,
@@ -6016,19 +6091,28 @@ impl Swapchain {
             self.presented[index as usize].pending = true;
         }
         match result {
-            Ok(suboptimal) => {
+            Ok(present_suboptimal) => {
+                let suboptimal = acquire_suboptimal || present_suboptimal;
                 let see_through_changed =
                     suboptimal && self.see_through_mismatch(wants_see_through(frame.window));
+                let prev_policy = self.suboptimal_rebuild;
                 if should_rebuild_on_suboptimal(
                     suboptimal,
                     self.extent,
                     self.requested,
                     see_through_changed,
+                    &mut self.suboptimal_rebuild,
+                    Instant::now(),
                 ) {
                     // The image still reached the window; the next frame is
-                    // the one that gets a swapchain matching the requested size
-                    // and alpha mode.
-                    self.rebuild(self.requested)?;
+                    // the one that gets a swapchain matching the requested size,
+                    // alpha mode, or updated compositor dmabuf feedback tranche.
+                    if let Err(error) = self.rebuild(self.requested) {
+                        if !self.retired {
+                            self.suboptimal_rebuild = prev_policy;
+                        }
+                        return Err(error);
+                    }
                 }
                 Ok(None)
             }

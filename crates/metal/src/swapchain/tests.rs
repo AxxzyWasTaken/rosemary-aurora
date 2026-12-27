@@ -365,7 +365,7 @@ fn present_fences_are_not_awaited_after_unqueued_errors() {
 }
 
 #[test]
-fn suboptimal_present_rebuilds_only_when_extent_or_see_through_changes() {
+fn suboptimal_present_rebuilds_once_at_unchanged_state_without_looping() {
     let current = vk::Extent2D {
         width: 1920,
         height: 1080,
@@ -374,20 +374,201 @@ fn suboptimal_present_rebuilds_only_when_extent_or_see_through_changes() {
         width: 2560,
         height: 1440,
     };
-    // Repeated VK_SUBOPTIMAL_KHR at an unchanged extent and alpha mode (e.g.
-    // Wayland direct scanout dmabuf feedback) must never trigger a rebuild loop.
-    for _ in 0..16 {
-        assert!(!should_rebuild_on_suboptimal(true, current, current, false));
+    let t0 = Instant::now();
+    let mut policy = SuboptimalRebuildPolicy::default();
+
+    // Non-suboptimal frames never rebuild, even when extent or alpha differs.
+    assert!(!should_rebuild_on_suboptimal(
+        false,
+        current,
+        current,
+        false,
+        &mut policy,
+        t0,
+    ));
+    assert!(!should_rebuild_on_suboptimal(
+        false,
+        current,
+        resized,
+        false,
+        &mut policy,
+        t0,
+    ));
+    assert!(!should_rebuild_on_suboptimal(
+        false,
+        current,
+        current,
+        true,
+        &mut policy,
+        t0,
+    ));
+
+    // First VK_SUBOPTIMAL_KHR at unchanged extent/alpha triggers 1 rebuild
+    // (unlocking Wayland dmabuf-feedback scanout tranche reallocation).
+    assert!(should_rebuild_on_suboptimal(
+        true,
+        current,
+        current,
+        false,
+        &mut policy,
+        t0,
+    ));
+    assert!(policy.unchanged_rebuild_latched);
+
+    // Continuous VK_SUBOPTIMAL_KHR immediately after that rebuild must NEVER
+    // loop, even after SUBOPTIMAL_REBUILD_COOLDOWN elapses without a clean
+    // `!suboptimal` present in between.
+    for step in 1..=16u64 {
+        let now = t0 + Duration::from_secs(step);
+        assert!(
+            !should_rebuild_on_suboptimal(true, current, current, false, &mut policy, now),
+            "continuous SUBOPTIMAL_KHR must remain latched at +{step}s"
+        );
     }
+
+    // A clean `!suboptimal` present clears the latch...
+    let t_clean = t0 + Duration::from_millis(100);
     assert!(!should_rebuild_on_suboptimal(
-        false, current, current, false
+        false,
+        current,
+        current,
+        false,
+        &mut policy,
+        t_clean,
     ));
+    assert!(!policy.unchanged_rebuild_latched);
+
+    // ...but rapid oscillation within SUBOPTIMAL_REBUILD_COOLDOWN is still
+    // suppressed by the cooldown without latching a skipped rebuild.
+    let t_before_cooldown = t0 + SUBOPTIMAL_REBUILD_COOLDOWN - Duration::from_millis(1);
     assert!(!should_rebuild_on_suboptimal(
-        false, current, resized, false
+        true,
+        current,
+        current,
+        false,
+        &mut policy,
+        t_before_cooldown,
     ));
-    assert!(!should_rebuild_on_suboptimal(false, current, current, true));
-    assert!(should_rebuild_on_suboptimal(true, current, resized, false));
-    assert!(should_rebuild_on_suboptimal(true, current, current, true));
+    assert!(!policy.unchanged_rebuild_latched);
+
+    // Once cooldown elapses after a clean present (e.g., leaving and
+    // re-entering fullscreen), the next VK_SUBOPTIMAL_KHR rebuilds once again.
+    let t_after_cooldown = t0 + SUBOPTIMAL_REBUILD_COOLDOWN;
+    assert!(should_rebuild_on_suboptimal(
+        true,
+        current,
+        current,
+        false,
+        &mut policy,
+        t_after_cooldown,
+    ));
+    assert!(policy.unchanged_rebuild_latched);
+    assert!(!should_rebuild_on_suboptimal(
+        true,
+        current,
+        current,
+        false,
+        &mut policy,
+        t_after_cooldown + Duration::from_secs(10),
+    ));
+
+    // Extent change or see_through change rebuilds immediately regardless of
+    // latch or cooldown, and resets the policy for the rebuilt swapchain.
+    assert!(should_rebuild_on_suboptimal(
+        true,
+        current,
+        resized,
+        false,
+        &mut policy,
+        t_after_cooldown,
+    ));
+    assert!(!policy.unchanged_rebuild_latched);
+    assert_eq!(policy.last_unchanged_rebuild, None);
+
+    // Fresh post-resize swapchain gets 1 immediate unchanged-state rebuild for
+    // the new fullscreen scanout tranche without waiting for cooldown.
+    assert!(should_rebuild_on_suboptimal(
+        true,
+        resized,
+        resized,
+        false,
+        &mut policy,
+        t_after_cooldown,
+    ));
+    assert!(policy.unchanged_rebuild_latched);
+
+    // see_through_changed also bypasses latch and cooldown immediately.
+    assert!(should_rebuild_on_suboptimal(
+        true,
+        resized,
+        resized,
+        true,
+        &mut policy,
+        t_after_cooldown,
+    ));
+    assert!(!policy.unchanged_rebuild_latched);
+    assert_eq!(policy.last_unchanged_rebuild, None);
+}
+
+#[test]
+fn suboptimal_acquire_and_present_share_anti_loop_policy_and_bound_oscillation() {
+    let extent = vk::Extent2D {
+        width: 3456,
+        height: 2234,
+    };
+    let t0 = Instant::now();
+    let mut policy = SuboptimalRebuildPolicy::default();
+
+    // Acquire-only VK_SUBOPTIMAL_KHR (with VK_SUCCESS on queue_present)
+    // triggers 1 rebuild and latches against a subsequent present-only
+    // VK_SUBOPTIMAL_KHR if no clean frame intervened.
+    let (acquire_suboptimal, present_suboptimal) = (true, false);
+    assert!(should_rebuild_on_suboptimal(
+        acquire_suboptimal || present_suboptimal,
+        extent,
+        extent,
+        false,
+        &mut policy,
+        t0,
+    ));
+    let (acquire_suboptimal, present_suboptimal) = (false, true);
+    assert!(!should_rebuild_on_suboptimal(
+        acquire_suboptimal || present_suboptimal,
+        extent,
+        extent,
+        false,
+        &mut policy,
+        t0 + Duration::from_secs(5),
+    ));
+
+    // Clean frame clears latch.
+    let (acquire_suboptimal, present_suboptimal) = (false, false);
+    assert!(!should_rebuild_on_suboptimal(
+        acquire_suboptimal || present_suboptimal,
+        extent,
+        extent,
+        false,
+        &mut policy,
+        t0 + Duration::from_secs(5),
+    ));
+    assert!(!policy.unchanged_rebuild_latched);
+
+    // Adversarial 0 -> 1 -> 0 oscillation at 60 Hz over 10 seconds must never
+    // exceed 1 rebuild per SUBOPTIMAL_REBUILD_COOLDOWN window.
+    let mut rebuilds = 0usize;
+    let base = t0 + Duration::from_secs(10);
+    for frame in 0..600u64 {
+        let now = base + Duration::from_millis(frame * 16);
+        let suboptimal = frame % 2 == 0;
+        if should_rebuild_on_suboptimal(suboptimal, extent, extent, false, &mut policy, now) {
+            rebuilds += 1;
+        }
+    }
+    // 600 * 16 ms = 9.6 s -> at t=0, 2.016, 4.032, 6.048, 8.064s => 5 rebuilds max.
+    assert!(
+        rebuilds <= 5 && rebuilds >= 1,
+        "oscillation rebuild count must stay bounded by cooldown, got {rebuilds}"
+    );
 }
 
 #[test]
@@ -2774,18 +2955,41 @@ fn fifo_repeated_suboptimal_present_at_unchanged_extent_does_not_rebuild() {
     let attempts_before = state.rebuild_attempts;
     assert_eq!(state.extent, state.requested);
     state.injected_queue_present_suboptimal = 5;
-    for expected in 1..=5 {
+
+    // First VK_SUBOPTIMAL_KHR at unchanged extent rebuilds once (for dmabuf
+    // feedback scanout tranches), leaving composite_dirty set for replay on the
+    // new swapchain.
+    assert_eq!(
+        state.stage_composite(&frame, &image, None, &mut SourceOwner(None), false),
+        Ok(Some(true))
+    );
+    state
+        .flush_composite(window)
+        .expect("first suboptimal present at unchanged extent must rebuild once");
+    let after_first = state.handle;
+    assert_ne!(after_first, before);
+    assert_eq!(state.rebuild_attempts, attempts_before + 1);
+    assert!(state.composite_dirty);
+    assert_eq!(state.presented_images, 1);
+
+    // Continuous VK_SUBOPTIMAL_KHR immediately afterwards must NOT trigger
+    // further rebuilds and must clear composite_dirty cleanly (anti-loop).
+    for expected in 2..=5 {
         assert_eq!(
             state.stage_composite(&frame, &image, None, &mut SourceOwner(None), false),
             Ok(Some(true))
         );
         state
             .flush_composite(window)
-            .expect("suboptimal present at unchanged extent must succeed without rebuilding");
-        assert_eq!(state.handle, before, "swapchain handle must remain stable");
+            .expect("repeated suboptimal present at unchanged extent must not loop");
         assert_eq!(
-            state.rebuild_attempts, attempts_before,
-            "repeated SUBOPTIMAL_KHR at unchanged extent must not trigger rebuilds"
+            state.handle, after_first,
+            "swapchain handle must remain stable while latched"
+        );
+        assert_eq!(
+            state.rebuild_attempts,
+            attempts_before + 1,
+            "continuous SUBOPTIMAL_KHR at unchanged extent must not trigger rebuild loops"
         );
         assert!(
             !state.composite_dirty,
@@ -2795,8 +2999,46 @@ fn fifo_repeated_suboptimal_present_at_unchanged_extent_does_not_rebuild() {
     }
     assert_eq!(state.injected_queue_present_suboptimal, 0);
 
+    // Clean `!suboptimal` present unlatches; once cooldown elapses, an
+    // acquire-side VK_SUBOPTIMAL_KHR triggers one rebuild and latches again.
+    assert_eq!(
+        state.stage_composite(&frame, &image, None, &mut SourceOwner(None), false),
+        Ok(Some(true))
+    );
+    state
+        .flush_composite(window)
+        .expect("clean present clears suboptimal latch");
+    assert!(!state.suboptimal_rebuild.unchanged_rebuild_latched);
+    state.suboptimal_rebuild.last_unchanged_rebuild =
+        Some(Instant::now() - SUBOPTIMAL_REBUILD_COOLDOWN);
+    state.injected_acquire_suboptimal = 2;
+
+    assert_eq!(
+        state.stage_composite(&frame, &image, None, &mut SourceOwner(None), false),
+        Ok(Some(true))
+    );
+    state
+        .flush_composite(window)
+        .expect("acquire-side SUBOPTIMAL_KHR after clean present + cooldown must rebuild once");
+    let after_acquire = state.handle;
+    assert_ne!(after_acquire, after_first);
+    assert_eq!(state.rebuild_attempts, attempts_before + 2);
+
+    // Second consecutive acquire-side SUBOPTIMAL_KHR stays latched without looping.
+    assert_eq!(
+        state.stage_composite(&frame, &image, None, &mut SourceOwner(None), false),
+        Ok(Some(true))
+    );
+    state
+        .flush_composite(window)
+        .expect("repeated acquire-side SUBOPTIMAL_KHR must stay latched");
+    assert_eq!(state.handle, after_acquire);
+    assert_eq!(state.rebuild_attempts, attempts_before + 2);
+    assert!(!state.composite_dirty);
+    assert_eq!(state.injected_acquire_suboptimal, 0);
+
     // When requested differs from the current extent, SUBOPTIMAL_KHR still
-    // triggers a rebuild so the swapchain catches up to the new window size.
+    // triggers a rebuild immediately regardless of latch or cooldown.
     state.requested = vk::Extent2D {
         width: state.extent.width + 16,
         height: state.extent.height + 16,
@@ -2809,8 +3051,8 @@ fn fifo_repeated_suboptimal_present_at_unchanged_extent_does_not_rebuild() {
     state
         .flush_composite(window)
         .expect("suboptimal present with changed requested extent must rebuild");
-    assert_eq!(state.rebuild_attempts, attempts_before + 1);
-    assert_ne!(state.handle, before);
+    assert_eq!(state.rebuild_attempts, attempts_before + 3);
+    assert_ne!(state.handle, after_acquire);
 
     drop(state);
     gpu.destroy_image(image);
