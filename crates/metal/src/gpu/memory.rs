@@ -29,6 +29,34 @@ pub enum Fill {
 }
 
 impl Gpu {
+    /// Usage flags for every Metal buffer created on this device, including
+    /// `SHADER_DEVICE_ADDRESS` when `bufferDeviceAddress` is enabled and
+    /// `ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR` when ray tracing is
+    /// enabled.
+    pub(super) fn buffer_usage(&self) -> vk::BufferUsageFlags {
+        let mut usage = BUFFER_USAGE;
+        if self.buffer_device_address {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
+        if self.raytracing.is_some() {
+            usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        }
+        usage
+    }
+
+    /// 64-bit GPU device address of `buffer`, or `0` if BDA is unavailable or
+    /// `buffer` is null.
+    pub fn buffer_device_address(&self, buffer: vk::Buffer) -> u64 {
+        if !self.buffer_device_address || buffer == vk::Buffer::null() {
+            return 0;
+        }
+        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        // SAFETY: `buffer` belongs to this live device, was created with
+        // `SHADER_DEVICE_ADDRESS`, and is bound to memory allocated with
+        // `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`.
+        unsafe { self.device.get_buffer_device_address(&info) }
+    }
+
     pub(super) fn shared_memory_type(&self, bits: u32) -> Option<u32> {
         select_shared_memory_type(&self.memory, bits, self.unified_memory)
     }
@@ -73,7 +101,7 @@ impl Gpu {
     ) -> Result<GpuBuffer, String> {
         let info = vk::BufferCreateInfo::default()
             .size(length.max(4))
-            .usage(BUFFER_USAGE)
+            .usage(self.buffer_usage())
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a well-formed create info on this live device.
         let buffer = unsafe { self.device.create_buffer(&info, None) }
@@ -202,6 +230,51 @@ impl Gpu {
         self.create_buffer_with(length, false, false)
     }
 
+    /// Backing storage for a `VkAccelerationStructureKHR`, with 256-byte
+    /// memory alignment (`VUID-VkAccelerationStructureCreateInfoKHR-offset-03734`)
+    /// and `ACCELERATION_STRUCTURE_STORAGE_KHR | SHADER_DEVICE_ADDRESS` usage.
+    pub fn create_accel_storage_buffer(&self, size: u64) -> Result<GpuBuffer, String> {
+        let length = size.max(256);
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let info = vk::BufferCreateInfo::default()
+            .size(length)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: a well-formed create info on this live device.
+        let buffer = unsafe { self.device.create_buffer(&info, None) }
+            .map_err(|error| format!("vkCreateBuffer (accel storage) failed with {error:?}"))?;
+        let buffer = Guard::new(buffer, |buffer| {
+            // SAFETY: an unbound buffer of this device's.
+            unsafe { self.device.destroy_buffer(buffer, None) };
+        });
+        // SAFETY: the buffer was just created by this device.
+        let requirements = unsafe { self.device.get_buffer_memory_requirements(*buffer) };
+        let (heap, private) = match self.private_buffer_heap(requirements.memory_type_bits) {
+            Ok(heap) => (heap, true),
+            Err(_) => (self.buffer_heap(requirements.memory_type_bits)?, false),
+        };
+        let alignment = requirements.alignment.max(256);
+        let allocation = heap.allocate(&self.device, requirements.size, alignment)?;
+        let allocation = Guard::new(allocation, |allocation| {
+            heap.free(&self.device, allocation);
+        });
+        // SAFETY: a fresh, unbound buffer and an exclusive 256B-aligned range.
+        unsafe {
+            self.device
+                .bind_buffer_memory(*buffer, allocation.memory, allocation.offset())
+        }
+        .map_err(|error| format!("vkBindBufferMemory (accel storage) failed with {error:?}"))?;
+        Ok(GpuBuffer {
+            buffer: buffer.take(),
+            allocation: allocation.take(),
+            contents: std::ptr::null_mut(),
+            length,
+            private,
+            placement: None,
+        })
+    }
+
     /// Destroy a buffer this device made and return its range to the heap.
     ///
     /// The caller must have waited for every submission which referred to it.
@@ -281,7 +354,9 @@ impl Gpu {
         let index = self
             .shared_memory_type(bits)
             .ok_or("no Vulkan memory type is host visible and coherent")?;
-        Ok(self.buffers.get_or_init(|| Heap::new(index, true)))
+        Ok(self
+            .buffers
+            .get_or_init(|| Heap::new(index, true, self.buffer_device_address)))
     }
 
     /// Whether the private-buffer heap can take `length` more bytes for an
@@ -335,7 +410,7 @@ impl Gpu {
             );
         Ok(self
             .private_buffers
-            .get_or_init(|| Heap::new(index, mapped)))
+            .get_or_init(|| Heap::new(index, mapped, self.buffer_device_address)))
     }
 
     /// What `image` needs, and whether the driver prefers or requires it to
@@ -376,7 +451,7 @@ impl Gpu {
             .property_flags
             .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED);
         let heap = &self.private_images[memory_type as usize];
-        let heap = heap.get_or_init(|| Heap::new(memory_type, false));
+        let heap = heap.get_or_init(|| Heap::new(memory_type, false, false));
         // A heap which cannot allocate another block may still leave room
         // for an allocation of exactly this image's size. Lazily allocated
         // memory is bound directly so tile-only attachments do not reserve a

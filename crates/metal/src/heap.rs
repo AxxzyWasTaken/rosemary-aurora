@@ -74,14 +74,19 @@ pub struct Heap {
     /// Whether blocks are mapped. A private heap's are not: its memory type
     /// need not be host visible, and nothing on the host touches it.
     mapped: bool,
+    /// Whether blocks must be allocated with
+    /// `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` so buffers bound into them
+    /// support `vkGetBufferDeviceAddress`.
+    device_address: bool,
     state: Mutex<State>,
 }
 
 impl Heap {
-    pub fn new(memory_type: u32, mapped: bool) -> Self {
+    pub fn new(memory_type: u32, mapped: bool, device_address: bool) -> Self {
         Self {
             memory_type,
             mapped,
+            device_address,
             state: Mutex::new(State::default()),
         }
     }
@@ -235,9 +240,14 @@ impl Heap {
     }
 
     fn block(&self, device: &Device, size: u64) -> Result<Block, String> {
-        let info = vk::MemoryAllocateInfo::default()
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(self.memory_type);
+        if self.device_address {
+            info = info.push_next(&mut flags);
+        }
         // SAFETY: a well-formed allocation on this live device.
         let memory = unsafe { device.allocate_memory(&info, None) }
             .map_err(|error| format!("vkAllocateMemory of {size} bytes failed with {error:?}"))?;

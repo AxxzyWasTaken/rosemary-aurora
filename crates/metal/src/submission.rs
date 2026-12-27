@@ -16,6 +16,7 @@ pub(crate) struct Tracker {
     started: AtomicBool,
     next_serial: AtomicU64,
     last_enqueued: AtomicU64,
+    completed_serial: AtomicU64,
     depth: AtomicUsize,
     high_water: AtomicUsize,
     transient_bytes: AtomicU64,
@@ -29,6 +30,7 @@ impl Tracker {
             started: AtomicBool::new(false),
             next_serial: AtomicU64::new(1),
             last_enqueued: AtomicU64::new(0),
+            completed_serial: AtomicU64::new(0),
             depth: AtomicUsize::new(0),
             high_water: AtomicUsize::new(0),
             transient_bytes: AtomicU64::new(0),
@@ -56,6 +58,18 @@ impl Tracker {
 
     pub(crate) fn next_serial(&self) -> u64 {
         self.next_serial.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn current_serial(&self) -> u64 {
+        self.last_enqueued.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn completed_serial(&self) -> u64 {
+        self.completed_serial.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_completed(&self, serial: u64) {
+        self.completed_serial.fetch_max(serial, Ordering::Release);
     }
 
     pub(crate) fn push(&self, submission: Submission) {
@@ -121,5 +135,6 @@ fn worker(gpu: &'static Gpu) {
         }
         // A copy queued before the work that just completed is done too.
         crate::swapchain::retire_copied_on(gpu);
+        gpu.reclaim_bindless_slots();
     }
 }

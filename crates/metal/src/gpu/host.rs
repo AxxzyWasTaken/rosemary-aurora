@@ -28,7 +28,6 @@ use ash::vk;
 
 use super::Gpu;
 use super::guard::Guard;
-use super::memory::BUFFER_USAGE;
 
 /// The smallest shared buffer given host pages of its own. Below it a buffer
 /// is cut from a heap block: an import is an allocation and a pinning call
@@ -221,7 +220,7 @@ impl Gpu {
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
         let info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(BUFFER_USAGE)
+            .usage(self.buffer_usage())
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .push_next(&mut external);
         // SAFETY: a well-formed create info on this live device.
@@ -248,10 +247,15 @@ impl Gpu {
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(HANDLE)
             .host_pointer(pointer.cast());
-        let allocate = vk::MemoryAllocateInfo::default()
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(index)
             .push_next(&mut import);
+        if self.buffer_device_address {
+            allocate = allocate.push_next(&mut flags);
+        }
         // SAFETY: an aligned range of a live mapping, imported as the
         // pointer's own properties allow.
         let memory = unsafe { self.device.allocate_memory(&allocate, None) }

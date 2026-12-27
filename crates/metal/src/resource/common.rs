@@ -54,7 +54,7 @@ unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> bool {
 }
 
 /// Methods every resource class answers alike.
-pub(super) fn install(class: &'static objc::class::Class) {
+pub(crate) fn install(class: &'static objc::class::Class) {
     methods!(class, {
         "setPurgeableState:" => set_purgeable_state, c"Q24@0:8Q16";
         "heap" => heap::resource_heap, c"@16@0:8";

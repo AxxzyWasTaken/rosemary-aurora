@@ -16,6 +16,18 @@ pub(crate) fn register<T>(name: &CStr) -> &'static Class {
     corefoundation::base::register_counted_inline(name, None, size_of::<Object<T>>(), false)
 }
 
+/// Declare a Metal subclass whose instances carry `T` (which must be
+/// `#[repr(C)]` with the superclass body as its first field so inherited
+/// methods can access the prefix cleanly).
+pub(crate) fn register_subclass<T>(name: &CStr, superclass: &'static Class) -> &'static Class {
+    corefoundation::base::register_counted_inline(
+        name,
+        Some(superclass),
+        size_of::<Object<T>>(),
+        false,
+    )
+}
+
 /// Allocate one instance of a declared class and install its body. Never
 /// null: see [`make_with`].
 pub(crate) fn make<T>(name: &CStr, body: T) -> Id {

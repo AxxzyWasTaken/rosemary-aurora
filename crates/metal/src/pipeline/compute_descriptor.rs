@@ -9,6 +9,8 @@ pub(crate) struct ComputeDescriptor {
     function: Id,
     stage_input: Id,
     buffers: Id,
+    linked_functions: Id,
+    max_call_stack_depth: u64,
 }
 
 unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
@@ -20,6 +22,8 @@ unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
                 buffers: super::buffer_descriptor::new_array(),
                 function: std::ptr::null_mut(),
                 stage_input: std::ptr::null_mut(),
+                linked_functions: std::ptr::null_mut(),
+                max_call_stack_depth: 1,
             },
         )
     };
@@ -41,6 +45,10 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
         &mut descriptor.stage_input,
         std::ptr::null_mut(),
     ));
+    objc::arc::release(std::mem::replace(
+        &mut descriptor.linked_functions,
+        std::ptr::null_mut(),
+    ));
     objc::arc::finalize(receiver);
 }
 
@@ -51,6 +59,7 @@ unsafe extern "C" fn object_value(receiver: Id, sel: Sel) -> Id {
     match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
         b"computeFunction" => descriptor.function,
         b"buffers" => descriptor.buffers,
+        b"linkedFunctions" => descriptor.linked_functions,
         _ => descriptor.stage_input,
     }
 }
@@ -67,6 +76,7 @@ unsafe extern "C" fn set_object_value(receiver: Id, sel: Sel, value: Id) {
     // SAFETY: a selector the runtime owns.
     let slot = match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
         b"setComputeFunction:" => &mut descriptor.function,
+        b"setLinkedFunctions:" => &mut descriptor.linked_functions,
         _ => &mut descriptor.stage_input,
     };
     objc::arc::release(std::mem::replace(slot, objc::arc::retain(value)));
@@ -91,7 +101,16 @@ pub(crate) unsafe extern "C" fn new_with_descriptor(
     }
     let function = descriptor_function(descriptor);
     // SAFETY: the same call with the descriptor's function.
-    unsafe { crate::device::new_compute_pipeline(device, sel, function, error) }
+    let state = unsafe { crate::device::new_compute_pipeline(device, sel, function, error) };
+    if !state.is_null() && object::is_kind(descriptor, c"MTLComputePipelineDescriptor") {
+        // SAFETY: both objects were just validated.
+        let linked = unsafe { object::body_ref::<ComputeDescriptor>(descriptor) }.linked_functions;
+        if !linked.is_null() {
+            unsafe { object::body_ref::<super::ComputePipeline>(state) }
+                .seed_linked_functions(linked);
+        }
+    }
+    state
 }
 
 /// The function a compute pipeline descriptor names, or nil.
@@ -121,8 +140,12 @@ pub(crate) unsafe extern "C" fn new_with_function_reflection(
     unsafe { crate::device::new_compute_pipeline(device, sel, function, error) }
 }
 
-unsafe extern "C" fn max_call_stack_depth(_receiver: Id, _sel: Sel) -> u64 {
-    1
+unsafe extern "C" fn max_call_stack_depth(receiver: Id, _sel: Sel) -> u64 {
+    unsafe { object::body_ref::<ComputeDescriptor>(receiver) }.max_call_stack_depth
+}
+
+unsafe extern "C" fn set_max_call_stack_depth(receiver: Id, _sel: Sel, value: u64) {
+    unsafe { object::body::<ComputeDescriptor>(receiver) }.max_call_stack_depth = value;
 }
 
 pub(super) fn install() {
@@ -142,12 +165,12 @@ pub(super) fn install() {
         "setThreadGroupSizeIsMultipleOfThreadExecutionWidth:" => crate::no_op, c"v20@0:8c16";
         "binaryArchives" => crate::nil, c"@16@0:8";
         "setBinaryArchives:" => crate::no_op, c"v24@0:8@16";
-        "linkedFunctions" => crate::nil, c"@16@0:8";
-        "setLinkedFunctions:" => crate::no_op, c"v24@0:8@16";
+        "linkedFunctions" => object_value, c"@16@0:8";
+        "setLinkedFunctions:" => set_object_value, c"v24@0:8@16";
         "supportAddingBinaryFunctions" => crate::device::no, c"B16@0:8";
         "setSupportAddingBinaryFunctions:" => crate::no_op, c"v20@0:8B16";
         "maxCallStackDepth" => max_call_stack_depth, c"Q16@0:8";
-        "setMaxCallStackDepth:" => crate::no_op, c"v24@0:8Q16";
+        "setMaxCallStackDepth:" => set_max_call_stack_depth, c"v24@0:8Q16";
         "label" => crate::nil, c"@16@0:8";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
     });

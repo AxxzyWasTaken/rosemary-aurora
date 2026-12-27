@@ -70,6 +70,9 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             secondary: false,
             secondary_closed: false,
             captures: Vec::new(),
+            rt_buffers: Vec::new(),
+            rt_query_pools: Vec::new(),
+            rt_accel_structures: Vec::new(),
             completion: Arc::new(CommandCompletion::new()),
             recording: true,
             encoder: None,
@@ -97,6 +100,19 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel) 
         }
         for capture in std::mem::take(&mut command.captures) {
             gpu.destroy_buffer(capture.buffer);
+        }
+        if let Some(rt) = &gpu.raytracing {
+            for handle in std::mem::take(&mut command.rt_accel_structures) {
+                // SAFETY: nothing was submitted, so nothing refers to it.
+                unsafe { rt.accel.destroy_acceleration_structure(handle, None) };
+            }
+        }
+        for buffer in std::mem::take(&mut command.rt_buffers) {
+            gpu.destroy_buffer(buffer);
+        }
+        for pool in std::mem::take(&mut command.rt_query_pools) {
+            // SAFETY: nothing was submitted, so nothing refers to it.
+            unsafe { gpu.device.destroy_query_pool(pool, None) };
         }
         command.written_sets.clear();
         for pool in std::mem::take(&mut command.descriptor_pools) {
@@ -489,6 +505,9 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
         framebuffers: std::mem::take(&mut command.framebuffers),
         secondaries: std::mem::take(&mut command.secondaries),
         captures: std::mem::take(&mut command.captures),
+        rt_buffers: std::mem::take(&mut command.rt_buffers),
+        rt_query_pools: std::mem::take(&mut command.rt_query_pools),
+        rt_accel_structures: std::mem::take(&mut command.rt_accel_structures),
         completed_handlers,
         presents,
         object: OwnedObjcRef::retain(receiver),

@@ -284,6 +284,20 @@ pub(super) unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> bool {
     true
 }
 
+/// Whether the guest environment explicitly enables Metal ray tracing
+/// (`ROSEMARY_METAL_RAYTRACING=1`). Defaults to `false` so Wave 2 BVH2 remains
+/// unaffected until Wave 3.4 shader lowering lands.
+pub(crate) fn raytracing_env_enabled() -> bool {
+    std::env::var("ROSEMARY_METAL_RAYTRACING").as_deref() == Ok("1")
+}
+
+/// `-supportsRaytracing`: enabled only when the Vulkan device advertises
+/// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` and
+/// `ROSEMARY_METAL_RAYTRACING=1` is set.
+pub(super) unsafe extern "C" fn supports_raytracing(receiver: Id, _sel: Sel) -> bool {
+    gpu_of(receiver).is_some_and(|gpu| gpu.raytracing.is_some()) && raytracing_env_enabled()
+}
+
 /// `-supportsBCTextureCompression`, which the pixel-format table needs in
 /// order to answer a BC format at all.
 pub(super) unsafe extern "C" fn supports_bc(receiver: Id, _sel: Sel) -> bool {

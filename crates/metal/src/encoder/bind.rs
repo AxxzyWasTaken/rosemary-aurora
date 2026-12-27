@@ -22,6 +22,7 @@ impl Encoder {
             buffers: [[BufferBinding::default(); SLOTS]; STAGES],
             textures: [[std::ptr::null_mut(); SLOTS]; STAGES],
             samplers: [[std::ptr::null_mut(); SLOTS]; STAGES],
+            threadgroup_memory_lengths: [0; SLOTS],
             stencil_reference: 0,
             cull_mode: 0,
             winding: 0,
@@ -881,6 +882,12 @@ impl Encoder {
         // strictly below `first_diff`, where their set layouts first diverge.
         // Only sets at or above `first_diff` are invalidated.
         let bound = &mut self.bound[bind_point_slot(bind_point)];
+        if bound.psb {
+            bound.psb = false;
+            bound.layouts = [vk::DescriptorSetLayout::null(); SETS];
+            bound.sets = [vk::DescriptorSet::null(); SETS];
+            bound.offsets.clear();
+        }
         let first_diff = prefix_compatible_sets(&bound.layouts, layouts);
         if first_diff < SETS {
             bound.layouts = *layouts;
