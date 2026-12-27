@@ -298,10 +298,6 @@ pub(super) struct LazyPass {
     /// Whether this pass began while `command.hazards` was non-empty and
     /// therefore stored all attachments in case a later binding splits it.
     pub splittable: bool,
-    /// Bitmask of attachments backed by `MTLStorageModeMemoryless` (bits 0..8
-    /// for colour slots, bit 8 for depth, bit 9 for stencil) so late
-    /// `set*StoreAction:` calls never turn them into `STORE`.
-    pub memoryless_mask: u16,
 }
 
 /// The image a texture's memory is reached through, where no other image
@@ -563,6 +559,10 @@ impl Encoder {
     /// ending an undrawn pass immediately, where no later draw can trigger a
     /// mid-pass split.
     fn begin_lazy_pass(&mut self, must_flush: bool, allow_split: bool) {
+        let has_discard = self
+            .lazy
+            .as_ref()
+            .is_some_and(|lazy| lazy.target.has_discard_store());
         let command = self.command();
         let rereads = self
             .attachments
@@ -570,8 +570,11 @@ impl Encoder {
             .any(|(image, _)| command.hazards.read.contains(image));
         // Copies usually fill textures passes sample, and what this pass
         // samples is only known as it binds them: waiting for copies now is
-        // cheaper than splitting the pass at a later binding.
-        if must_flush || rereads || command.hazards.copied() {
+        // cheaper than splitting the pass at a later binding. Similarly, a pass
+        // with `DONT_CARE` attachments (TBDR MSAA/depth discard or memoryless)
+        // flushes pending hazards upfront so it never has to force `STORE` or
+        // undergo a costly mid-pass split.
+        if must_flush || rereads || command.hazards.copied() || (allow_split && has_discard) {
             command.flush_hazards();
         } else {
             let rewritten: Vec<_> = self

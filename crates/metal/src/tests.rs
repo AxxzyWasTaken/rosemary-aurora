@@ -7065,10 +7065,12 @@ fn memoryless_attachment_uses_transient_usage_and_refuses_transfers() {
 #[test]
 fn msaa_multisample_resolve_and_store_and_resolve_preserve_expected_pixels() {
     isolate_metal_fixture!();
+    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
     let Some(device) = gpu_device() else {
         return;
     };
     let gpu = gpu_of(device).expect("a Vulkan device");
+    assert!(gpu.tbdr_discard);
     let supported = gpu.limits.framebuffer_color_sample_counts
         & gpu.limits.framebuffer_depth_sample_counts;
     if !supported.contains(ash::vk::SampleCountFlags::TYPE_4) {
@@ -7341,22 +7343,26 @@ fn check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device: Id) {
     }
 }
 
-/// Contrasting soundness test: when a pass whose storeAction discards MSAA
-/// (`MultisampleResolve` -> `DONT_CARE`) splits mid-pass, Half-1 must still be
-/// preserved into Half-2 under dynamic rendering.
+/// Contrasting soundness test: when a TBDR pass whose storeAction discards MSAA
+/// (`MultisampleResolve` -> `DONT_CARE`) follows an earlier pass and binds its
+/// output mid-pass, both halves render intact under dynamic rendering.
 #[test]
 fn mid_pass_split_preserves_half_one_when_store_is_dont_care() {
     isolate_metal_fixture!();
+    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
     if let Some(device) = gpu_device() {
+        assert!(gpu_of(device).expect("a GPU").tbdr_discard);
         check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device);
     }
 }
 
-/// Same mid-pass split soundness test on the legacy `VkRenderPass` path.
+/// Same TBDR discard-pass soundness test on the legacy `VkRenderPass` path.
 #[test]
 fn mid_pass_split_preserves_half_one_when_store_is_dont_care_without_dynamic_rendering() {
     isolate_metal_fixture!();
+    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
     if let Some(device) = gpu_device_without_dynamic_rendering() {
+        assert!(gpu_of(device).expect("a GPU").tbdr_discard);
         check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device);
     }
 }
@@ -7544,5 +7550,230 @@ fn prefix_compatible_pipeline_switch_preserves_set_zero_without_push_descriptors
     gpu::TEST_WITHOUT_PUSH_DESCRIPTORS.store(true, Ordering::Release);
     if let Some(device) = gpu_device() {
         check_prefix_compatible_pipeline_switch_preserves_set_zero(device);
+    }
+}
+
+/// Contrasting desktop compatibility test: on non-TBDR drivers (NVIDIA, AMD,
+/// Intel, Lavapipe), a pass with `MTLStoreActionDontCare` keeps `STORE` so a
+/// legacy guest that samples the attachment in a subsequent pass still sees
+/// what it rendered.
+#[test]
+fn non_tbdr_dont_care_followed_by_sample_preserves_rendered_pixels() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if gpu.tbdr_discard {
+        return;
+    }
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let intermediate = fixture.target();
+    let output = fixture.target();
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+
+        // Pass 1: render red into `intermediate` with storeAction = DontCare (0).
+        let pass1_desc = single_target_pass(intermediate, LOAD_CLEAR, BLUE);
+        let color1 = element_at(send(pass1_desc, "colorAttachments"), 0);
+        send_number(color1, "setStoreAction:", 0); // MTLStoreActionDontCare
+        let pass1 = render_encoder(command, pass1_desc);
+        fixture.prepare(pass1, red);
+        draw(pass1, 3);
+        send_void(pass1, "endEncoding");
+
+        // Pass 2: sample `intermediate` into `output`.
+        let pass2 = render_encoder(command, single_target_pass(output, LOAD_CLEAR, BLUE));
+        fixture.prepare(pass2, intermediate);
+        draw(pass2, 3);
+        send_void(pass2, "endEncoding");
+
+        let pixels = fixture.read(command, &[output]);
+        assert_all(
+            &pixels[0],
+            RED_PIXEL,
+            "non-TBDR driver must preserve DontCare attachment for later sampling",
+        );
+    }
+}
+
+/// Contrasting desktop compatibility test: on non-TBDR drivers, an MSAA
+/// attachment resolved with `MTLStoreActionMultisampleResolve` keeps `STORE`
+/// so a subsequent `MTLLoadActionLoad` pass on that MSAA attachment still sees
+/// the earlier samples.
+#[test]
+fn non_tbdr_msaa_resolve_followed_by_load_preserves_msaa_samples() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if gpu.tbdr_discard
+        || !gpu
+            .limits
+            .framebuffer_color_sample_counts
+            .contains(ash::vk::SampleCountFlags::TYPE_4)
+    {
+        return;
+    }
+    const SIZE: u64 = 8;
+    const MTL_TEXTURE_TYPE_2D_MULTISAMPLE: u64 = 4;
+    let make_tex = |samples: u64| {
+        resource::new_texture(
+            gpu,
+            resource::TextureDescriptor {
+                texture_type: if samples == 1 {
+                    MTL_TEXTURE_TYPE_2D
+                } else {
+                    MTL_TEXTURE_TYPE_2D_MULTISAMPLE
+                },
+                pixel_format: MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                width: SIZE,
+                height: SIZE,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: samples,
+                array_length: 1,
+                storage_mode: MTL_STORAGE_MODE_PRIVATE,
+                usage: gpu::USAGE_RENDER_TARGET,
+            },
+        )
+    };
+    let msaa = make_tex(4);
+    let resolved_1 = make_tex(1);
+    let resolved_2 = make_tex(1);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let readback = new_buffer(device, std::ptr::null(), (SIZE * SIZE * 4) as usize, 0);
+
+        let pass1 = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let c1 = element_at(send(pass1, "colorAttachments"), 0);
+        send_with_object(c1, "setTexture:", msaa);
+        send_number(c1, "setLoadAction:", LOAD_CLEAR);
+        send_number(c1, "setStoreAction:", 2); // MultisampleResolve
+        send_with_object(c1, "setResolveTexture:", resolved_1);
+        object::body::<encoder::RenderPassDescriptor>(pass1).colors[0].clear_color =
+            [0.0, 0.0, 1.0, 1.0];
+
+        let pass2 = object::make(
+            c"MTLRenderPassDescriptor",
+            encoder::RenderPassDescriptor::default(),
+        );
+        let c2 = element_at(send(pass2, "colorAttachments"), 0);
+        send_with_object(c2, "setTexture:", msaa);
+        send_number(c2, "setLoadAction:", 1); // MTLLoadActionLoad
+        send_number(c2, "setStoreAction:", 2); // MultisampleResolve
+        send_with_object(c2, "setResolveTexture:", resolved_2);
+
+        let command = send(queue, "commandBuffer");
+        send_void(render_encoder(command, pass1), "endEncoding");
+        send_void(render_encoder(command, pass2), "endEncoding");
+        let blit = send(command, "blitCommandEncoder");
+        copy_texture_to_buffer(blit, resolved_2, readback, SIZE);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(send_number_result(command, "status"), 4);
+        let px = object::body::<resource::Buffer>(readback)
+            .inner
+            .contents
+            .cast::<[u8; 4]>()
+            .read();
+        assert_eq!(
+            px,
+            [255, 0, 0, 255],
+            "non-TBDR driver must preserve MSAA samples across MultisampleResolve -> Load"
+        );
+    }
+}
+
+/// Creating a texture in a shared placement heap completes its `UNDEFINED ->
+/// GENERAL` layout transition synchronously before returning, so CPU writes to
+/// an aliasing buffer at the same offset cannot be clobbered on the next submit.
+#[test]
+fn shared_placement_heap_texture_transition_does_not_clobber_aliasing_buffer_writes() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu.unified_memory {
+        return;
+    }
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let drain = send(queue, "commandBuffer");
+        send_void(drain, "commit");
+        send_void(drain, "waitUntilCompleted");
+        assert!(!gpu.has_pending_deferred());
+
+        let heap = make_shared_placement_heap(device);
+        assert!(!heap.is_null());
+
+        let tex_desc = object::make(
+            c"MTLTextureDescriptor",
+            resource::TextureDescriptor {
+                texture_type: MTL_TEXTURE_TYPE_2D,
+                pixel_format: MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                width: 16,
+                height: 16,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: 1,
+                array_length: 1,
+                storage_mode: MTL_STORAGE_MODE_SHARED,
+                usage: gpu::USAGE_SHADER_READ | gpu::USAGE_RENDER_TARGET,
+            },
+        );
+        let (place_tex, tex_sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64) -> Id>(
+            heap,
+            "newTextureWithDescriptor:offset:",
+        );
+        let placed_tex = place_tex(heap, tex_sel, tex_desc, 0);
+        assert!(!placed_tex.is_null());
+        assert!(
+            !gpu.has_pending_deferred(),
+            "shared placement texture layout transition must complete synchronously before return"
+        );
+
+        let (place_buf, buf_sel) = method::<unsafe extern "C" fn(Id, Sel, u64, u64, u64) -> Id>(
+            heap,
+            "newBufferWithLength:options:offset:",
+        );
+        let aliasing_buf = place_buf(
+            heap,
+            buf_sel,
+            16,
+            MTL_STORAGE_MODE_SHARED << MTL_RESOURCE_STORAGE_MODE_SHIFT,
+            0,
+        );
+        assert!(!aliasing_buf.is_null());
+        let ptr = object::body::<resource::Buffer>(aliasing_buf).inner.contents as *mut u32;
+        assert!(!ptr.is_null());
+        let expected = [0x11223344u32, 0x55667788, 0x99aabbcc, 0xddeeff00];
+        std::slice::from_raw_parts_mut(ptr, 4).copy_from_slice(&expected);
+
+        let readback = new_buffer(device, std::ptr::null(), 16, 0);
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, aliasing_buf, readback, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let out = object::body::<resource::Buffer>(readback).inner.contents as *const u32;
+        assert_eq!(std::slice::from_raw_parts(out, 4), expected);
+
+        objc::arc::release(readback);
+        objc::arc::release(aliasing_buf);
+        objc::arc::release(placed_tex);
+        objc::arc::release(tex_desc);
+        objc::arc::release(heap);
     }
 }

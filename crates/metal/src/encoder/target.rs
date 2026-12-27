@@ -18,14 +18,6 @@ pub(super) struct RenderingAttachment {
     resolve_view: vk::ImageView,
 }
 
-/// Which attachment a late `set*StoreAction:` call targets.
-#[derive(Clone, Copy)]
-pub(super) enum StoreSlot {
-    Color(usize),
-    Depth,
-    Stencil,
-}
-
 impl RenderingAttachment {
     /// What the pass stored is what its continuation loads.
     ///
@@ -219,90 +211,22 @@ impl PassTarget {
         }
     }
 
-    /// Whether `slot` uses a hardware subpass resolve.
-    pub(super) fn has_subpass_resolve(&self, slot: StoreSlot) -> bool {
+    /// Whether any bound attachment discards its contents (`DONT_CARE`).
+    pub(super) fn has_discard_store(&self) -> bool {
         match self {
-            Self::RenderPass { key, .. } => match slot {
-                StoreSlot::Color(index) => key
-                    .color_slots
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .and_then(|packed| key.color_resolves.get(packed as usize))
-                    .is_some_and(Option::is_some),
-                StoreSlot::Depth => key
-                    .depth_resolve
-                    .is_some_and(|resolve| !resolve.depth_mode.is_empty()),
-                StoreSlot::Stencil => key
-                    .depth_resolve
-                    .is_some_and(|resolve| !resolve.stencil_mode.is_empty()),
-            },
-            Self::Rendering {
-                colors,
-                depth,
-                stencil,
-            } => match slot {
-                StoreSlot::Color(index) => colors
-                    .get(index)
-                    .is_some_and(|color| color.resolve_mode != vk::ResolveModeFlags::NONE),
-                StoreSlot::Depth => depth
-                    .is_some_and(|depth| depth.resolve_mode != vk::ResolveModeFlags::NONE),
-                StoreSlot::Stencil => stencil
-                    .is_some_and(|stencil| stencil.resolve_mode != vk::ResolveModeFlags::NONE),
-            },
-        }
-    }
-
-    /// Update an attachment's store op before a lazy pass has begun (for
-    /// `MTLStoreActionUnknown` settled by `set*StoreAction:`).
-    pub(super) fn set_store_op(
-        &mut self,
-        gpu: &Gpu,
-        slot: StoreSlot,
-        op: vk::AttachmentStoreOp,
-    ) {
-        match self {
-            Self::RenderPass { key, pass, .. } => {
-                let mut updated_key = key.clone();
-                let target = match slot {
-                    StoreSlot::Color(index) => updated_key
-                        .color_slots
-                        .get(index)
-                        .copied()
-                        .flatten()
-                        .and_then(|packed| updated_key.colors.get_mut(packed as usize))
-                        .map(|color| &mut color.2),
-                    StoreSlot::Depth => updated_key.depth.as_mut().map(|depth| &mut depth.2),
-                    StoreSlot::Stencil => {
-                        updated_key.stencil.as_mut().map(|stencil| &mut stencil.2)
-                    }
-                };
-                if let Some(store) = target
-                    && *store != op
-                {
-                    *store = op;
-                    if let Ok(updated) = gpu.render_pass(&updated_key) {
-                        *key = updated_key;
-                        *pass = updated;
-                    }
-                }
-            }
+            Self::RenderPass { key, .. } => key.has_discard_store(),
             Self::Rendering {
                 colors,
                 depth,
                 stencil,
             } => {
-                let target = match slot {
-                    StoreSlot::Color(index) => colors
-                        .get_mut(index)
-                        .filter(|color| color.view != vk::ImageView::null())
-                        .map(|color| &mut color.store),
-                    StoreSlot::Depth => depth.as_mut().map(|depth| &mut depth.store),
-                    StoreSlot::Stencil => stencil.as_mut().map(|stencil| &mut stencil.store),
-                };
-                if let Some(store) = target {
-                    *store = op;
-                }
+                colors.iter().any(|color| {
+                    color.view != vk::ImageView::null()
+                        && color.store == vk::AttachmentStoreOp::DONT_CARE
+                }) || depth
+                    .is_some_and(|depth| depth.store == vk::AttachmentStoreOp::DONT_CARE)
+                    || stencil
+                        .is_some_and(|stencil| stencil.store == vk::AttachmentStoreOp::DONT_CARE)
             }
         }
     }
@@ -575,5 +499,47 @@ impl Inheritance {
         // SAFETY: the command buffer is fresh or was reset with its pool, and
         // the inheritance structures live across the call.
         unsafe { device.begin_command_buffer(command_buffer, &begin) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendering_attachment_force_store_and_resume_preserve_dont_care_splits() {
+        use vk::Handle;
+        let attachment = RenderingAttachment {
+            view: vk::ImageView::from_raw(7),
+            load: vk::AttachmentLoadOp::CLEAR,
+            store: vk::AttachmentStoreOp::DONT_CARE,
+            clear: vk::ClearValue::default(),
+            resolve_mode: vk::ResolveModeFlags::AVERAGE,
+            resolve_view: vk::ImageView::from_raw(9),
+        };
+        // Normal (non-splittable) begin keeps CLEAR + DONT_CARE.
+        let normal = attachment.info(false, false);
+        assert_eq!(normal.load_op, vk::AttachmentLoadOp::CLEAR);
+        assert_eq!(normal.store_op, vk::AttachmentStoreOp::DONT_CARE);
+
+        // Splittable half-1 forces STORE so half-2 can reload it.
+        let half1 = attachment.info(false, true);
+        assert_eq!(half1.load_op, vk::AttachmentLoadOp::CLEAR);
+        assert_eq!(half1.store_op, vk::AttachmentStoreOp::STORE);
+
+        // Resumed half-2 loads with LOAD and finishes with true DONT_CARE.
+        let half2 = attachment.info(true, false);
+        assert_eq!(half2.load_op, vk::AttachmentLoadOp::LOAD);
+        assert_eq!(half2.store_op, vk::AttachmentStoreOp::DONT_CARE);
+
+        // Unbound (gap) attachment stays DONT_CARE even under force_store/resume.
+        let gap = RenderingAttachment {
+            view: vk::ImageView::null(),
+            load: vk::AttachmentLoadOp::DONT_CARE,
+            store: vk::AttachmentStoreOp::DONT_CARE,
+            ..attachment
+        };
+        assert_eq!(gap.info(false, true).store_op, vk::AttachmentStoreOp::DONT_CARE);
+        assert_eq!(gap.info(true, false).load_op, vk::AttachmentLoadOp::DONT_CARE);
     }
 }

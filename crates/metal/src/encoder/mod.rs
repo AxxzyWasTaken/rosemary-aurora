@@ -984,11 +984,12 @@ pub(crate) fn install() {
             c"v40@0:8Q16@24Q32";
         "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"
             => draw_indexed_primitives_indirect, c"v64@0:8Q16Q24@32Q40@48Q56";
-        // Late store actions settled before a lazy pass begins update the
-        // pass's `VkAttachmentStoreOp` (e.g. `MTLStoreActionUnknown` -> `DontCare`).
-        "setColorStoreAction:atIndex:" => set_color_store_action, c"v32@0:8Q16Q24";
-        "setDepthStoreAction:" => set_depth_store_action, c"v24@0:8Q16";
-        "setStencilStoreAction:" => set_stencil_store_action, c"v24@0:8Q16";
+        // `MTLStoreActionUnknown` conservatively maps to `STORE` at pass
+        // creation, and Vulkan cannot upgrade `DONT_CARE` to `STORE` after a
+        // pass has begun, so late `set*StoreAction:` calls stay safe no-ops.
+        "setColorStoreAction:atIndex:" => crate::no_op, c"v32@0:8Q16Q24";
+        "setDepthStoreAction:" => crate::no_op, c"v24@0:8Q16";
+        "setStencilStoreAction:" => crate::no_op, c"v24@0:8Q16";
         // A pass which updates a fence is ordered against later passes by
         // what it writes; one which waits for a fence waits for them all.
         "updateFence:afterStages:" => crate::no_op, c"v32@0:8@16Q24";

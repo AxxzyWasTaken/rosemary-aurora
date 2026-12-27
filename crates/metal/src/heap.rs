@@ -131,9 +131,20 @@ impl Heap {
         }
         // Release the heap lock before calling `vkAllocateMemory`/`vkMapMemory`
         // so other threads can continue carving and freeing existing blocks.
-        let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
+        let block = match crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
             self.block(device, BLOCK)
-        })?;
+        }) {
+            Ok(block) => block,
+            Err(reason) => {
+                // Another thread may have freed space or added a block while we
+                // were unlocked; retry carving before failing.
+                let mut state = self.state.lock().expect("buffer heap");
+                if let Some(allocation) = state.carve(size, alignment) {
+                    return Ok(allocation);
+                }
+                return Err(reason);
+            }
+        };
         let mut state = self.state.lock().expect("buffer heap");
         if let Some(allocation) = state.carve(size, alignment) {
             // Another thread freed space or added a block while we were

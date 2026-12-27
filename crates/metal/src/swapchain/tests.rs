@@ -14792,26 +14792,77 @@ fn an_acquisition_waits_one_refresh_of_its_display() {
 }
 
 #[test]
-fn acquire_timeout_pause_preserves_120hz_jitter_and_backs_off_when_occluded() {
+fn acquire_timeout_pause_waits_for_sustained_occlusion_before_backing_off() {
     let wait_120 = acquire_wait(120.0);
-    // Single transient timeout that waited the full refresh incurs zero extra delay.
+    // Below the 250 ms occlusion threshold, transient slow refreshes or VRR
+    // jitter incur zero extra backoff so image releases are never missed.
     assert_eq!(
-        acquire_timeout_pause(wait_120, wait_120, 1),
+        acquire_timeout_pause(wait_120, wait_120, Duration::from_millis(249), 0),
         Duration::ZERO
     );
-    // An early NOT_READY on streak 1 still sleeps the remaining refresh interval.
-    assert_eq!(acquire_timeout_pause(wait_120, Duration::ZERO, 1), wait_120);
-    // Sustained timeouts ramp exponentially and cap at 100 ms without overflow.
-    assert_eq!(acquire_timeout_pause(wait_120, wait_120, 2), wait_120);
-    assert_eq!(acquire_timeout_pause(wait_120, wait_120, 3), wait_120 * 2);
-    assert_eq!(acquire_timeout_pause(wait_120, wait_120, 4), wait_120 * 4);
     assert_eq!(
-        acquire_timeout_pause(wait_120, wait_120, 8),
+        acquire_timeout_pause(wait_120, wait_120, Duration::from_millis(249), 10),
+        Duration::ZERO
+    );
+    // An early NOT_READY before threshold still sleeps the remaining refresh.
+    assert_eq!(
+        acquire_timeout_pause(wait_120, Duration::ZERO, Duration::ZERO, 0),
+        wait_120
+    );
+    // Once sustained timeouts reach >= 250 ms, backoff ramps up to 50 ms cleanly.
+    let occluded = ACQUIRE_BACKOFF_THRESHOLD;
+    assert_eq!(
+        acquire_timeout_pause(wait_120, wait_120, occluded, 1),
+        wait_120
+    );
+    assert_eq!(
+        acquire_timeout_pause(wait_120, wait_120, occluded, 2),
+        wait_120 * 2
+    );
+    assert_eq!(
+        acquire_timeout_pause(wait_120, wait_120, occluded, 3),
+        wait_120 * 4
+    );
+    assert_eq!(
+        acquire_timeout_pause(wait_120, wait_120, occluded, 4),
         MAX_ACQUIRE_TIMEOUT_BACKOFF
     );
     assert_eq!(
-        acquire_timeout_pause(wait_120, wait_120, u32::MAX),
+        acquire_timeout_pause(wait_120, wait_120, occluded, u32::MAX),
         MAX_ACQUIRE_TIMEOUT_BACKOFF
+    );
+}
+
+#[test]
+fn retry_delay_enforces_deadline_across_pending_unparks_and_wakes_on_stop() {
+    // A pending unpark token from a 120 fps producer must not cut short the
+    // retry cooldown (preventing transient failures from exhausting 3 retries).
+    std::thread::current().unpark();
+    let started = Instant::now();
+    wait_until_deadline_or_stop(Duration::from_millis(25), || false);
+    assert!(
+        started.elapsed() >= Duration::from_millis(20),
+        "pending unpark token shortened retry cooldown to {:?}",
+        started.elapsed()
+    );
+
+    // Setting the stop flag (teardown/device loss) and unparking exits at once.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = std::sync::Arc::clone(&stop);
+    let waiter = std::thread::current();
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            stop_flag.store(true, Ordering::Release);
+            waiter.unpark();
+        });
+        wait_until_deadline_or_stop(Duration::from_secs(2), || stop.load(Ordering::Acquire));
+    });
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "stop notification failed to wake retry delay promptly: {:?}",
+        started.elapsed()
     );
 }
 

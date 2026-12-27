@@ -158,6 +158,13 @@ pub struct Gpu {
     /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
     /// buffer needs a copy of its own in device memory.
     pub(crate) unified_memory: bool,
+    /// Whether this device is a confirmed tile-based deferred renderer (such as
+    /// Apple Silicon Borealis / Honeykrisp) where `MTLStoreActionDontCare` and
+    /// hardware MSAA `MTLStoreActionMultisampleResolve` should emit
+    /// `VK_ATTACHMENT_STORE_OP_DONT_CARE` to avoid tile-to-DRAM writeback.
+    /// Non-TBDR drivers keep `STORE` for non-memoryless attachments to preserve
+    /// compatibility with desktop guests that read discarded surfaces.
+    pub(crate) tbdr_discard: bool,
     /// Whether the device reports what each memory heap has left
     /// (`VK_EXT_memory_budget`).
     memory_budget: bool,
@@ -398,6 +405,11 @@ pub(crate) static TEST_WITHOUT_DYNAMIC_RENDERING: AtomicBool = AtomicBool::new(f
 /// buffer keeps on a discrete GPU are tested on an integrated one.
 #[cfg(test)]
 pub(crate) static TEST_WITHOUT_UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// Forces TBDR tile-discard store ops on the next device so Apple Silicon
+/// Borealis `DONT_CARE` / MSAA-resolve paths are exercised on Lavapipe.
+#[cfg(test)]
+pub(crate) static TEST_TBDR_DISCARD: AtomicBool = AtomicBool::new(false);
 
 /// How many occlusion queries one pool holds; a command buffer which needs
 /// more takes another pool.
@@ -983,6 +995,26 @@ impl Gpu {
         #[cfg(test)]
         let unified_memory = unified_memory
             && !TEST_WITHOUT_UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Acquire);
+        let driver_id = if properties.api_version >= vk::API_VERSION_1_2
+            || has(ash::khr::driver_properties::NAME)
+        {
+            let mut driver = vk::PhysicalDeviceDriverProperties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+            // SAFETY: driver properties are core in Vulkan 1.2 or provided by
+            // `VK_KHR_driver_properties`, and both structures live across the call.
+            unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+            Some(driver.driver_id)
+        } else {
+            None
+        };
+        let tbdr_discard = match std::env::var("ROSEMARY_METAL_TBDR_DISCARD").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => unified_memory && driver_id.is_some_and(is_tbdr_driver),
+        };
+        #[cfg(test)]
+        let tbdr_discard =
+            tbdr_discard || TEST_TBDR_DISCARD.load(std::sync::atomic::Ordering::Acquire);
 
         let depth_stencil_resolve = resolve_support.map(|support| DepthStencilResolve {
             renderpass2: depth_stencil_resolve_extension
@@ -1044,6 +1076,7 @@ impl Gpu {
             memory,
             limits: properties.limits,
             unified_memory,
+            tbdr_discard,
             memory_budget,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),
@@ -1349,9 +1382,41 @@ pub struct ImageDescription {
     pub components: vk::ComponentMapping,
 }
 
+// Khronos-registered driver IDs for Apple Silicon Mesa Vulkan drivers
+// (not yet in ash 0.38's generated enum).
+const DRIVER_ID_MESA_HONEYKRISP: vk::DriverId = vk::DriverId::from_raw(26);
+const DRIVER_ID_AURORA_BOREALIS: vk::DriverId = vk::DriverId::from_raw(35);
+
+/// Whether `driver_id` identifies a tile-based deferred renderer where
+/// `VK_ATTACHMENT_STORE_OP_DONT_CARE` avoids tile-to-DRAM writeback.
+pub(crate) fn is_tbdr_driver(driver_id: vk::DriverId) -> bool {
+    matches!(
+        driver_id,
+        DRIVER_ID_AURORA_BOREALIS
+            | DRIVER_ID_MESA_HONEYKRISP
+            | vk::DriverId::MOLTENVK
+            | vk::DriverId::MESA_TURNIP
+            | vk::DriverId::MESA_V3DV
+            | vk::DriverId::ARM_PROPRIETARY
+            | vk::DriverId::QUALCOMM_PROPRIETARY
+            | vk::DriverId::IMAGINATION_PROPRIETARY
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tbdr_driver_detection_matches_apple_silicon_and_rejects_desktop_drivers() {
+        assert!(is_tbdr_driver(DRIVER_ID_AURORA_BOREALIS));
+        assert!(is_tbdr_driver(DRIVER_ID_MESA_HONEYKRISP));
+        assert!(is_tbdr_driver(vk::DriverId::MOLTENVK));
+        assert!(!is_tbdr_driver(vk::DriverId::NVIDIA_PROPRIETARY));
+        assert!(!is_tbdr_driver(vk::DriverId::MESA_RADV));
+        assert!(!is_tbdr_driver(vk::DriverId::INTEL_OPEN_SOURCE_MESA));
+        assert!(!is_tbdr_driver(vk::DriverId::MESA_LLVMPIPE));
+    }
 
     fn image(width: u32, height: u32, levels: u32, layers: u32) -> GpuImage {
         GpuImage {

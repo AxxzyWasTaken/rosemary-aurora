@@ -879,7 +879,7 @@ impl Encoder {
             for slot in &mut bound.sets[first_diff..] {
                 *slot = vk::DescriptorSet::null();
             }
-            if BUFFER_SET >= first_diff {
+            if (first_diff..SETS).contains(&BUFFER_SET) {
                 bound.offsets.clear();
             }
         }

@@ -80,6 +80,10 @@ impl Placement {
         }))
     }
 
+    pub(super) fn is_shared(&self) -> bool {
+        !self.contents.is_null()
+    }
+
     /// Whether a resource with these requirements can be bound at `offset`.
     pub(super) fn admits(
         &self,

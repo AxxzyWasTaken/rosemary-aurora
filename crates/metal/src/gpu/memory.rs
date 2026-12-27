@@ -633,17 +633,42 @@ impl Gpu {
             unsafe { self.device.destroy_image_view(view, None) };
         });
         // Every texture stays in `GENERAL` from creation: see `render_pass`.
-        // Nothing below may fail once the transition is recorded, because the
-        // batch then names the image.
-        self.defer(|gpu, batch| {
-            batch.name(gpu, *image, placement.as_deref());
-            let range = vk::ImageSubresourceRange {
-                aspect_mask: aspect,
-                base_mip_level: 0,
-                level_count: levels,
-                base_array_layer: 0,
-                layer_count: layers,
-            };
+        // Textures placed in a shared placement heap must transition
+        // synchronously before returning so a deferred `UNDEFINED -> GENERAL`
+        // layout transition can never execute after subsequent CPU writes to an
+        // aliasing buffer at the same heap offset.
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: levels,
+            base_array_layer: 0,
+            layer_count: layers,
+        };
+        if let Some(shared_placement) = placement.as_ref().filter(|p| p.is_shared()) {
+            struct SharedTransitionOwner {
+                device: Device,
+                image: vk::Image,
+                _placement: Arc<Placement>,
+                destroy_on_drop: std::sync::atomic::AtomicBool,
+            }
+            impl Drop for SharedTransitionOwner {
+                fn drop(&mut self) {
+                    if self
+                        .destroy_on_drop
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        // SAFETY: the immediate command buffer referencing this
+                        // image either never submitted or has been retired.
+                        unsafe { self.device.destroy_image(self.image, None) };
+                    }
+                }
+            }
+            let owner = Arc::new(SharedTransitionOwner {
+                device: self.device.clone(),
+                image: *image,
+                _placement: Arc::clone(shared_placement),
+                destroy_on_drop: std::sync::atomic::AtomicBool::new(false),
+            });
             let barrier = vk::ImageMemoryBarrier::default()
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::GENERAL)
@@ -651,25 +676,70 @@ impl Gpu {
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(*image)
                 .subresource_range(range)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            // SAFETY: recording into the batch's command buffer, which the
-            // batch lock gives this thread alone.
-            unsafe {
-                gpu.device.cmd_pipeline_barrier(
-                    batch.command_buffer(),
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier],
-                )
-            };
-            if reused {
-                gpu.zero_image(batch, *image, description, range, zeros);
+                .dst_access_mask(
+                    vk::AccessFlags::MEMORY_READ
+                        | vk::AccessFlags::MEMORY_WRITE
+                        | vk::AccessFlags::HOST_READ
+                        | vk::AccessFlags::HOST_WRITE,
+                );
+            if let Err(reason) =
+                self.one_shot_owned(Arc::clone(&owner), |device, command_buffer, _| {
+                    // SAFETY: recording into the immediate command buffer;
+                    // `owner` keeps the image and placement memory alive until
+                    // the submission completes or retires from quarantine.
+                    unsafe {
+                        device.cmd_pipeline_barrier(
+                            command_buffer,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[barrier],
+                        )
+                    };
+                })
+            {
+                // Hand image destruction to `owner` so a quarantined submission
+                // never sees its image destroyed before retirement.
+                let _ = image.take();
+                owner
+                    .destroy_on_drop
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(reason);
             }
-            Ok(())
-        })?;
+        } else {
+            // Nothing below may fail once the transition is recorded, because
+            // the batch then names the image.
+            self.defer(|gpu, batch| {
+                batch.name(gpu, *image, placement.as_deref());
+                let barrier = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(*image)
+                    .subresource_range(range)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+                // SAFETY: recording into the batch's command buffer, which the
+                // batch lock gives this thread alone.
+                unsafe {
+                    gpu.device.cmd_pipeline_barrier(
+                        batch.command_buffer(),
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier],
+                    )
+                };
+                if reused {
+                    gpu.zero_image(batch, *image, description, range, zeros);
+                }
+                Ok(())
+            })?;
+        }
         let view = view.take();
         let (memory, heap) = memory.map_or((None, None), Guard::take);
         Ok(GpuImage {
@@ -1338,8 +1408,8 @@ pub(super) fn select_shared_memory_type(
     let empty = vk::MemoryPropertyFlags::empty();
     if unified_memory {
         find_memory_type(memory, bits, local | cached, empty)
-            .or_else(|| find_memory_type(memory, bits, local | host, empty))
             .or_else(|| find_memory_type(memory, bits, cached, empty))
+            .or_else(|| find_memory_type(memory, bits, local | host, empty))
             .or_else(|| find_memory_type(memory, bits, host, empty))
     } else {
         find_memory_type(memory, bits, cached, local)
@@ -1434,8 +1504,10 @@ mod tests {
     use super::*;
 
     fn memory_properties(types: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
-        let mut props = vk::PhysicalDeviceMemoryProperties::default();
-        props.memory_type_count = types.len() as u32;
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: types.len() as u32,
+            ..Default::default()
+        };
         for (index, flags) in types.iter().copied().enumerate() {
             props.memory_types[index] = vk::MemoryType {
                 property_flags: flags,
@@ -1477,6 +1549,13 @@ mod tests {
         assert_eq!(select_private_memory_type(&discrete, u32::MAX), Some(3));
         // On a UMA device with the same table, shared buffers prefer local cached.
         assert_eq!(select_shared_memory_type(&discrete, u32::MAX, true), Some(2));
+        // On an iGPU whose local type is uncached (WC BAR) alongside a cached
+        // system-RAM type, prefer cached host memory so CPU reads stay fast.
+        let igpu_uncached_bar = memory_properties(&[local | host, cached]);
+        assert_eq!(
+            select_shared_memory_type(&igpu_uncached_bar, u32::MAX, true),
+            Some(1)
+        );
         // Fallback when only DEVICE_LOCAL host-visible types are admissible
         // even with unified_memory = false (e.g. Lavapipe discrete test mode).
         assert_eq!(select_shared_memory_type(&borealis, u32::MAX, false), Some(0));

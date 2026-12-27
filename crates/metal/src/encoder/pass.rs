@@ -247,38 +247,39 @@ pub(super) fn resolves(metal: u64) -> bool {
 
 /// Map `MTLStoreAction` to Vulkan `VkAttachmentStoreOp`.
 ///
-/// On tile-based unified-memory GPUs (Apple Silicon G16C / Borealis),
-/// `MTLStoreActionDontCare` and hardware MSAA `MTLStoreActionMultisampleResolve`
-/// map to `DONT_CARE` so tile memory is not written back to DRAM (EOT writes
-/// only the 1x resolve target for `MultisampleResolve`).
+/// On confirmed tile-based deferred renderers (`tbdr_discard`, e.g., Apple
+/// Silicon Borealis / Honeykrisp), `MTLStoreActionDontCare` and hardware MSAA
+/// `MTLStoreActionMultisampleResolve` map to `DONT_CARE` so tile memory is not
+/// written back to DRAM (EOT writes only the 1x resolve target for
+/// `MultisampleResolve`).
 ///
 /// Safety guards preserved here:
 /// - `MTLStorageModeMemoryless` attachments always discard (`DONT_CARE`).
 /// - Post-pass `ROSEMARY_PASS_OUT` captures require `STORE` on non-memoryless
 ///   attachments so the readback sees rendered pixels.
+/// - Non-TBDR drivers (NVIDIA, AMD discrete/APU, Intel iGPU, Lavapipe) keep
+///   `STORE` for all non-memoryless attachments, preserving compatibility with
+///   desktop guests that sample or reload attachments after `DontCare` or
+///   `MultisampleResolve`.
 /// - Single-sample `PendingCopy` resolves and dropped incompatible resolves
 ///   have `has_subpass_resolve == false` and keep `STORE`.
 /// - `MTLStoreActionStore`, `StoreAndMultisampleResolve`, `Unknown`, and
 ///   `CustomSampleDepthStore` keep `STORE`.
-/// - Discrete immediate-mode GPUs (`!allow_discard`) keep `STORE` for
-///   non-memoryless `DontCare` to avoid surface compression invalidation when
-///   legacy desktop apps read back discarded attachments, while still allowing
-///   `DONT_CARE` on hardware MSAA resolve-only attachments.
 pub(super) fn store_op(
     metal: u64,
     has_subpass_resolve: bool,
     capturing: bool,
     memoryless: bool,
-    allow_discard: bool,
+    tbdr_discard: bool,
 ) -> vk::AttachmentStoreOp {
     if memoryless {
         return vk::AttachmentStoreOp::DONT_CARE;
     }
-    if capturing {
+    if capturing || !tbdr_discard {
         return vk::AttachmentStoreOp::STORE;
     }
     match metal {
-        MTL_STORE_ACTION_DONT_CARE if allow_discard => vk::AttachmentStoreOp::DONT_CARE,
+        MTL_STORE_ACTION_DONT_CARE => vk::AttachmentStoreOp::DONT_CARE,
         MTL_STORE_ACTION_MULTISAMPLE_RESOLVE if has_subpass_resolve => {
             vk::AttachmentStoreOp::DONT_CARE
         }
@@ -306,6 +307,7 @@ pub(super) struct ResolveTarget {
     format: vk::Format,
     view: vk::ImageView,
     image: vk::Image,
+    usage: vk::ImageUsageFlags,
     level: u32,
     slice: u32,
 }
@@ -332,6 +334,7 @@ pub(super) fn resolve_attachment(
         format: texture.image.format,
         view: texture.attachment_view(level, slice),
         image: texture.image.image,
+        usage: texture.image.usage,
         level,
         slice,
     })
@@ -465,6 +468,7 @@ pub(super) struct DepthResolveTarget {
     pub resolve: DepthResolve,
     pub view: vk::ImageView,
     pub image: vk::Image,
+    pub usage: vk::ImageUsageFlags,
     pub level: u32,
     pub slice: u32,
     pub texture: Id,
@@ -576,6 +580,7 @@ fn depth_resolve(
         },
         view: destination.attachment_view(level, slice),
         image: destination.image.image,
+        usage: destination.image.usage,
         level,
         slice,
         texture: named.resolve_texture,
@@ -633,6 +638,7 @@ fn aspect_resolve(
             },
             view: destination.attachment_view(level, slice),
             image: destination.image.image,
+            usage: destination.image.usage,
             level,
             slice,
             texture: attachment.resolve_texture,
@@ -662,6 +668,7 @@ fn aspect_resolve(
         },
         view: destination.attachment_view(level, slice),
         image: destination.image.image,
+        usage: destination.image.usage,
         level,
         slice,
         texture: attachment.resolve_texture,
@@ -789,7 +796,7 @@ fn gather_attachments(
             subpass_resolve.is_some(),
             can_capture,
             memoryless,
-            gpu.unified_memory,
+            gpu.tbdr_discard,
         );
         key.colors
             .push((format, load_op(color.load_action), color_store));
@@ -804,6 +811,7 @@ fn gather_attachments(
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                && target.usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
             {
                 copies.push(PendingCopy {
                     source: source_image,
@@ -816,6 +824,11 @@ fn gather_attachments(
                     height: level_extent(base_height, level),
                     aspect: vk::ImageAspectFlags::COLOR,
                 });
+            } else {
+                gpu::trace_once(
+                    "a one-sample colour resolve names a memoryless texture that cannot be copied; \
+                     the resolve copy is skipped",
+                );
             }
         }
         if can_capture {
@@ -831,7 +844,10 @@ fn gather_attachments(
                 role: format!("c{index}"),
             });
         }
-        if let Some(target) = resolve.as_ref().filter(|_| capturing) {
+        if let Some(target) = resolve
+            .as_ref()
+            .filter(|target| capturing && target.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC))
+        {
             capture_targets.push(crate::capture::Target {
                 image: target.image,
                 aspect: vk::ImageAspectFlags::COLOR,
@@ -963,7 +979,7 @@ fn gather_attachments(
             false,
             depth_can_capture,
             depth_memoryless,
-            gpu.unified_memory,
+            gpu.tbdr_discard,
         ) == vk::AttachmentStoreOp::STORE
             && depth
                 .image
@@ -974,7 +990,7 @@ fn gather_attachments(
             false,
             stencil_can_capture,
             stencil_memoryless,
-            gpu.unified_memory,
+            gpu.tbdr_discard,
         ) == vk::AttachmentStoreOp::STORE
             && stencil
                 .image
@@ -1064,7 +1080,7 @@ fn gather_attachments(
             has_depth_subpass_resolve,
             can_capture,
             depth_memoryless,
-            gpu.unified_memory,
+            gpu.tbdr_discard,
         );
         key.depth = Some((
             pass_texture.image.format,
@@ -1085,6 +1101,7 @@ fn gather_attachments(
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                && resolve.usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
             {
                 // A subpass resolves only a multisampled attachment; with one
                 // sample the same store action means a plain copy, as it does
@@ -1109,8 +1126,13 @@ fn gather_attachments(
                         aspect: copied_aspect,
                     });
                 }
+            } else {
+                gpu::trace_once(
+                    "a one-sample depth/stencil resolve names a memoryless texture that cannot be \
+                     copied; the resolve copy is skipped",
+                );
             }
-            if capturing {
+            if capturing && resolve.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                 for (resolved_aspect, role, enabled) in [
                     (
                         vk::ImageAspectFlags::DEPTH,
@@ -1201,6 +1223,7 @@ fn gather_attachments(
                     .image
                     .usage
                     .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                    && resolve.usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
                 {
                     copies.push(PendingCopy {
                         source: source_image,
@@ -1213,8 +1236,13 @@ fn gather_attachments(
                         height: level_extent(texture.image.height, level),
                         aspect: vk::ImageAspectFlags::STENCIL,
                     });
+                } else {
+                    gpu::trace_once(
+                        "a one-sample stencil resolve names a memoryless texture that cannot be \
+                         copied; the resolve copy is skipped",
+                    );
                 }
-                if capturing {
+                if capturing && resolve.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                     capture_targets.push(crate::capture::Target {
                         image: resolve.image,
                         aspect: vk::ImageAspectFlags::STENCIL,
@@ -1251,6 +1279,7 @@ fn gather_attachments(
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                && resolve.usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
             {
                 copies.push(PendingCopy {
                     source: texture.image.image,
@@ -1263,8 +1292,13 @@ fn gather_attachments(
                     height: level_extent(texture.image.height, level),
                     aspect: vk::ImageAspectFlags::STENCIL,
                 });
+            } else {
+                gpu::trace_once(
+                    "a one-sample stencil resolve names a memoryless texture that cannot be \
+                     copied; the resolve copy is skipped",
+                );
             }
-            if capturing {
+            if capturing && resolve.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                 capture_targets.push(crate::capture::Target {
                     image: resolve.image,
                     aspect: vk::ImageAspectFlags::STENCIL,
@@ -1289,7 +1323,7 @@ fn gather_attachments(
             has_stencil_subpass_resolve,
             can_capture,
             stencil_memoryless,
-            gpu.unified_memory,
+            gpu.tbdr_discard,
         );
         key.stencil = Some((
             pass_texture.image.format,
@@ -1459,30 +1493,6 @@ pub(crate) fn begin_render_pass(
             &mut encoder.depth_bias,
             &mut encoder.viewports,
         );
-        let mut memoryless_mask = 0u16;
-        for (index, color) in descriptor.colors.iter().enumerate() {
-            if !color.texture.is_null() {
-                // SAFETY: only textures of this crate's are attached.
-                let texture = unsafe { object::body_ref::<Texture>(color.texture) };
-                if is_memoryless_texture(texture) {
-                    memoryless_mask |= 1 << index;
-                }
-            }
-        }
-        if !descriptor.depth.texture.is_null() {
-            // SAFETY: only textures of this crate's are attached.
-            let texture = unsafe { object::body_ref::<Texture>(descriptor.depth.texture) };
-            if is_memoryless_texture(texture) {
-                memoryless_mask |= 1 << 8;
-            }
-        }
-        if !descriptor.stencil.texture.is_null() {
-            // SAFETY: only textures of this crate's are attached.
-            let texture = unsafe { object::body_ref::<Texture>(descriptor.stencil.texture) };
-            if is_memoryless_texture(texture) {
-                memoryless_mask |= 1 << 9;
-            }
-        }
         let works_undrawn = target.works_undrawn() || !copies.is_empty();
         encoder.lazy = Some(LazyPass {
             target,
@@ -1492,7 +1502,6 @@ pub(crate) fn begin_render_pass(
             reads: Vec::new(),
             read_hazard: false,
             splittable: false,
-            memoryless_mask,
         });
         encoder.pending_copies = copies;
         encoder.capture_targets = capture_targets;
@@ -1910,70 +1919,6 @@ pub(super) fn assign_attachment(
     objc::arc::release(previous.resolve_texture);
 }
 
-/// `-[MTLRenderCommandEncoder setColorStoreAction:atIndex:]`.
-pub(super) unsafe extern "C" fn set_color_store_action(
-    receiver: Id,
-    _sel: Sel,
-    action: u64,
-    index: u64,
-) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.call(move |encoder| {
-        if index < RENDER_TARGETS as u64 {
-            encoder.set_late_store_action(StoreSlot::Color(index as usize), action);
-        }
-    });
-}
-
-/// `-[MTLRenderCommandEncoder setDepthStoreAction:]`.
-pub(super) unsafe extern "C" fn set_depth_store_action(receiver: Id, _sel: Sel, action: u64) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.call(move |encoder| encoder.set_late_store_action(StoreSlot::Depth, action));
-}
-
-/// `-[MTLRenderCommandEncoder setStencilStoreAction:]`.
-pub(super) unsafe extern "C" fn set_stencil_store_action(receiver: Id, _sel: Sel, action: u64) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.call(move |encoder| encoder.set_late_store_action(StoreSlot::Stencil, action));
-}
-
-impl Encoder {
-    fn set_late_store_action(&mut self, slot: StoreSlot, action: u64) {
-        if self.kind != Kind::Render
-            || self.capture_pass.is_some()
-            || !self.pending_copies.is_empty()
-        {
-            return;
-        }
-        let gpu = self.command().gpu;
-        let Some(lazy) = self.lazy.as_mut() else {
-            return;
-        };
-        if lazy.begun {
-            return;
-        }
-        let bit = match slot {
-            StoreSlot::Color(index) => 1u16 << index,
-            StoreSlot::Depth => 1u16 << 8,
-            StoreSlot::Stencil => 1u16 << 9,
-        };
-        let memoryless = lazy.memoryless_mask & bit != 0;
-        let has_subpass_resolve = lazy.target.has_subpass_resolve(slot);
-        let op = store_op(
-            action,
-            has_subpass_resolve,
-            false,
-            memoryless,
-            gpu.unified_memory,
-        );
-        lazy.target.set_store_op(gpu, slot, op);
-        lazy.works_undrawn = lazy.target.works_undrawn();
-    }
-}
-
 /// `-[MTLRenderPassDescriptor setDepthAttachment:]` and its stencil twin.
 pub(super) unsafe extern "C" fn set_pass_single_attachment(receiver: Id, sel: Sel, value: Id) {
     // SAFETY: a render pass descriptor of this crate's.
@@ -2188,13 +2133,14 @@ mod tests {
             store
         );
 
-        // Discrete immediate-mode GPU fallback: non-memoryless DontCare keeps
-        // STORE to avoid compression metadata invalidation, while hardware MSAA
-        // MultisampleResolve still discards the multisampled attachment.
+        // Non-TBDR immediate-mode / desktop / Lavapipe drivers keep STORE for
+        // all non-memoryless attachments (including DontCare and
+        // MultisampleResolve) to preserve compatibility with guests that sample
+        // or reload attachments after discarding.
         assert_eq!(store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, false), store);
         assert_eq!(
             store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, true, false, false, false),
-            dont_care
+            store
         );
         assert_eq!(
             store_op(MTL_STORE_ACTION_MULTISAMPLE_RESOLVE, false, false, false, false),
