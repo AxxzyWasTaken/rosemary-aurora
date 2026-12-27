@@ -19,7 +19,11 @@ impl Lowerer<'_, '_> {
         } else {
             ir::BarrierScope::Simdgroup
         };
-        self.emit_void(InstructionKind::Barrier { scope, memory });
+        self.emit_void(InstructionKind::Barrier {
+            execution: scope,
+            scope,
+            memory,
+        });
         Ok(())
     }
 

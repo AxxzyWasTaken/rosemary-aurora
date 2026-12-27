@@ -1,6 +1,7 @@
 mod cfg;
 mod dce;
 mod fold;
+mod mem2reg;
 mod phi;
 
 use std::collections::HashMap;
@@ -29,9 +30,10 @@ const MAX_ROUNDS: usize = 16;
 /// One IR transformation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Pass {
-    /// Evaluate integer and boolean operations whose operands are constants,
-    /// apply algebraic identities, and turn a branch on a constant into an
-    /// unconditional one.
+    /// Promote non-escaping scalar and vector `thread` locals to SSA values.
+    PromoteLocals,
+    /// Evaluate constant operations, apply bit-exact SSA identities, and turn
+    /// a branch on a constant into an unconditional one.
     FoldConstants,
     /// Replace a phi whose incoming values are all the same with that value.
     SimplifyPhis,
@@ -44,10 +46,11 @@ pub enum Pass {
 
 impl Pass {
     /// Every pass, in the order the default pipeline runs them.
-    pub const ALL: [Pass; 4] = [
+    pub const ALL: [Pass; 5] = [
+        Pass::RemoveUnreachableBlocks,
+        Pass::PromoteLocals,
         Pass::FoldConstants,
         Pass::SimplifyPhis,
-        Pass::RemoveUnreachableBlocks,
         Pass::EliminateDeadCode,
     ];
 
@@ -57,6 +60,7 @@ impl Pass {
     /// is correct: the key names what the translation did.
     pub fn name(self) -> &'static str {
         match self {
+            Self::PromoteLocals => "promote-locals",
             Self::FoldConstants => "fold-constants",
             Self::SimplifyPhis => "simplify-phis",
             Self::RemoveUnreachableBlocks => "remove-unreachable-blocks",
@@ -71,6 +75,7 @@ impl Pass {
     /// Run the pass over one function, answering whether anything changed.
     fn run(self, function: &mut Function, globals: &[GlobalVariable]) -> bool {
         match self {
+            Self::PromoteLocals => mem2reg::run(function),
             Self::FoldConstants => fold::run(function, globals),
             Self::SimplifyPhis => phi::run(function),
             Self::RemoveUnreachableBlocks => cfg::run(function),

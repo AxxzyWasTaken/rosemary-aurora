@@ -835,9 +835,11 @@ pub enum InstructionKind {
     /// Metal `discard_fragment()`. It does not terminate the block.
     DiscardFragment,
     /// Metal's `threadgroup_barrier` and `simdgroup_barrier`, which AIR spells
-    /// `air.wg.barrier`. The scope is what waits; the memory flags are which
-    /// address spaces the barrier orders.
+    /// `air.wg.barrier` and `air.simdgroup.barrier`. `execution` is which
+    /// group synchronizes execution; `scope` is the memory scope and `memory`
+    /// names which address spaces the barrier orders.
     Barrier {
+        execution: BarrierScope,
         scope: BarrierScope,
         memory: BarrierMemory,
     },

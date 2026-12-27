@@ -2411,6 +2411,7 @@ fn threadgroup_barrier_becomes_a_control_barrier() {
         vec![Instruction {
             result: None,
             kind: InstructionKind::Barrier {
+                execution: BarrierScope::Threadgroup,
                 scope: BarrierScope::Threadgroup,
                 memory: BarrierMemory {
                     threadgroup: true,
@@ -2458,6 +2459,7 @@ fn work_item_memory_scope_becomes_spirv_invocation() {
         vec![Instruction {
             result: None,
             kind: InstructionKind::Barrier {
+                execution: BarrierScope::Threadgroup,
                 scope: BarrierScope::Invocation,
                 memory: BarrierMemory {
                     threadgroup: true,

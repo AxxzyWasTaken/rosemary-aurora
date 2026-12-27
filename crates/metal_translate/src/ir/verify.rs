@@ -940,7 +940,13 @@ fn sync_is_well_typed(function: &Function, kind: &InstructionKind, result: Optio
                 })
         }
         InstructionKind::DiscardFragment => result.is_none(),
-        InstructionKind::Barrier { .. } => result.is_none(),
+        InstructionKind::Barrier { execution, .. } => {
+            result.is_none()
+                && matches!(
+                    execution,
+                    BarrierScope::Threadgroup | BarrierScope::Simdgroup
+                )
+        }
         InstructionKind::Atomic { pointer, value, .. } => {
             // Metal's atomics are on 32-bit integers in `device` or
             // `threadgroup` memory, and the result is the value that was

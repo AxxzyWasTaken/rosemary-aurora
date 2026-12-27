@@ -11,6 +11,7 @@ fn a_threadgroup_barrier_names_the_threadgroup_scope() {
     assert_eq!(
         kind,
         InstructionKind::Barrier {
+            execution: BarrierScope::Threadgroup,
             scope: BarrierScope::Threadgroup,
             memory: BarrierMemory {
                 threadgroup: true,
