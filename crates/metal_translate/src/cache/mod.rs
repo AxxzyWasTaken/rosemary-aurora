@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, mpsc};
 
 use crate::ir::{Access, ResourceKind, Stage};
 use crate::sha256::{self, Sha256};
@@ -181,6 +181,9 @@ pub fn translate_msl_specialized_cached(
 pub struct MslSource {
     source: String,
     macros: Vec<(String, String)>,
+    /// Precomputed digest of `(macros, source)` so specialization lookups
+    /// never re-hash the full MSL text.
+    input_digest: [u8; 32],
     template: OnceLock<Result<MslTemplate, TranslateError>>,
 }
 
@@ -203,24 +206,34 @@ impl MslSource {
         target: &TargetProfile,
         passes: &PassPipeline,
     ) -> Result<(TranslatedLibrary, Option<Self>), TranslateError> {
+        let input_digest = msl_input_digest(source, macros);
         let mut parsed = None;
-        let library = msl_cached(
-            root,
-            source,
-            macros,
-            target,
-            passes,
-            &FunctionConstantValues::new(),
-            || {
+        let library = match root {
+            Some(root) => cached_digest_in(
+                root,
+                Frontend::Msl,
+                &input_digest,
+                target,
+                passes,
+                &FunctionConstantValues::new(),
+                || {
+                    let template = crate::compile_msl_template(source, macros)?;
+                    let library = crate::translate_msl_template(&template, target, passes)?;
+                    parsed = Some(template);
+                    Ok(library)
+                },
+            )?,
+            None => {
                 let template = crate::compile_msl_template(source, macros)?;
                 let library = crate::translate_msl_template(&template, target, passes)?;
                 parsed = Some(template);
-                Ok(library)
-            },
-        )?;
+                library
+            }
+        };
         let retained = (!library.function_constants.is_empty()).then(|| Self {
             source: source.to_owned(),
             macros: macros.to_vec(),
+            input_digest,
             template: parsed.map_or_else(OnceLock::new, |template| OnceLock::from(Ok(template))),
         });
         Ok((library, retained))
@@ -242,22 +255,26 @@ impl MslSource {
         passes: &PassPipeline,
         constants: &FunctionConstantValues,
     ) -> Result<TranslatedLibrary, TranslateError> {
-        msl_cached(
-            root,
-            &self.source,
-            &self.macros,
-            target,
-            passes,
-            constants,
-            || {
-                let template = self
-                    .template
-                    .get_or_init(|| crate::compile_msl_template(&self.source, &self.macros))
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                crate::translate_msl_template_specialized(template, target, passes, constants)
-            },
-        )
+        let translate = || {
+            let template = self
+                .template
+                .get_or_init(|| crate::compile_msl_template(&self.source, &self.macros))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            crate::translate_msl_template_specialized(template, target, passes, constants)
+        };
+        match root {
+            Some(root) => cached_digest_in(
+                root,
+                Frontend::Msl,
+                &self.input_digest,
+                target,
+                passes,
+                constants,
+                translate,
+            ),
+            None => translate(),
+        }
     }
 }
 
@@ -273,11 +290,11 @@ fn msl_cached(
     let Some(root) = root else {
         return translate();
     };
-    let bytes = msl_bytes(source, macros);
-    cached_in(
+    let input_digest = msl_input_digest(source, macros);
+    cached_digest_in(
         root,
         Frontend::Msl,
-        &bytes,
+        &input_digest,
         target,
         passes,
         constants,
@@ -285,20 +302,22 @@ fn msl_cached(
     )
 }
 
-fn msl_bytes(source: &str, macros: &[(String, String)]) -> Vec<u8> {
-    let mut bytes = Vec::new();
+/// Stream-hash `(macros, source)` without allocating a concatenated copy.
+/// Count-prefixed framing ensures no source content can collide with any
+/// macro list.
+fn msl_input_digest(source: &str, macros: &[(String, String)]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(&(macros.len() as u64).to_le_bytes());
     for (name, value) in macros {
-        for text in [name, value] {
-            bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(text.as_bytes());
-        }
+        hasher.update_field(name.as_bytes());
+        hasher.update_field(value.as_bytes());
     }
-    // An empty list keys exactly as a source without macros always has.
-    if !bytes.is_empty() {
-        bytes.extend_from_slice(b"\0macros\0");
-    }
-    bytes.extend_from_slice(source.as_bytes());
-    bytes
+    hasher.update_field(source.as_bytes());
+    hasher.finish()
+}
+
+fn raw_input_digest(bytes: &[u8]) -> [u8; 32] {
+    sha256::digest(bytes)
 }
 
 fn cached(
@@ -327,22 +346,193 @@ fn cached_in(
     constants: &FunctionConstantValues,
     translate: impl FnOnce() -> Result<TranslatedLibrary, TranslateError>,
 ) -> Result<TranslatedLibrary, TranslateError> {
-    let key = key(frontend, bytes, target, passes, constants);
+    let input_digest = raw_input_digest(bytes);
+    cached_digest_in(
+        root,
+        frontend,
+        &input_digest,
+        target,
+        passes,
+        constants,
+        translate,
+    )
+}
+
+/// Coalesces concurrent cold misses for the same `(path, key)` so parallel
+/// shader compilation workers do not duplicate work for the same shader.
+struct InFlightEntry {
+    state: Mutex<Option<Result<Arc<TranslatedLibrary>, TranslateError>>>,
+    done: Condvar,
+}
+
+type InFlightKey = (PathBuf, [u8; 32]);
+
+fn in_flight_map() -> &'static Mutex<HashMap<InFlightKey, Arc<InFlightEntry>>> {
+    static IN_FLIGHT: LazyLock<Mutex<HashMap<InFlightKey, Arc<InFlightEntry>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &IN_FLIGHT
+}
+
+/// Removes the in-flight entry and wakes waiters even if translation unwinds.
+struct InFlightGuard {
+    map_key: InFlightKey,
+    entry: Arc<InFlightEntry>,
+    completed: bool,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, result: Result<Arc<TranslatedLibrary>, TranslateError>) {
+        {
+            let mut slot = self
+                .entry
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(result);
+        }
+        in_flight_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.map_key);
+        self.completed = true;
+        self.entry.done.notify_all();
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            in_flight_map()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.map_key);
+            // Leave `state` as `None` so waiters see the leader panicked and
+            // can retry independently instead of hanging forever.
+            self.entry.done.notify_all();
+        }
+    }
+}
+
+fn cached_digest_in(
+    root: &Path,
+    frontend: Frontend,
+    input_digest: &[u8; 32],
+    target: &TargetProfile,
+    passes: &PassPipeline,
+    constants: &FunctionConstantValues,
+    translate: impl FnOnce() -> Result<TranslatedLibrary, TranslateError>,
+) -> Result<TranslatedLibrary, TranslateError> {
+    let key = key_from_digest(frontend, input_digest, target, passes, constants);
     let path = entry_path(root, &key);
 
-    if let Some(library) = read_entry(&path, &key) {
-        HITS.fetch_add(1, Ordering::Relaxed);
-        return Ok(library);
-    }
+    // Check in-memory pending writes first (lock-free when nothing is queued)
+    // to avoid a wasted disk read on recently translated shaders, then check
+    // the persistent on-disk cache.
     if let Some(library) = pending_entry(&path, &key) {
         HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(library);
     }
-    MISSES.fetch_add(1, Ordering::Relaxed);
+    if let Some(library) = read_entry(&path, &key) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(library);
+    }
 
-    let library = translate()?;
-    queue_entry(path, key, &library);
-    Ok(library)
+    let map_key = (path.clone(), key);
+    loop {
+        let leader_or_waiter = {
+            let mut map = in_flight_map()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = map.get(&map_key) {
+                Err(Arc::clone(existing))
+            } else {
+                // Re-check pending/disk under no contention before claiming leadership
+                // in case the previous leader just finished and removed itself.
+                let entry = Arc::new(InFlightEntry {
+                    state: Mutex::new(None),
+                    done: Condvar::new(),
+                });
+                map.insert(map_key.clone(), Arc::clone(&entry));
+                Ok(entry)
+            }
+        };
+
+        match leader_or_waiter {
+            Err(existing) => {
+                let mut slot = existing
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while slot.is_none() {
+                    let still_active = in_flight_map()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&map_key)
+                        .is_some_and(|e| Arc::ptr_eq(e, &existing));
+                    if !still_active {
+                        break;
+                    }
+                    slot = existing
+                        .done
+                        .wait(slot)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                match slot.as_ref() {
+                    Some(Ok(library)) => {
+                        HITS.fetch_add(1, Ordering::Relaxed);
+                        return Ok((**library).clone());
+                    }
+                    Some(Err(error)) => return Err(error.clone()),
+                    // Leader panicked before publishing a result; retry.
+                    None => continue,
+                }
+            }
+            Ok(entry) => {
+                let guard = InFlightGuard {
+                    map_key,
+                    entry,
+                    completed: false,
+                };
+                // Re-check pending/disk once after acquiring leadership to close
+                // the race with a just-finished writer.
+                if let Some(library) = pending_entry(&path, &key) {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    guard.finish(Ok(Arc::new(library.clone())));
+                    return Ok(library);
+                }
+                if let Some(library) = read_entry(&path, &key) {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    guard.finish(Ok(Arc::new(library.clone())));
+                    return Ok(library);
+                }
+                MISSES.fetch_add(1, Ordering::Relaxed);
+
+                match translate() {
+                    Ok(library) => {
+                        queue_entry(path, key, &library);
+                        let shared = Arc::new(library);
+                        guard.finish(Ok(Arc::clone(&shared)));
+                        return Ok(Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()));
+                    }
+                    Err(error) => {
+                        guard.finish(Err(error.clone()));
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn key(
+    frontend: Frontend,
+    bytes: &[u8],
+    target: &TargetProfile,
+    passes: &PassPipeline,
+    constants: &FunctionConstantValues,
+) -> [u8; 32] {
+    key_from_digest(frontend, &raw_input_digest(bytes), target, passes, constants)
 }
 
 /// The key naming this input, this target, the IR passes the translation
@@ -351,9 +541,9 @@ fn cached_in(
 /// The build covers what each pass does; the pipeline covers which of them a
 /// process chose to run, which `ROSEMARY_METAL_PASSES` changes without a
 /// rebuild. An entry made without a pass is not what a run with it emits.
-fn key(
+fn key_from_digest(
     frontend: Frontend,
-    bytes: &[u8],
+    input_digest: &[u8; 32],
     target: &TargetProfile,
     passes: &PassPipeline,
     constants: &FunctionConstantValues,
@@ -365,7 +555,7 @@ fn key(
     hasher.update_field(&encode_target(target));
     hasher.update_field(&passes.fingerprint());
     hasher.update_field(&constants.fingerprint());
-    hasher.update_field(bytes);
+    hasher.update_field(input_digest);
     hasher.finish()
 }
 
@@ -374,7 +564,7 @@ fn key(
 /// Every field is included, because emission reads every field: a module
 /// emitted for an adapter without `variablePointers` is not the module the
 /// same source emits for one with it.
-fn encode_target(target: &TargetProfile) -> Vec<u8> {
+fn encode_target(target: &TargetProfile) -> [u8; 38] {
     let TargetProfile {
         vulkan_version,
         spirv_version,
@@ -411,45 +601,47 @@ fn encode_target(target: &TargetProfile) -> Vec<u8> {
         fmix_is_metal_mix,
     } = target;
 
-    let mut bytes = Vec::with_capacity(16);
-    bytes.extend_from_slice(&[vulkan_version.0, vulkan_version.1]);
-    bytes.extend_from_slice(&[spirv_version.0, spirv_version.1]);
-    bytes.extend_from_slice(&max_bound_descriptor_sets.to_le_bytes());
-    for flag in [
-        shader,
-        shader_int8,
-        shader_int16,
-        shader_int64,
-        shader_float16,
-        storage_buffer8_bit_access,
-        uniform_and_storage_buffer8_bit_access,
-        storage_push_constant8,
-        storage_buffer16_bit_access,
-        uniform_and_storage_buffer16_bit_access,
-        storage_push_constant16,
-        storage_input_output16,
-        shader_image_gather_extended,
-        shader_storage_image_multisample,
-        image_cube_array,
-        shader_storage_image_read_without_format,
-        shader_storage_image_write_without_format,
-        shader_clip_distance,
-        shader_draw_parameters,
-        sample_rate_shading,
-        geometry_shader,
-        multi_viewport,
-        shader_output_viewport_index,
-        demote_to_helper_invocation,
-        group_non_uniform,
-        image_1d,
-        image_query,
-        variable_pointers_storage_buffer,
-        variable_pointers,
-        fmix_is_metal_mix,
-    ] {
-        bytes.push(u8::from(*flag));
-    }
-    bytes
+    let max_sets = max_bound_descriptor_sets.to_le_bytes();
+    [
+        vulkan_version.0,
+        vulkan_version.1,
+        spirv_version.0,
+        spirv_version.1,
+        max_sets[0],
+        max_sets[1],
+        max_sets[2],
+        max_sets[3],
+        u8::from(*shader),
+        u8::from(*shader_int8),
+        u8::from(*shader_int16),
+        u8::from(*shader_int64),
+        u8::from(*shader_float16),
+        u8::from(*storage_buffer8_bit_access),
+        u8::from(*uniform_and_storage_buffer8_bit_access),
+        u8::from(*storage_push_constant8),
+        u8::from(*storage_buffer16_bit_access),
+        u8::from(*uniform_and_storage_buffer16_bit_access),
+        u8::from(*storage_push_constant16),
+        u8::from(*storage_input_output16),
+        u8::from(*shader_image_gather_extended),
+        u8::from(*shader_storage_image_multisample),
+        u8::from(*image_cube_array),
+        u8::from(*shader_storage_image_read_without_format),
+        u8::from(*shader_storage_image_write_without_format),
+        u8::from(*shader_clip_distance),
+        u8::from(*shader_draw_parameters),
+        u8::from(*sample_rate_shading),
+        u8::from(*geometry_shader),
+        u8::from(*multi_viewport),
+        u8::from(*shader_output_viewport_index),
+        u8::from(*demote_to_helper_invocation),
+        u8::from(*group_non_uniform),
+        u8::from(*image_1d),
+        u8::from(*image_query),
+        u8::from(*variable_pointers_storage_buffer),
+        u8::from(*variable_pointers),
+        u8::from(*fmix_is_metal_mix),
+    ]
 }
 
 // The tags below are the file format rather than the IR, so each is written
