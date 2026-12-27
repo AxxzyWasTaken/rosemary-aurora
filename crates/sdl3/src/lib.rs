@@ -4345,6 +4345,22 @@ pub mod video {
         }
     }
 
+    /// Mark `rect` (in surface-local window coordinates) as opaque on Wayland,
+    /// or clear the opaque region when `None`. Compositors use this to skip
+    /// blending behind opaque windows and to enable direct scanout.
+    ///
+    /// False when the host is not Wayland, the surface is unavailable, or the
+    /// display's `wl_compositor` has not been bound yet.
+    pub fn set_window_opaque_region(window: Window, rect: Option<Rect>) -> bool {
+        if !host_is_wayland() {
+            return false;
+        }
+        wayland_surface(window).is_some_and(|(display, surface)| {
+            crate::wayland::watch(display);
+            crate::wayland::set_opaque_region(surface, rect)
+        })
+    }
+
     /// Take pointer input on `window` only inside `rects`, in its
     /// coordinates: what lands anywhere else goes to whatever the host has
     /// under the window. The window must have been made

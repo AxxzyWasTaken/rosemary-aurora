@@ -308,6 +308,7 @@ const WL_SEAT_GET_POINTER: u32 = 0;
 const WL_COMPOSITOR_CREATE_REGION: u32 = 1;
 const WL_REGION_DESTROY: u32 = 0;
 const WL_REGION_ADD: u32 = 1;
+const WL_SURFACE_SET_OPAQUE_REGION: u32 = 4;
 const WL_SURFACE_SET_INPUT_REGION: u32 = 5;
 const WL_SURFACE_COMMIT: u32 = 6;
 const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
@@ -462,6 +463,83 @@ pub(crate) fn commit(surface: *mut c_void) {
             0,
         );
     }
+}
+
+/// Mark `rect` (surface-local) as opaque on `surface`, or clear the opaque
+/// region when `None`. Takes effect at once rather than waiting for a new
+/// buffer commit.
+///
+/// False when libwayland is unavailable or when setting a non-empty region
+/// before the display's `wl_compositor` is bound.
+pub(crate) fn set_opaque_region(surface: *mut c_void, rect: Option<crate::Rect>) -> bool {
+    let Some(client) = client() else {
+        return false;
+    };
+    let rect = rect.filter(|rect| rect.w > 0 && rect.h > 0);
+    let compositor = if rect.is_some() {
+        let compositor = with_state(|state| state.compositor) as *mut c_void;
+        if compositor.is_null() {
+            return false;
+        }
+        compositor
+    } else {
+        std::ptr::null_mut()
+    };
+    let _commits = crate::compositor::guard();
+    // SAFETY: the caller's live surface and (when non-null) this module's live
+    // compositor; each request matches the wayland-client.h inline wrapper.
+    unsafe {
+        let region = match rect {
+            Some(rect) => {
+                let region = (client.wl_proxy_marshal_flags)(
+                    compositor,
+                    WL_COMPOSITOR_CREATE_REGION,
+                    client.wl_region_interface,
+                    (client.wl_proxy_get_version)(compositor),
+                    0,
+                    std::ptr::null_mut::<c_void>(),
+                );
+                if region.is_null() {
+                    return false;
+                }
+                let version = (client.wl_proxy_get_version)(region);
+                (client.wl_proxy_marshal_flags)(
+                    region,
+                    WL_REGION_ADD,
+                    std::ptr::null(),
+                    version,
+                    0,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                );
+                region
+            }
+            None => std::ptr::null_mut(),
+        };
+        (client.wl_proxy_marshal_flags)(
+            surface,
+            WL_SURFACE_SET_OPAQUE_REGION,
+            std::ptr::null(),
+            (client.wl_proxy_get_version)(surface),
+            0,
+            region,
+        );
+        if !region.is_null() {
+            // The surface keeps a copy.
+            let version = (client.wl_proxy_get_version)(region);
+            (client.wl_proxy_marshal_flags)(
+                region,
+                WL_REGION_DESTROY,
+                std::ptr::null(),
+                version,
+                WL_MARSHAL_FLAG_DESTROY,
+            );
+        }
+    }
+    commit(surface);
+    true
 }
 
 /// Take pointer input on `surface` only inside `rects`, surface-local: what
@@ -1131,5 +1209,48 @@ mod tests {
         assert_eq!(precise(&named_after), Some(true));
         assert_eq!(precise(&[SCROLL]), Some(false), "no source need be named");
         assert_eq!(precise(&[(FINGER, false)]), None, "a scroll's end");
+    }
+
+    #[test]
+    fn set_opaque_region_sets_and_clears_on_wayland() {
+        if !crate::isolated::run_here() {
+            return;
+        }
+        let Some(window) = crate::video::create_window(
+            c"rosemary opaque region",
+            320,
+            240,
+            crate::video::flags::TRANSPARENT,
+        ) else {
+            return;
+        };
+        if !crate::video::is_wayland() {
+            crate::video::destroy_window(window);
+            return;
+        }
+        crate::video::show_window(window);
+        let rect = crate::Rect {
+            x: 0,
+            y: 0,
+            w: 320,
+            h: 240,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut applied = false;
+        while std::time::Instant::now() < deadline {
+            crate::pump();
+            if crate::video::set_window_opaque_region(window, Some(rect)) {
+                applied = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(applied, "expected wl_surface.set_opaque_region to succeed");
+        assert!(
+            crate::video::set_window_opaque_region(window, None),
+            "expected clearing wl_surface opaque region to succeed"
+        );
+        crate::pump();
+        crate::video::destroy_window(window);
     }
 }
