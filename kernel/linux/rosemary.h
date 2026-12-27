@@ -20,6 +20,11 @@
 /*
  * Set the calling thread's TPIDRRO_EL0, kept across context switches until the
  * thread exits or execs. Zero releases the thread.
+ *
+ * Mutually exclusive with CONFIG_ARM64_TPIDRRO_CPU (PR_GET_TPIDRRO_CPU):
+ * returns -EBUSY if TPIDRRO_CPU is already active on this thread or mm, and
+ * callers must not enable PR_GET_TPIDRRO_CPU in a process with live Rosemary
+ * threads.
  */
 #define ROSEMARY_IOC_SET_TPIDRRO _IOW(ROSEMARY_IOC_MAGIC, 2, __u64)
 

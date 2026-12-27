@@ -231,6 +231,13 @@ pub(crate) fn contents_scale_of(layer: Id) -> f64 {
     }
 }
 
+/// Update a backing layer's `-contentsScale` when positive.
+pub(crate) fn set_contents_scale_of(layer: Id, scale: f64) {
+    if is_layer(layer) && scale > 0.0 && scale.is_finite() {
+        layer_of(layer).contents_scale = scale;
+    }
+}
+
 /// The CA `opaque` contract is a guarantee about a layer's drawable
 /// contents; unlike opacity=1, this permits skipping alpha compositing.
 pub(crate) fn opaque_of(layer: Id) -> bool {

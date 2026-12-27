@@ -216,8 +216,8 @@ fn reschedule(object: Id) {
     objc::arc::release(object);
 }
 
-/// The display a link follows: a screen's own, and for a view or window the
-/// first one, because nothing here tracks which display a window is on.
+/// The display a link follows: a screen's own, or for a window/view the
+/// display its SDL window occupies when the link is created.
 fn display_of_receiver(receiver: Id) -> u32 {
     // SAFETY: a live object this runtime allocated.
     let is_screen = unsafe { crate::screen::display_id(receiver) }.is_some()
@@ -225,6 +225,22 @@ fn display_of_receiver(receiver: Id) -> u32 {
             .is_some_and(|c| objc::class::lookup(c"UIScreen").is_some_and(|k| std::ptr::eq(c, k)));
     if is_screen {
         return crate::screen::display_of(receiver);
+    }
+    // SAFETY: null or a window/view this crate allocated.
+    let sdl = unsafe {
+        let direct = crate::window::sdl_window(receiver);
+        if !direct.is_null() {
+            direct
+        } else if crate::view::is_view(receiver) {
+            crate::window::sdl_window(crate::view::window_of(receiver))
+        } else {
+            std::ptr::null_mut()
+        }
+    };
+    if !sdl.is_null()
+        && let Some(display) = sdl3::video::display_for_window(sdl)
+    {
+        return display;
     }
     sdl3::video::displays().first().copied().unwrap_or(0)
 }

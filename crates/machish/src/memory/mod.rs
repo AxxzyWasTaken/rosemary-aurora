@@ -15,9 +15,18 @@ use crate::spec::constants::{VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
 /// The running kernel's page size, in bytes.
 #[cfg(feature = "std")]
 pub fn host_page_size() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static CACHED: AtomicU64 = AtomicU64::new(0);
+    let page = CACHED.load(Ordering::Relaxed);
+    if page != 0 {
+        return page;
+    }
     // SAFETY: `sysconf` with a valid name is a pure query with no side effects.
     let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if v > 0 { v as u64 } else { 0x4000 }
+    let page = if v > 0 { v as u64 } else { 0x4000 };
+    CACHED.store(page, Ordering::Relaxed);
+    page
 }
 
 /// Page protection requested for a mapped region.
