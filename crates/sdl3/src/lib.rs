@@ -2731,6 +2731,17 @@ pub mod video {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn captured_motion_is_scaled_as_the_cursors() {
+        if !crate::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        assert!(init_video());
+        let scaled = || get_hint(HINT_MOUSE_RELATIVE_SYSTEM_SCALE).map(CStr::to_owned);
+        assert_eq!(scaled().as_deref(), Some(c"1"));
+    }
+
     pub fn init_video() -> bool {
         let mut up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
         if !*up {
@@ -2748,6 +2759,10 @@ pub mod video {
             // runtime's back. Relative mode is the guest's to ask for, and a
             // Wayland lock SDL took unasked collides with `crate::pointer`'s.
             set_hint(HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE, c"0");
+            // An `NSEvent`'s deltas are how far the cursor would have moved. SDL
+            // reports a captured pointer's in the device's own units instead,
+            // which a touchpad has many more of to a point than a mouse.
+            set_hint(HINT_MOUSE_RELATIVE_SYSTEM_SCALE, c"1");
             // SDL inhibits the screensaver while video is up; macOS apps
             // only do so by asserting power assertions themselves.
             set_hint(HINT_ALLOW_SCREENSAVER, c"1");
@@ -6307,6 +6322,9 @@ pub mod video {
     /// `SDL_HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE`.
     pub const HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE: &CStr =
         c"SDL_MOUSE_EMULATE_WARP_WITH_RELATIVE";
+
+    /// `SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE`.
+    pub const HINT_MOUSE_RELATIVE_SYSTEM_SCALE: &CStr = c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE";
 
     /// `SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR`.
     pub const HINT_WAYLAND_PREFER_LIBDECOR: &CStr = c"SDL_VIDEO_WAYLAND_PREFER_LIBDECOR";
