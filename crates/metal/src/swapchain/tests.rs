@@ -365,6 +365,26 @@ fn present_fences_are_not_awaited_after_unqueued_errors() {
 }
 
 #[test]
+fn suboptimal_present_rebuilds_only_when_extent_differs_from_requested() {
+    let current = vk::Extent2D {
+        width: 1920,
+        height: 1080,
+    };
+    let resized = vk::Extent2D {
+        width: 2560,
+        height: 1440,
+    };
+    // Repeated VK_SUBOPTIMAL_KHR at an unchanged extent (e.g. Wayland direct
+    // scanout dmabuf feedback) must never trigger a rebuild loop.
+    for _ in 0..16 {
+        assert!(!should_rebuild_on_suboptimal(true, current, current));
+    }
+    assert!(!should_rebuild_on_suboptimal(false, current, current));
+    assert!(!should_rebuild_on_suboptimal(false, current, resized));
+    assert!(should_rebuild_on_suboptimal(true, current, resized));
+}
+
+#[test]
 fn fifo_limits_wsi_images_without_changing_mailbox_capacity() {
     assert_eq!(desired_image_count(vk::PresentModeKHR::FIFO, 3, 8), 4);
     assert_eq!(desired_image_count(vk::PresentModeKHR::FIFO, 3, 0), 4);
@@ -2720,6 +2740,64 @@ fn fifo_out_of_date_queue_present_replays_static_layers() {
         .expect("present cached layer after WSI error");
     assert!(!state.composite_dirty);
     assert_eq!(state.composite.as_ref().unwrap().image, saved);
+    drop(state);
+    gpu.destroy_image(image);
+    sdl3::video::destroy_window(window);
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn fifo_repeated_suboptimal_present_at_unchanged_extent_does_not_rebuild() {
+    if isolate_vulkan_graphical_test(
+        "fifo_repeated_suboptimal_present_at_unchanged_extent_does_not_rebuild",
+    ) {
+        return;
+    }
+    let Some((window, gpu, mut state, image, frame)) = v10_fifo_fixture() else {
+        return;
+    };
+    let before = state.handle;
+    let attempts_before = state.rebuild_attempts;
+    assert_eq!(state.extent, state.requested);
+    state.injected_queue_present_suboptimal = 5;
+    for expected in 1..=5 {
+        assert_eq!(
+            state.stage_composite(&frame, &image, None, &mut SourceOwner(None), false),
+            Ok(Some(true))
+        );
+        state
+            .flush_composite(window)
+            .expect("suboptimal present at unchanged extent must succeed without rebuilding");
+        assert_eq!(state.handle, before, "swapchain handle must remain stable");
+        assert_eq!(
+            state.rebuild_attempts, attempts_before,
+            "repeated SUBOPTIMAL_KHR at unchanged extent must not trigger rebuilds"
+        );
+        assert!(
+            !state.composite_dirty,
+            "composite_dirty must clear cleanly so compositor worker does not loop"
+        );
+        assert_eq!(state.presented_images, expected);
+    }
+    assert_eq!(state.injected_queue_present_suboptimal, 0);
+
+    // When requested differs from the current extent, SUBOPTIMAL_KHR still
+    // triggers a rebuild so the swapchain catches up to the new window size.
+    state.requested = vk::Extent2D {
+        width: state.extent.width + 16,
+        height: state.extent.height + 16,
+    };
+    state.injected_queue_present_suboptimal = 1;
+    assert_eq!(
+        state.stage_composite(&frame, &image, None, &mut SourceOwner(None), false),
+        Ok(Some(true))
+    );
+    state
+        .flush_composite(window)
+        .expect("suboptimal present with changed requested extent must rebuild");
+    assert_eq!(state.rebuild_attempts, attempts_before + 1);
+    assert_ne!(state.handle, before);
+
     drop(state);
     gpu.destroy_image(image);
     sdl3::video::destroy_window(window);

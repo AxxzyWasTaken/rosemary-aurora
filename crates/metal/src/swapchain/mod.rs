@@ -321,6 +321,8 @@ struct Swapchain {
     injected_post_scene_record_error: Option<vk::Result>,
     #[cfg(test)]
     injected_queue_present_error: Option<vk::Result>,
+    #[cfg(test)]
+    injected_queue_present_suboptimal: usize,
     /// Images handed to the presentation engine.
     #[cfg(test)]
     presented_images: usize,
@@ -770,6 +772,24 @@ fn handle_terminal_error(gpu: &'static Gpu, entry: &WindowSwapchain, error: vk::
             .present_failure
             .store(terminal_present_failure(error), Ordering::Release);
     }
+}
+
+/// Whether a `VK_SUBOPTIMAL_KHR` present outcome should trigger a swapchain
+/// rebuild.
+///
+/// Wayland compositors with direct scanout enabled send continuous dmabuf
+/// feedback tranche updates that surface as `VK_SUBOPTIMAL_KHR` even when the
+/// swapchain extent already matches the requested window size. Rebuilding at
+/// an unchanged extent replaces `self.handle`, leaves `composite_dirty` set,
+/// and drives an endless synchronous queue-idle and recreate loop. Ignore
+/// `VK_SUBOPTIMAL_KHR` when `extent == requested`; genuine surface
+/// invalidation reports `VK_ERROR_OUT_OF_DATE_KHR` or updates `requested`.
+fn should_rebuild_on_suboptimal(
+    suboptimal: bool,
+    extent: vk::Extent2D,
+    requested: vk::Extent2D,
+) -> bool {
+    suboptimal && extent != requested
 }
 
 // Zero extent and out-of-date surfaces need a later retry, not a terminal
@@ -5060,6 +5080,8 @@ impl Swapchain {
             #[cfg(test)]
             injected_queue_present_error: None,
             #[cfg(test)]
+            injected_queue_present_suboptimal: 0,
+            #[cfg(test)]
             presented_images: 0,
             #[cfg(test)]
             injected_queue_submit_error: None,
@@ -5900,9 +5922,17 @@ impl Swapchain {
             self.gpu.present(self.handle, index, blitted, present_fence)
         });
         // The fault-injection test lets real Vulkan finish its queue operation,
-        // then replaces its result to exercise the post-acquire error path.
+        // then replaces its result to exercise the post-acquire error or
+        // suboptimal path.
         #[cfg(test)]
-        let result = self.injected_queue_present_error.take().map_or(result, Err);
+        let result = if let Some(error) = self.injected_queue_present_error.take() {
+            Err(error)
+        } else if self.injected_queue_present_suboptimal > 0 {
+            self.injected_queue_present_suboptimal -= 1;
+            result.map(|_| true)
+        } else {
+            result
+        };
         #[cfg(test)]
         if result.is_ok() {
             self.presented_images += 1;
@@ -5918,9 +5948,9 @@ impl Swapchain {
         }
         match result {
             Ok(suboptimal) => {
-                if suboptimal {
+                if should_rebuild_on_suboptimal(suboptimal, self.extent, self.requested) {
                     // The image still reached the window; the next frame is
-                    // the one that gets a swapchain matching it.
+                    // the one that gets a swapchain matching the requested size.
                     self.rebuild(self.requested)?;
                 }
                 Ok(None)
