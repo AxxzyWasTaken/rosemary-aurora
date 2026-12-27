@@ -36,6 +36,8 @@ use objc::address::AddressSet;
 #[cfg(target_os = "macos")]
 pub(crate) use pass::AttachmentDescriptor;
 pub(crate) use pass::RenderPassDescriptor;
+#[cfg(test)]
+pub(crate) use pass::gathered_pass_key_for_test;
 pub(crate) use queue::new_command_queue;
 pub(crate) use recorder::Recorder;
 #[cfg(test)]

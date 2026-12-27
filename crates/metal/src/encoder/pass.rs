@@ -224,10 +224,6 @@ const MTL_STORE_ACTION_DONT_CARE: u64 = 0;
 const MTL_STORE_ACTION_STORE: u64 = 1;
 const MTL_STORE_ACTION_MULTISAMPLE_RESOLVE: u64 = 2;
 const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: u64 = 3;
-#[cfg(test)]
-const MTL_STORE_ACTION_UNKNOWN: u64 = 4;
-#[cfg(test)]
-const MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE: u64 = 5;
 
 pub(super) fn load_op(metal: u64) -> vk::AttachmentLoadOp {
     match metal {
@@ -245,45 +241,20 @@ pub(super) fn resolves(metal: u64) -> bool {
     )
 }
 
-/// Map `MTLStoreAction` to Vulkan `VkAttachmentStoreOp`.
+/// Map an attachment to Vulkan `VkAttachmentStoreOp`.
 ///
-/// On confirmed tile-based deferred renderers (`tbdr_discard`, e.g., Apple
-/// Silicon Borealis / Honeykrisp), `MTLStoreActionDontCare` and hardware MSAA
-/// `MTLStoreActionMultisampleResolve` map to `DONT_CARE` so tile memory is not
-/// written back to DRAM (EOT writes only the 1x resolve target for
-/// `MultisampleResolve`).
-///
-/// Safety guards preserved here:
-/// - `MTLStorageModeMemoryless` attachments always discard (`DONT_CARE`).
-/// - Post-pass `ROSEMARY_PASS_OUT` captures require `STORE` on non-memoryless
-///   attachments so the readback sees rendered pixels.
-/// - Non-TBDR drivers (NVIDIA, AMD discrete/APU, Intel iGPU, Lavapipe) keep
-///   `STORE` for all non-memoryless attachments, preserving compatibility with
-///   desktop guests that sample or reload attachments after `DontCare` or
-///   `MultisampleResolve`.
-/// - Single-sample `PendingCopy` resolves and dropped incompatible resolves
-///   have `has_subpass_resolve == false` and keep `STORE`.
-/// - `MTLStoreActionStore`, `StoreAndMultisampleResolve`, `Unknown`, and
-///   `CustomSampleDepthStore` keep `STORE`.
-pub(super) fn store_op(
-    metal: u64,
-    has_subpass_resolve: bool,
-    capturing: bool,
-    memoryless: bool,
-    tbdr_discard: bool,
-) -> vk::AttachmentStoreOp {
+/// Rosemary advertises `MTLGPUFamilyMac2` (not `MTLGPUFamilyApple*`), so
+/// macOS guests rely on immediate-mode Mac semantics where non-memoryless
+/// attachments written with `MTLStoreActionDontCare` or
+/// `MTLStoreActionMultisampleResolve` remain valid in memory for later passes
+/// (for example depth sampled by SSAO/UI or 4x MSAA colour reloaded by a
+/// transparent pass). Only `MTLStorageModeMemoryless` attachments may discard
+/// (`DONT_CARE`); every non-memoryless attachment preserves `STORE`.
+pub(super) fn store_op(memoryless: bool) -> vk::AttachmentStoreOp {
     if memoryless {
-        return vk::AttachmentStoreOp::DONT_CARE;
-    }
-    if capturing || !tbdr_discard {
-        return vk::AttachmentStoreOp::STORE;
-    }
-    match metal {
-        MTL_STORE_ACTION_DONT_CARE => vk::AttachmentStoreOp::DONT_CARE,
-        MTL_STORE_ACTION_MULTISAMPLE_RESOLVE if has_subpass_resolve => {
-            vk::AttachmentStoreOp::DONT_CARE
-        }
-        _ => vk::AttachmentStoreOp::STORE,
+        vk::AttachmentStoreOp::DONT_CARE
+    } else {
+        vk::AttachmentStoreOp::STORE
     }
 }
 
@@ -791,13 +762,7 @@ fn gather_attachments(
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let color_store = store_op(
-            color.store_action,
-            subpass_resolve.is_some(),
-            can_capture,
-            memoryless,
-            gpu.tbdr_discard,
-        );
+        let color_store = store_op(memoryless);
         key.colors
             .push((format, load_op(color.load_action), color_store));
         key.color_resolves
@@ -964,34 +929,12 @@ fn gather_attachments(
         let image = unsafe { object::body_ref::<Texture>(combined) }.image.image;
         let depth_memoryless = is_memoryless_texture(depth);
         let stencil_memoryless = is_memoryless_texture(stencil);
-        let depth_can_capture = capturing
-            && depth
-                .image
-                .usage
-                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let stencil_can_capture = capturing
-            && stencil
-                .image
-                .usage
-                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let depth_bridge_store = store_op(
-            descriptor.depth.store_action,
-            false,
-            depth_can_capture,
-            depth_memoryless,
-            gpu.tbdr_discard,
-        ) == vk::AttachmentStoreOp::STORE
+        let depth_bridge_store = store_op(depth_memoryless) == vk::AttachmentStoreOp::STORE
             && depth
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_DST);
-        let stencil_bridge_store = store_op(
-            descriptor.stencil.store_action,
-            false,
-            stencil_can_capture,
-            stencil_memoryless,
-            gpu.tbdr_discard,
-        ) == vk::AttachmentStoreOp::STORE
+        let stencil_bridge_store = store_op(stencil_memoryless) == vk::AttachmentStoreOp::STORE
             && stencil
                 .image
                 .usage
@@ -1065,23 +1008,13 @@ fn gather_attachments(
         } else {
             aspect_resolve(gpu, attachment, format, vk::ImageAspectFlags::DEPTH)
         };
-        let has_depth_subpass_resolve = multisampled
-            && resolve
-                .as_ref()
-                .is_some_and(|r| !r.resolve.depth_mode.is_empty());
         let depth_memoryless = is_memoryless_texture(texture);
         let can_capture = capturing
             && texture
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let depth_store = store_op(
-            attachment.store_action,
-            has_depth_subpass_resolve,
-            can_capture,
-            depth_memoryless,
-            gpu.tbdr_discard,
-        );
+        let depth_store = store_op(depth_memoryless);
         key.depth = Some((
             pass_texture.image.format,
             load_op(attachment.load_action),
@@ -1196,7 +1129,6 @@ fn gather_attachments(
         samples(&mut key, pass_texture.image.samples, first);
         let level = attachment.level as u32 + texture.image.base_level;
         let stencil_slice = attachment.slice as u32 + texture.image.base_layer;
-        let mut has_stencil_subpass_resolve = false;
         if !pass_depth_stencil_shared {
             views.push(texture.attachment_view(level, stencil_slice));
             clears.push(vk::ClearValue {
@@ -1213,7 +1145,6 @@ fn gather_attachments(
             {
                 textures.push(resolve.texture);
                 if multisampled {
-                    has_stencil_subpass_resolve = !resolve.resolve.stencil_mode.is_empty();
                     match &mut key.depth_resolve {
                         Some(combined) => combined.stencil_mode = resolve.resolve.stencil_mode,
                         None => key.depth_resolve = Some(resolve.resolve),
@@ -1256,12 +1187,6 @@ fn gather_attachments(
                     });
                 }
             }
-        } else if shared_depth_stencil && texture.image.samples != vk::SampleCountFlags::TYPE_1 {
-            // Combined multisampled depth/stencil resolve was gathered in the
-            // depth block above.
-            has_stencil_subpass_resolve = key
-                .depth_resolve
-                .is_some_and(|resolve| !resolve.stencil_mode.is_empty());
         } else if (bridge_texture.is_some()
             || (shared_depth_stencil && texture.image.samples == vk::SampleCountFlags::TYPE_1))
             && let Some(resolve) = aspect_resolve(
@@ -1318,13 +1243,7 @@ fn gather_attachments(
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let stencil_store = store_op(
-            attachment.store_action,
-            has_stencil_subpass_resolve,
-            can_capture,
-            stencil_memoryless,
-            gpu.tbdr_discard,
-        );
+        let stencil_store = store_op(stencil_memoryless);
         key.stencil = Some((
             pass_texture.image.format,
             load_op(attachment.load_action),
@@ -1363,6 +1282,18 @@ fn gather_attachments(
         textures,
         owned_textures,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn gathered_pass_key_for_test(
+    gpu: &'static Gpu,
+    descriptor: &RenderPassDescriptor,
+) -> Result<RenderPassKey, String> {
+    let attachments = gather_attachments(gpu, descriptor)?;
+    for owned in attachments.owned_textures {
+        objc::arc::release(owned);
+    }
+    Ok(attachments.key)
 }
 
 /// Metal's default render state for a pass, which a Vulkan command buffer
@@ -1487,7 +1418,7 @@ pub(crate) fn begin_render_pass(
             &mut encoder.viewports,
         );
         let works_undrawn = target.works_undrawn() || !copies.is_empty();
-        let costly_split = gpu.tbdr_discard && key.samples != vk::SampleCountFlags::TYPE_1;
+        let costly_split = gpu.is_tbdr && key.samples != vk::SampleCountFlags::TYPE_1;
         encoder.lazy = Some(LazyPass {
             target,
             area,
@@ -2098,130 +2029,9 @@ mod tests {
     }
 
     #[test]
-    fn store_op_truth_table_covers_tbdr_msaa_capture_memoryless_and_discrete() {
-        let dont_care = vk::AttachmentStoreOp::DONT_CARE;
-        let store = vk::AttachmentStoreOp::STORE;
-
-        // Unified-memory TBDR (Apple Silicon): DontCare and MSAA subpass
-        // resolve discard tile memory; Store/StoreAndResolve/Unknown/1x resolve
-        // preserve STORE.
-        assert_eq!(
-            store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, true),
-            dont_care
-        );
-        assert_eq!(
-            store_op(MTL_STORE_ACTION_STORE, false, false, false, true),
-            store
-        );
-        assert_eq!(
-            store_op(
-                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
-                true,
-                false,
-                false,
-                true
-            ),
-            dont_care
-        );
-        assert_eq!(
-            store_op(
-                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
-                false,
-                false,
-                false,
-                true
-            ),
-            store
-        );
-        assert_eq!(
-            store_op(
-                MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE,
-                true,
-                false,
-                false,
-                true
-            ),
-            store
-        );
-        assert_eq!(
-            store_op(MTL_STORE_ACTION_UNKNOWN, false, false, false, true),
-            store
-        );
-        assert_eq!(
-            store_op(
-                MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE,
-                false,
-                false,
-                false,
-                true
-            ),
-            store
-        );
-
-        // Non-TBDR immediate-mode / desktop / Lavapipe drivers keep STORE for
-        // all non-memoryless attachments (including DontCare and
-        // MultisampleResolve) to preserve compatibility with guests that sample
-        // or reload attachments after discarding.
-        assert_eq!(
-            store_op(MTL_STORE_ACTION_DONT_CARE, false, false, false, false),
-            store
-        );
-        assert_eq!(
-            store_op(
-                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
-                true,
-                false,
-                false,
-                false
-            ),
-            store
-        );
-        assert_eq!(
-            store_op(
-                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
-                false,
-                false,
-                false,
-                false
-            ),
-            store
-        );
-
-        // Pass capture requires STORE for non-memoryless attachments.
-        assert_eq!(
-            store_op(MTL_STORE_ACTION_DONT_CARE, false, true, false, true),
-            store
-        );
-        assert_eq!(
-            store_op(
-                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
-                true,
-                true,
-                false,
-                true
-            ),
-            store
-        );
-
-        // Memoryless attachments always discard regardless of capture or GPU class.
-        assert_eq!(
-            store_op(MTL_STORE_ACTION_DONT_CARE, false, false, true, false),
-            dont_care
-        );
-        assert_eq!(
-            store_op(MTL_STORE_ACTION_STORE, false, true, true, false),
-            dont_care
-        );
-        assert_eq!(
-            store_op(
-                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
-                true,
-                false,
-                true,
-                true
-            ),
-            dont_care
-        );
+    fn store_op_discards_only_memoryless_attachments() {
+        assert_eq!(store_op(false), vk::AttachmentStoreOp::STORE);
+        assert_eq!(store_op(true), vk::AttachmentStoreOp::DONT_CARE);
     }
 
     #[test]

@@ -7231,12 +7231,12 @@ fn memoryless_attachment_uses_transient_usage_and_refuses_transfers() {
 #[test]
 fn msaa_multisample_resolve_and_store_and_resolve_preserve_expected_pixels() {
     isolate_metal_fixture!();
-    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
     let Some(device) = gpu_device() else {
         return;
     };
     let gpu = gpu_of(device).expect("a Vulkan device");
-    assert!(gpu.tbdr_discard);
+    assert!(gpu.is_tbdr);
     let supported =
         gpu.limits.framebuffer_color_sample_counts & gpu.limits.framebuffer_depth_sample_counts;
     if !supported.contains(ash::vk::SampleCountFlags::TYPE_4) {
@@ -7400,7 +7400,7 @@ fn check_a_multisampled_pass_waits_rather_than_splits(device: Id) {
         send_void(clear, "endEncoding");
         let before = recorded_barriers(command);
 
-        // Pass 2 renders into 4x MSAA with MultisampleResolve (store_op = DONT_CARE).
+        // Pass 2 renders into 4x MSAA with MultisampleResolve.
         let pass_desc = object::make(
             c"MTLRenderPassDescriptor",
             encoder::RenderPassDescriptor::default(),
@@ -7408,7 +7408,7 @@ fn check_a_multisampled_pass_waits_rather_than_splits(device: Id) {
         let color = element_at(send(pass_desc, "colorAttachments"), 0);
         send_with_object(color, "setTexture:", msaa);
         send_number(color, "setLoadAction:", LOAD_CLEAR);
-        send_number(color, "setStoreAction:", 2); // MultisampleResolve -> DONT_CARE
+        send_number(color, "setStoreAction:", 2); // MultisampleResolve
         send_with_object(color, "setResolveTexture:", resolved);
         let pass = render_encoder(command, pass_desc);
         fixture.prepare(pass, red);
@@ -7460,9 +7460,9 @@ fn check_a_multisampled_pass_waits_rather_than_splits(device: Id) {
 #[test]
 fn a_multisampled_pass_waits_rather_than_splits() {
     isolate_metal_fixture!();
-    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
     if let Some(device) = gpu_device() {
-        assert!(gpu_of(device).expect("a GPU").tbdr_discard);
+        assert!(gpu_of(device).expect("a GPU").is_tbdr);
         check_a_multisampled_pass_waits_rather_than_splits(device);
     }
 }
@@ -7470,9 +7470,9 @@ fn a_multisampled_pass_waits_rather_than_splits() {
 #[test]
 fn a_multisampled_pass_waits_rather_than_splits_without_dynamic_rendering() {
     isolate_metal_fixture!();
-    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
     if let Some(device) = gpu_device_without_dynamic_rendering() {
-        assert!(gpu_of(device).expect("a GPU").tbdr_discard);
+        assert!(gpu_of(device).expect("a GPU").is_tbdr);
         check_a_multisampled_pass_waits_rather_than_splits(device);
     }
 }
@@ -7482,7 +7482,7 @@ fn a_multisampled_pass_waits_rather_than_splits_without_dynamic_rendering() {
 #[test]
 fn a_split_pass_keeps_depth_it_discards_at_its_end() {
     isolate_metal_fixture!();
-    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
     if let Some(device) = gpu_device() {
         check_a_split_pass_keeps_discarded_depth(device);
     }
@@ -7491,7 +7491,7 @@ fn a_split_pass_keeps_depth_it_discards_at_its_end() {
 #[test]
 fn a_split_pass_keeps_depth_it_discards_at_its_end_without_dynamic_rendering() {
     isolate_metal_fixture!();
-    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
     if let Some(device) = gpu_device_without_dynamic_rendering() {
         check_a_split_pass_keeps_discarded_depth(device);
     }
@@ -7770,20 +7770,19 @@ fn prefix_compatible_pipeline_switch_preserves_set_zero_without_push_descriptors
     }
 }
 
-/// Contrasting desktop compatibility test: on non-TBDR drivers (NVIDIA, AMD,
-/// Intel, Lavapipe), a pass with `MTLStoreActionDontCare` keeps `STORE` so a
-/// legacy guest that samples the attachment in a subsequent pass still sees
-/// what it rendered.
+/// Immediate-mode Mac2 compatibility test: even on TBDR drivers, a
+/// non-memoryless attachment with `MTLStoreActionDontCare` keeps `STORE` so a
+/// guest that samples the attachment in a subsequent pass still sees what it
+/// rendered.
 #[test]
-fn non_tbdr_dont_care_followed_by_sample_preserves_rendered_pixels() {
+fn dont_care_followed_by_sample_preserves_rendered_pixels_on_tbdr() {
     isolate_metal_fixture!();
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
     let Some(device) = gpu_device() else {
         return;
     };
     let gpu = gpu_of(device).expect("a Vulkan device");
-    if gpu.tbdr_discard {
-        return;
-    }
+    assert!(gpu.is_tbdr);
     let fixture = SamplingDraw::new(device);
     let red = fixture.filled(RED);
     let intermediate = fixture.target();
@@ -7811,27 +7810,29 @@ fn non_tbdr_dont_care_followed_by_sample_preserves_rendered_pixels() {
         assert_all(
             &pixels[0],
             RED_PIXEL,
-            "non-TBDR driver must preserve DontCare attachment for later sampling",
+            "non-memoryless DontCare attachment must survive for later sampling even on TBDR",
         );
     }
 }
 
-/// Contrasting desktop compatibility test: on non-TBDR drivers, an MSAA
-/// attachment resolved with `MTLStoreActionMultisampleResolve` keeps `STORE`
-/// so a subsequent `MTLLoadActionLoad` pass on that MSAA attachment still sees
-/// the earlier samples.
+/// Immediate-mode Mac2 compatibility test: even on TBDR drivers, a
+/// non-memoryless MSAA attachment resolved with
+/// `MTLStoreActionMultisampleResolve` keeps `STORE` so a subsequent
+/// `MTLLoadActionLoad` pass on that MSAA attachment still sees the earlier
+/// samples.
 #[test]
-fn non_tbdr_msaa_resolve_followed_by_load_preserves_msaa_samples() {
+fn msaa_resolve_followed_by_load_preserves_msaa_samples_on_tbdr() {
     isolate_metal_fixture!();
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
     let Some(device) = gpu_device() else {
         return;
     };
     let gpu = gpu_of(device).expect("a Vulkan device");
-    if gpu.tbdr_discard
-        || !gpu
-            .limits
-            .framebuffer_color_sample_counts
-            .contains(ash::vk::SampleCountFlags::TYPE_4)
+    assert!(gpu.is_tbdr);
+    if !gpu
+        .limits
+        .framebuffer_color_sample_counts
+        .contains(ash::vk::SampleCountFlags::TYPE_4)
     {
         return;
     }
@@ -7905,8 +7906,269 @@ fn non_tbdr_msaa_resolve_followed_by_load_preserves_msaa_samples() {
         assert_eq!(
             px,
             [255, 0, 0, 255],
-            "non-TBDR driver must preserve MSAA samples across MultisampleResolve -> Load"
+            "non-memoryless MSAA samples must survive MultisampleResolve -> Load even on TBDR"
         );
+    }
+}
+
+/// Regression test for frozen SSAO / disappearing SurfaceGui on TBDR:
+/// Pass 1 renders depth to a non-memoryless `Depth32Float` attachment with
+/// `MTLStoreActionDontCare` (`store_op` must still be `STORE`, whereas a
+/// `MTLStorageModeMemoryless` attachment uses `DONT_CARE`), and Pass 2 both
+/// loads that depth attachment for depth testing and samples it in a fragment
+/// shader.
+#[test]
+fn tbdr_non_memoryless_depth32float_dont_care_stores_and_survives_load_and_sample() {
+    isolate_metal_fixture!();
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    assert!(gpu.is_tbdr);
+
+    const DEPTH_SAMPLE_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct VertexIn { float4 position [[attribute(0)]]; };
+struct VertexOut { float4 position [[position]]; float2 uv; };
+struct Uniforms { float4x4 transform; float4 tint; };
+vertex VertexOut resource_vertex(VertexIn in [[stage_in]],
+                                 constant Uniforms& uniforms [[buffer(1)]],
+                                 constant float4* instance [[buffer(2)]]) {
+    VertexOut out;
+    out.position = uniforms.transform * in.position + instance[0];
+    out.uv = in.position.xy * 0.5 + 0.5;
+    return out;
+}
+fragment float4 resource_fragment(VertexOut in [[stage_in]],
+                                  depth2d<float> depth_tex [[texture(0)]],
+                                  sampler linear [[sampler(0)]],
+                                  constant float4& tint [[buffer(0)]]) {
+    float d = depth_tex.sample(linear, float2(0.5, 0.5));
+    return float4(d, d, d, 1.0) * tint;
+}
+"#;
+
+    const GREEN: [f64; 4] = [0.0, 1.0, 0.0, 1.0];
+    const GREEN_PIXEL: [u8; 4] = [0, 255, 0, 255];
+
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let green = fixture.filled(GREEN);
+    let blue = fixture.filled(BLUE);
+    let pass1_color = fixture.target();
+    let load_output = fixture.target();
+    let sample_output = fixture.target();
+
+    let depth_private = resource::new_texture(
+        gpu,
+        resource::TextureDescriptor {
+            texture_type: MTL_TEXTURE_TYPE_2D,
+            pixel_format: MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+            width: HAZARD_SIZE,
+            height: HAZARD_SIZE,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: MTL_STORAGE_MODE_PRIVATE,
+            usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
+        },
+    );
+    let depth_memoryless = resource::new_texture(
+        gpu,
+        resource::TextureDescriptor {
+            texture_type: MTL_TEXTURE_TYPE_2D,
+            pixel_format: MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+            width: HAZARD_SIZE,
+            height: HAZARD_SIZE,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: MTL_STORAGE_MODE_MEMORYLESS,
+            usage: gpu::USAGE_RENDER_TARGET,
+        },
+    );
+    assert!(!depth_private.is_null());
+    assert!(!depth_memoryless.is_null());
+
+    let depth_write_pipeline = resource_draw_pipeline_for(
+        device,
+        RESOURCE_DRAW_SOURCE,
+        MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+        1,
+    );
+    let depth_sample_pipeline = resource_draw_pipeline_for(device, DEPTH_SAMPLE_SOURCE, 0, 1);
+    let depth_less_write = resource::new_depth_stencil_state(resource::DepthStencilState {
+        depth_compare: MTL_COMPARE_FUNCTION_LESS,
+        depth_write: true,
+        ..resource::DepthStencilState::default()
+    });
+    let depth_less_read = resource::new_depth_stencil_state(resource::DepthStencilState {
+        depth_compare: MTL_COMPARE_FUNCTION_LESS,
+        depth_write: false,
+        ..resource::DepthStencilState::default()
+    });
+
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        // Verify gather_attachments emits STORE for non-memoryless Depth32Float
+        // with MTLStoreActionDontCare, and DONT_CARE only for memoryless.
+        let private_pass_desc = single_target_pass(pass1_color, LOAD_CLEAR, [0.0, 0.0, 0.0, 1.0]);
+        let private_depth_att = send(private_pass_desc, "depthAttachment");
+        send_with_object(private_depth_att, "setTexture:", depth_private);
+        send_number(private_depth_att, "setLoadAction:", LOAD_CLEAR);
+        send_number(private_depth_att, "setStoreAction:", 0); // MTLStoreActionDontCare
+        object::body::<encoder::RenderPassDescriptor>(private_pass_desc)
+            .depth
+            .clear_depth = 1.0;
+
+        let private_key = encoder::gathered_pass_key_for_test(
+            gpu,
+            object::body_ref::<encoder::RenderPassDescriptor>(private_pass_desc),
+        )
+        .expect("gather non-memoryless depth pass");
+        assert_eq!(
+            private_key.depth,
+            Some((
+                ash::vk::Format::D32_SFLOAT,
+                ash::vk::AttachmentLoadOp::CLEAR,
+                ash::vk::AttachmentStoreOp::STORE,
+            )),
+            "non-memoryless Depth32Float with MTLStoreActionDontCare must use STORE even on TBDR"
+        );
+
+        let memoryless_pass_desc =
+            single_target_pass(pass1_color, LOAD_CLEAR, [0.0, 0.0, 0.0, 1.0]);
+        let memoryless_depth_att = send(memoryless_pass_desc, "depthAttachment");
+        send_with_object(memoryless_depth_att, "setTexture:", depth_memoryless);
+        send_number(memoryless_depth_att, "setLoadAction:", LOAD_CLEAR);
+        send_number(memoryless_depth_att, "setStoreAction:", 0); // MTLStoreActionDontCare
+        let memoryless_key = encoder::gathered_pass_key_for_test(
+            gpu,
+            object::body_ref::<encoder::RenderPassDescriptor>(memoryless_pass_desc),
+        )
+        .expect("gather memoryless depth pass");
+        assert_eq!(
+            memoryless_key.depth,
+            Some((
+                ash::vk::Format::D32_SFLOAT,
+                ash::vk::AttachmentLoadOp::CLEAR,
+                ash::vk::AttachmentStoreOp::DONT_CARE,
+            )),
+            "MTLStorageModeMemoryless Depth32Float must still use DONT_CARE"
+        );
+
+        let command = send(fixture.queue, "commandBuffer");
+
+        // Pass 1: Clear depth to 1.0 and draw a covering triangle at z = 0.25
+        // into non-memoryless Depth32Float with storeAction = DontCare.
+        let pass1 = render_encoder(command, private_pass_desc);
+        fixture.prepare(pass1, red);
+        send_with_object(pass1, "setRenderPipelineState:", depth_write_pipeline);
+        send_with_object(pass1, "setDepthStencilState:", depth_less_write);
+        let z_quarter = [0.0f32, 0.0, 0.25, 0.0];
+        let (set_vbytes, vbytes_sel) = method::<
+            unsafe extern "C" fn(Id, Sel, *const std::ffi::c_void, u64, u64),
+        >(pass1, "setVertexBytes:length:atIndex:");
+        set_vbytes(
+            pass1,
+            vbytes_sel,
+            z_quarter.as_ptr().cast(),
+            std::mem::size_of_val(&z_quarter) as u64,
+            2,
+        );
+        draw(pass1, 3);
+        send_void(pass1, "endEncoding");
+
+        // Pass 2a (SurfaceGui-style depth load): Load depth_private and draw
+        // blue at z = 0.75 (behind 0.25 -> must fail depth test) and green at
+        // z = 0.10 on the left half (in front of 0.25 -> must pass).
+        let load_pass_desc = single_target_pass(load_output, LOAD_CLEAR, [0.0, 0.0, 0.0, 1.0]);
+        let load_depth_att = send(load_pass_desc, "depthAttachment");
+        send_with_object(load_depth_att, "setTexture:", depth_private);
+        send_number(load_depth_att, "setLoadAction:", 1); // MTLLoadActionLoad
+        send_number(load_depth_att, "setStoreAction:", 0); // MTLStoreActionDontCare
+        let pass2a = render_encoder(command, load_pass_desc);
+        fixture.prepare(pass2a, blue);
+        send_with_object(pass2a, "setRenderPipelineState:", depth_write_pipeline);
+        send_with_object(pass2a, "setDepthStencilState:", depth_less_read);
+        let z_far = [0.0f32, 0.0, 0.75, 0.0];
+        set_vbytes(
+            pass2a,
+            vbytes_sel,
+            z_far.as_ptr().cast(),
+            std::mem::size_of_val(&z_far) as u64,
+            2,
+        );
+        draw(pass2a, 3);
+        fixture.bind(pass2a, green);
+        let (set_scissor, scissor_sel) = method::<
+            unsafe extern "C" fn(Id, Sel, encoder::ScissorRect),
+        >(pass2a, "setScissorRect:");
+        set_scissor(
+            pass2a,
+            scissor_sel,
+            encoder::ScissorRect {
+                x: 0,
+                y: 0,
+                width: HAZARD_SIZE / 2,
+                height: HAZARD_SIZE,
+            },
+        );
+        let z_near = [0.0f32, 0.0, 0.10, 0.0];
+        set_vbytes(
+            pass2a,
+            vbytes_sel,
+            z_near.as_ptr().cast(),
+            std::mem::size_of_val(&z_near) as u64,
+            2,
+        );
+        draw(pass2a, 3);
+        send_void(pass2a, "endEncoding");
+
+        // Pass 2b (SSAO-style depth sample): Sample depth_private directly in
+        // a fragment shader and verify we read back ~0.25 (64/255).
+        let sample_pass_desc = single_target_pass(sample_output, LOAD_CLEAR, [0.0, 0.0, 0.0, 1.0]);
+        let pass2b = render_encoder(command, sample_pass_desc);
+        fixture.prepare(pass2b, depth_private);
+        send_with_object(pass2b, "setRenderPipelineState:", depth_sample_pipeline);
+        draw(pass2b, 3);
+        send_void(pass2b, "endEncoding");
+
+        let pixels = fixture.read(command, &[load_output, sample_output]);
+        let size = HAZARD_SIZE as usize;
+        for y in 0..size {
+            for x in 0..size {
+                let expected = if x < size / 2 {
+                    GREEN_PIXEL
+                } else {
+                    [0, 0, 0, 255]
+                };
+                assert_eq!(
+                    pixels[0][y * size + x],
+                    expected,
+                    "loaded depth pixel ({x},{y}) must preserve Pass 1 depth"
+                );
+            }
+        }
+        let sampled = pixels[1][0];
+        assert!(
+            (62..=66).contains(&sampled[0])
+                && (62..=66).contains(&sampled[1])
+                && (62..=66).contains(&sampled[2])
+                && sampled[3] == 255,
+            "sampled depth pixel must reflect Pass 1 z=0.25 (~64), got {sampled:?}"
+        );
+
+        objc::arc::release(depth_private);
+        objc::arc::release(depth_memoryless);
+        objc::arc::release(depth_write_pipeline);
+        objc::arc::release(depth_sample_pipeline);
+        objc::arc::release(depth_less_write);
+        objc::arc::release(depth_less_read);
     }
 }
 
@@ -8003,12 +8265,12 @@ fn shared_placement_heap_texture_transition_does_not_clobber_aliasing_buffer_wri
 #[test]
 fn independent_tbdr_passes_with_dont_care_depth_record_no_barrier() {
     isolate_metal_fixture!();
-    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    gpu::TEST_IS_TBDR.store(true, Ordering::Release);
     let Some(device) = gpu_device() else {
         return;
     };
     let gpu = gpu_of(device).expect("a Vulkan device");
-    assert!(gpu.tbdr_discard);
+    assert!(gpu.is_tbdr);
 
     let fixture = SamplingDraw::new(device);
     let red = fixture.filled(RED);

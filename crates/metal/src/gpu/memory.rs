@@ -1307,17 +1307,9 @@ impl Gpu {
                     .format(resolve.format)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .store_op(if self.tbdr_discard && resolve.depth_mode.is_empty() {
-                        vk::AttachmentStoreOp::DONT_CARE
-                    } else {
-                        vk::AttachmentStoreOp::STORE
-                    })
+                    .store_op(vk::AttachmentStoreOp::STORE)
                     .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .stencil_store_op(if self.tbdr_discard && resolve.stencil_mode.is_empty() {
-                        vk::AttachmentStoreOp::DONT_CARE
-                    } else {
-                        vk::AttachmentStoreOp::STORE
-                    })
+                    .stencil_store_op(vk::AttachmentStoreOp::STORE)
                     .initial_layout(vk::ImageLayout::GENERAL)
                     .final_layout(vk::ImageLayout::GENERAL),
             );

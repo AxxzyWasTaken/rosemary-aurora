@@ -160,12 +160,11 @@ pub struct Gpu {
     /// buffer needs a copy of its own in device memory.
     pub(crate) unified_memory: bool,
     /// Whether this device is a confirmed tile-based deferred renderer (such as
-    /// Apple Silicon Borealis / Honeykrisp) where `MTLStoreActionDontCare` and
-    /// hardware MSAA `MTLStoreActionMultisampleResolve` should emit
-    /// `VK_ATTACHMENT_STORE_OP_DONT_CARE` to avoid tile-to-DRAM writeback.
-    /// Non-TBDR drivers keep `STORE` for non-memoryless attachments to preserve
-    /// compatibility with desktop guests that read discarded surfaces.
-    pub(crate) tbdr_discard: bool,
+    /// Apple Silicon Borealis / Honeykrisp), used to avoid costly mid-pass
+    /// multisampled render-pass splits. Never used to discard non-memoryless
+    /// attachments, because Rosemary advertises `MTLGPUFamilyMac2` where guests
+    /// expect non-memoryless attachments to remain valid in memory across passes.
+    pub(crate) is_tbdr: bool,
     /// Whether the device reports what each memory heap has left
     /// (`VK_EXT_memory_budget`).
     memory_budget: bool,
@@ -415,10 +414,10 @@ pub(crate) static TEST_WITHOUT_DYNAMIC_RENDERING: AtomicBool = AtomicBool::new(f
 #[cfg(test)]
 pub(crate) static TEST_WITHOUT_UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
 
-/// Forces TBDR tile-discard store ops on the next device so Apple Silicon
-/// Borealis `DONT_CARE` / MSAA-resolve paths are exercised on Lavapipe.
+/// Forces TBDR classification on the next device so Apple Silicon Borealis
+/// TBDR paths (such as multisampled split avoidance) are exercised on Lavapipe.
 #[cfg(test)]
-pub(crate) static TEST_TBDR_DISCARD: AtomicBool = AtomicBool::new(false);
+pub(crate) static TEST_IS_TBDR: AtomicBool = AtomicBool::new(false);
 
 /// Disables `VK_EXT_host_image_copy` on the next device so the queue-based
 /// fallback paths for shared placement heaps are exercised on a device that
@@ -1069,10 +1068,9 @@ impl Gpu {
         } else {
             None
         };
-        let tbdr_discard = unified_memory && driver_id.is_some_and(is_tbdr_driver);
+        let is_tbdr = unified_memory && driver_id.is_some_and(is_tbdr_driver);
         #[cfg(test)]
-        let tbdr_discard =
-            tbdr_discard || TEST_TBDR_DISCARD.load(std::sync::atomic::Ordering::Acquire);
+        let is_tbdr = is_tbdr || TEST_IS_TBDR.load(std::sync::atomic::Ordering::Acquire);
 
         let depth_stencil_resolve = resolve_support.map(|support| DepthStencilResolve {
             renderpass2: depth_stencil_resolve_extension
@@ -1136,7 +1134,7 @@ impl Gpu {
             memory,
             limits: properties.limits,
             unified_memory,
-            tbdr_discard,
+            is_tbdr,
             memory_budget,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),
@@ -1449,7 +1447,7 @@ const DRIVER_ID_MESA_HONEYKRISP: vk::DriverId = vk::DriverId::from_raw(26);
 const DRIVER_ID_AURORA_BOREALIS: vk::DriverId = vk::DriverId::from_raw(35);
 
 /// Whether `driver_id` identifies a tile-based deferred renderer where
-/// `VK_ATTACHMENT_STORE_OP_DONT_CARE` avoids tile-to-DRAM writeback.
+/// mid-pass multisampled render-pass splits are costly.
 pub(crate) fn is_tbdr_driver(driver_id: vk::DriverId) -> bool {
     matches!(
         driver_id,
