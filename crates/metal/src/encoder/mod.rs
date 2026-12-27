@@ -713,7 +713,7 @@ impl CommandBuffer {
 
 /// Upload memory a command buffer's copies are cut from.
 #[derive(Default)]
-pub(super) struct UploadArena {
+pub(crate) struct UploadArena {
     /// Chunks small copies share, and how far into the last one they reach.
     pub chunks: Vec<GpuBuffer>,
     used: u64,
@@ -763,7 +763,7 @@ impl UploadArena {
         if length <= gpu::UPLOAD_CHUNK {
             return self.reserve(gpu, length);
         }
-        match gpu.create_staging_buffer(length) {
+        match gpu.acquire_staging_buffer(length) {
             Ok(staging) => {
                 let found = (staging.buffer, 0, staging.contents);
                 self.staging.push(staging);
@@ -788,7 +788,7 @@ impl UploadArena {
             gpu.release_upload_chunk(chunk);
         }
         for staging in self.staging.drain(..) {
-            gpu.destroy_buffer(staging);
+            gpu.release_staging_buffer(staging);
         }
     }
 }

@@ -12,17 +12,23 @@ use super::*;
 pub struct Placement {
     gpu: &'static Gpu,
     pub(super) memory: vk::DeviceMemory,
+    contents: *mut u8,
     size: u64,
     memory_type: u32,
 }
 
+// SAFETY: `contents` is either null or a permanent mapping of coherent
+// host-visible device memory, matching `heap::Allocation`.
+unsafe impl Send for Placement {}
+unsafe impl Sync for Placement {}
+
 impl Placement {
     /// Device memory of `size` bytes that buffers and images can both be
-    /// bound into, as a Metal heap holds either.
+    /// bound into, as a Metal private placement heap holds either.
     pub fn new(gpu: &'static Gpu, size: u64) -> Result<Arc<Self>, String> {
         let bits = gpu.buffer_memory_bits()? & gpu.image_memory_bits()?;
         let memory_type = gpu
-            .memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .private_memory_type(bits)
             .ok_or("no device-local Vulkan memory type holds both buffers and images")?;
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
@@ -33,6 +39,42 @@ impl Placement {
         Ok(Arc::new(Self {
             gpu,
             memory,
+            contents: std::ptr::null_mut(),
+            size,
+            memory_type,
+        }))
+    }
+
+    /// Host-visible coherent device memory of `size` bytes for an
+    /// `MTLStorageModeShared` placement heap on a unified-memory device.
+    pub fn new_shared(gpu: &'static Gpu, size: u64) -> Result<Arc<Self>, String> {
+        if !gpu.unified_memory {
+            return Err("shared placement heaps require unified memory".into());
+        }
+        let bits = gpu.buffer_memory_bits()? & gpu.image_memory_bits()?;
+        let memory_type = gpu
+            .shared_memory_type(bits)
+            .ok_or("no host-visible coherent memory type holds both buffers and images")?;
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(memory_type);
+        // SAFETY: a well-formed allocation on this live device.
+        let memory = unsafe { gpu.device.allocate_memory(&info, None) }
+            .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
+        // SAFETY: host-visible memory nothing else has mapped.
+        let contents = unsafe {
+            gpu.device
+                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        }
+        .map_err(|error| {
+            // SAFETY: nothing is bound to it yet.
+            unsafe { gpu.device.free_memory(memory, None) };
+            format!("vkMapMemory failed with {error:?}")
+        })? as *mut u8;
+        Ok(Arc::new(Self {
+            gpu,
+            memory,
+            contents,
             size,
             memory_type,
         }))
@@ -70,7 +112,12 @@ impl Drop for Placement {
     fn drop(&mut self) {
         // SAFETY: the heap and every resource bound into it are gone, and
         // each waited for the device before letting its reference go.
-        unsafe { self.gpu.device.free_memory(self.memory, None) };
+        unsafe {
+            if !self.contents.is_null() {
+                self.gpu.device.unmap_memory(self.memory);
+            }
+            self.gpu.device.free_memory(self.memory, None);
+        }
     }
 }
 
@@ -120,9 +167,10 @@ impl Gpu {
             .map_err(|error| format!("vkCreateBuffer failed with {error:?}"))
     }
 
-    /// A private buffer bound at `offset` into a placement heap's memory.
+    /// A buffer bound at `offset` into a placement heap's memory.
     ///
-    /// Its bytes are whatever the heap held there, as Metal's are.
+    /// Its bytes are whatever the heap held there, as Metal's are. Shared
+    /// placement heaps on unified memory expose `-contents` at `offset`.
     pub fn create_placed_buffer(
         &self,
         length: u64,
@@ -143,10 +191,19 @@ impl Gpu {
                 .bind_buffer_memory(*buffer, placement.memory, offset)
         }
         .map_err(|error| format!("vkBindBufferMemory failed with {error:?}"))?;
+        let private = placement.contents.is_null();
+        let contents = match private {
+            true => std::ptr::null_mut(),
+            // SAFETY: `admits` checked `offset + requirements.size <= placement.size`
+            // and `requirements.size >= length`, so `offset..offset + length` lies
+            // inside `placement.contents`'s mapping.
+            false => unsafe { placement.contents.add(offset as usize) },
+        };
         Ok(GpuBuffer {
             buffer: buffer.take(),
+            contents,
             length,
-            private: true,
+            private,
             placement: Some(placement),
             ..GpuBuffer::none()
         })

@@ -29,29 +29,16 @@ pub enum Fill {
 }
 
 impl Gpu {
-    pub(super) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
-        (0..self.memory.memory_type_count).find(|index| {
-            bits & (1 << index) != 0
-                && self.memory.memory_types[*index as usize]
-                    .property_flags
-                    .contains(wanted)
-        })
+    pub(super) fn shared_memory_type(&self, bits: u32) -> Option<u32> {
+        select_shared_memory_type(&self.memory, bits, self.unified_memory)
     }
 
     /// Device-local memory the host cannot see where there is some, which on
     /// a discrete adapter is video memory rather than the small mappable
-    /// window into it; otherwise any device-local type, otherwise any.
-    fn private_memory_type(&self, bits: u32) -> Option<u32> {
-        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        (0..self.memory.memory_type_count)
-            .find(|index| {
-                let flags = self.memory.memory_types[*index as usize].property_flags;
-                bits & (1 << index) != 0
-                    && flags.contains(local)
-                    && !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-            })
-            .or_else(|| self.memory_type(bits, local))
-            .or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty()))
+    /// window into it; otherwise device-local host-coherent memory on UMA,
+    /// otherwise any device-local type, otherwise any.
+    pub(super) fn private_memory_type(&self, bits: u32) -> Option<u32> {
+        select_private_memory_type(&self.memory, bits)
     }
 
     /// A Metal buffer: host visible so `-contents` can hand the guest a
@@ -122,7 +109,13 @@ impl Gpu {
         let gpu_buffer = GpuBuffer {
             buffer,
             allocation,
-            contents: allocation.contents,
+            // Metal requires `-[MTLBuffer contents]` to be null for private
+            // buffers even on unified memory where `allocation.contents` is
+            // mapped internally for direct zeroing and initialization.
+            contents: match private {
+                true => std::ptr::null_mut(),
+                false => allocation.contents,
+            },
             length,
             private,
             placement: None,
@@ -160,11 +153,30 @@ impl Gpu {
         Ok(gpu_buffer)
     }
 
-    /// Copy `bytes` into the start of a buffer the host cannot map, ahead of
-    /// whatever is submitted next.
+    /// Copy `bytes` into the start of a private buffer, ahead of whatever is
+    /// submitted next.
+    ///
+    /// On unified-memory devices whose private heap is coherently mapped, write
+    /// straight into the allocation and skip staging memory and deferred queue
+    /// work (Vulkan guarantees host writes to `HOST_COHERENT` memory completed
+    /// before `vkQueueSubmit` are visible to the device). Discrete GPUs and
+    /// unmapped placement buffers keep the deferred staging copy.
     pub fn upload_to_private(&self, buffer: &GpuBuffer, bytes: &[u8]) -> Result<(), String> {
         let length = (bytes.len() as u64).min(buffer.length);
         if length == 0 {
+            return Ok(());
+        }
+        if !buffer.allocation.contents.is_null() {
+            // SAFETY: `allocation.contents` permanently maps at least
+            // `buffer.length` bytes, `length <= buffer.length`, and this
+            // newly created private buffer is not yet referenced by the GPU.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buffer.allocation.contents,
+                    length as usize,
+                )
+            };
             return Ok(());
         }
         let target = buffer.buffer;
@@ -197,7 +209,9 @@ impl Gpu {
     /// A private buffer a deferred transfer still names is kept until the
     /// device has run that transfer.
     pub fn destroy_buffer(&self, buffer: GpuBuffer) {
-        let buffer = match buffer.private {
+        // Only unmapped private buffers (discrete GPUs and placement buffers)
+        // can ever be recorded into a deferred fill/upload batch.
+        let buffer = match buffer.private && buffer.allocation.contents.is_null() {
             true => match self.defer_buffer_destruction(buffer) {
                 Some(buffer) => buffer,
                 None => return,
@@ -264,10 +278,8 @@ impl Gpu {
         if let Some(heap) = self.buffers.get() {
             return Ok(heap);
         }
-        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let index = self
-            .memory_type(bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
-            .or_else(|| self.memory_type(bits, host))
+            .shared_memory_type(bits)
             .ok_or("no Vulkan memory type is host visible and coherent")?;
         Ok(self.buffers.get_or_init(|| Heap::new(index, true)))
     }
@@ -314,7 +326,16 @@ impl Gpu {
         let index = self
             .private_memory_type(bits)
             .ok_or("no Vulkan memory type admits a private buffer")?;
-        Ok(self.private_buffers.get_or_init(|| Heap::new(index, false)))
+        let flags = self.memory.memory_types[index as usize].property_flags;
+        let mapped = self.unified_memory
+            && flags.contains(
+                vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT,
+            );
+        Ok(self
+            .private_buffers
+            .get_or_init(|| Heap::new(index, mapped)))
     }
 
     /// What `image` needs, and whether the driver prefers or requires it to
@@ -1284,9 +1305,125 @@ fn single_aspect(aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
     }
 }
 
+fn find_memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    required: vk::MemoryPropertyFlags,
+    forbidden: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    (0..memory.memory_type_count).find(|index| {
+        let flags = memory.memory_types[*index as usize].property_flags;
+        bits & (1 << index) != 0 && flags.contains(required) && !flags.intersects(forbidden)
+    })
+}
+
+/// Choose the memory type for host-visible coherent buffers.
+///
+/// On unified-memory architectures (Apple Silicon, integrated GPUs), system
+/// RAM is device-local, host-visible, coherent, and cached, so preferring
+/// `DEVICE_LOCAL` avoids any bounce path. On discrete GPUs, preferring
+/// `!DEVICE_LOCAL` keeps shared buffers out of small PCIe BAR apertures and
+/// keeps CPU readbacks cached in system memory.
+pub(super) fn select_shared_memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    unified_memory: bool,
+) -> Option<u32> {
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let cached = host | vk::MemoryPropertyFlags::HOST_CACHED;
+    let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    let empty = vk::MemoryPropertyFlags::empty();
+    if unified_memory {
+        find_memory_type(memory, bits, local | cached, empty)
+            .or_else(|| find_memory_type(memory, bits, local | host, empty))
+            .or_else(|| find_memory_type(memory, bits, cached, empty))
+            .or_else(|| find_memory_type(memory, bits, host, empty))
+    } else {
+        find_memory_type(memory, bits, cached, local)
+            .or_else(|| find_memory_type(memory, bits, host, local))
+            .or_else(|| find_memory_type(memory, bits, cached, empty))
+            .or_else(|| find_memory_type(memory, bits, host, empty))
+    }
+}
+
+/// Choose the memory type for `MTLStorageModePrivate` allocations.
+///
+/// Discrete GPUs prefer non-host-visible VRAM so private allocations stay out
+/// of the small PCIe BAR aperture. Unified-memory GPUs have no non-host-visible
+/// device-local type and fall through to cached, coherent device-local memory.
+pub(super) fn select_private_memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+) -> Option<u32> {
+    let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let empty = vk::MemoryPropertyFlags::empty();
+    find_memory_type(memory, bits, local, vk::MemoryPropertyFlags::HOST_VISIBLE)
+        .or_else(|| {
+            find_memory_type(
+                memory,
+                bits,
+                local | host | vk::MemoryPropertyFlags::HOST_CACHED,
+                empty,
+            )
+        })
+        .or_else(|| find_memory_type(memory, bits, local | host, empty))
+        .or_else(|| find_memory_type(memory, bits, local, empty))
+        .or_else(|| find_memory_type(memory, bits, empty, empty))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn memory_properties(types: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut props = vk::PhysicalDeviceMemoryProperties::default();
+        props.memory_type_count = types.len() as u32;
+        for (index, flags) in types.iter().copied().enumerate() {
+            props.memory_types[index] = vk::MemoryType {
+                property_flags: flags,
+                heap_index: 0,
+            };
+        }
+        props
+    }
+
+    #[test]
+    fn memory_type_selection_handles_uma_and_discrete_layouts() {
+        use vk::MemoryPropertyFlags as F;
+        let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let cached = host | F::HOST_CACHED;
+        let local = F::DEVICE_LOCAL;
+
+        // Apple Silicon / Borealis layout: single device-local system heap with
+        // cached and uncached host-coherent types.
+        let borealis = memory_properties(&[local | cached, local | host]);
+        assert_eq!(select_shared_memory_type(&borealis, u32::MAX, true), Some(0));
+        assert_eq!(select_private_memory_type(&borealis, u32::MAX), Some(0));
+        // Even if only the uncached UMA type is admissible, both succeed.
+        assert_eq!(select_shared_memory_type(&borealis, 1 << 1, true), Some(1));
+        assert_eq!(select_private_memory_type(&borealis, 1 << 1), Some(1));
+
+        // Discrete GPU where a small host-visible BAR appears before cached
+        // system RAM: discrete shared buffers must avoid DEVICE_LOCAL BAR,
+        // while private buffers must pick pure non-host-visible VRAM.
+        let discrete = memory_properties(&[
+            F::empty(),
+            local | host,   // 1: small PCIe BAR (uncached)
+            local | cached, // 2: small PCIe BAR (cached)
+            local,          // 3: pure VRAM
+            cached,         // 4: cached system RAM
+            host,           // 5: uncached system RAM
+        ]);
+        assert_eq!(select_shared_memory_type(&discrete, u32::MAX, false), Some(4));
+        assert_eq!(select_shared_memory_type(&discrete, !(1 << 4), false), Some(5));
+        assert_eq!(select_private_memory_type(&discrete, u32::MAX), Some(3));
+        // On a UMA device with the same table, shared buffers prefer local cached.
+        assert_eq!(select_shared_memory_type(&discrete, u32::MAX, true), Some(2));
+        // Fallback when only DEVICE_LOCAL host-visible types are admissible
+        // even with unified_memory = false (e.g. Lavapipe discrete test mode).
+        assert_eq!(select_shared_memory_type(&borealis, u32::MAX, false), Some(0));
+    }
 
     #[test]
     fn zeroing_copies_cover_every_texel_within_the_source() {

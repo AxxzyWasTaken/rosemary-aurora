@@ -240,13 +240,10 @@ impl Gpu {
             ));
         }
         let bits = requirements.memory_type_bits & pointer_properties.memory_type_bits;
-        let coherent =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         // The guest writes through the mapping and never flushes, so the
         // memory must be coherent; cached is what anonymous memory already is.
         let index = self
-            .memory_type(bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED)
-            .or_else(|| self.memory_type(bits, coherent))
+            .shared_memory_type(bits)
             .ok_or("no coherent memory type admits host memory")?;
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(HANDLE)

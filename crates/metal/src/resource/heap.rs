@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::constants::{MTL_STORAGE_MODE_PRIVATE, storage_mode};
+use crate::constants::{MTL_STORAGE_MODE_PRIVATE, MTL_STORAGE_MODE_SHARED, storage_mode};
 
 const MTL_HEAP_TYPE_PLACEMENT: u64 = 1;
 const MTL_PURGEABLE_STATE_NON_VOLATILE: u64 = 2;
@@ -177,8 +177,19 @@ pub(crate) fn new_heap(gpu: &'static Gpu, device: Id, descriptor: Id) -> Id {
         return std::ptr::null_mut();
     }
     let placement = match descriptor.heap_type {
+        MTL_HEAP_TYPE_PLACEMENT
+            if descriptor.storage_mode == MTL_STORAGE_MODE_SHARED && gpu.unified_memory =>
+        {
+            match gpu::Placement::new_shared(gpu, descriptor.size) {
+                Ok(placement) => Some(placement),
+                Err(reason) => {
+                    gpu::trace(format!("newHeapWithDescriptor: failed: {reason}"));
+                    return std::ptr::null_mut();
+                }
+            }
+        }
         MTL_HEAP_TYPE_PLACEMENT if descriptor.storage_mode != MTL_STORAGE_MODE_PRIVATE => {
-            // Only Apple silicon places resources in host-visible heaps.
+            // Only unified-memory devices place resources in host-visible heaps.
             gpu::trace("rejecting newHeapWithDescriptor: a placement heap must be private");
             return std::ptr::null_mut();
         }

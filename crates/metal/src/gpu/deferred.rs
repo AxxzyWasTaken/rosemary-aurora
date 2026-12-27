@@ -216,6 +216,15 @@ impl Gpu {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_pending_deferred(&self) -> bool {
+        self.deferred
+            .pending
+            .lock()
+            .expect("deferred transfers")
+            .is_some()
+    }
+
     fn open_batch(&self) -> Result<Batch, String> {
         // Not from the command-buffer budget: a guest blocked on that budget
         // waits for retirement, which may be waiting for this batch.

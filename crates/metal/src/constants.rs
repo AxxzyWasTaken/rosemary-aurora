@@ -8,6 +8,7 @@ pub(crate) const MTL_TEXTURE_TYPE_2D: u64 = 2;
 pub(crate) const MTL_TEXTURE_TYPE_CUBE: u64 = 5;
 pub(crate) const MTL_TEXTURE_TYPE_TEXTURE_BUFFER: u64 = 9;
 
+pub(crate) const MTL_STORAGE_MODE_SHARED: u64 = 0;
 pub(crate) const MTL_STORAGE_MODE_MANAGED: u64 = 1;
 pub(crate) const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 

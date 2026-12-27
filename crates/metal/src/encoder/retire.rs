@@ -243,7 +243,7 @@ impl Submission {
             self.gpu.release_upload_chunk(chunk);
         }
         for staging in self.staging.drain(..) {
-            self.gpu.destroy_buffer(staging);
+            self.gpu.release_staging_buffer(staging);
         }
         for secondary in self.secondaries.drain(..) {
             self.gpu.release_secondary(secondary);

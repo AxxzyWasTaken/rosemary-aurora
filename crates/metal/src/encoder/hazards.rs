@@ -337,7 +337,7 @@ impl CommandBuffer {
     pub(super) fn make_writes_host_visible(&self) {
         let memory = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ);
+            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE);
         // SAFETY: recording into this command buffer, outside a render pass.
         unsafe {
             self.gpu.device.cmd_pipeline_barrier(

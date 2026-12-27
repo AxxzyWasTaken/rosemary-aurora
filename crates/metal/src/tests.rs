@@ -6705,3 +6705,257 @@ fn the_pipeline_cache_saves_after_enough_new_pipelines_without_exiting() {
     }
     assert!(gpu.reopened_pipeline_cache_bytes(None).is_some());
 }
+
+/// On a unified-memory device, private buffers still expose null `-contents`
+/// per Metal semantics, while initial byte uploads and reused-range zeroing
+/// happen directly on the CPU without queueing deferred transfer batches.
+#[test]
+fn uma_private_buffer_uploads_and_zeroes_without_deferred_transfers() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu.unified_memory {
+        return;
+    }
+    const PRIVATE: u64 = MTL_STORAGE_MODE_PRIVATE << MTL_RESOURCE_STORAGE_MODE_SHIFT;
+    let words: [u32; 4] = [0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let shared = new_buffer(device, std::ptr::null(), 16, 0);
+        // Drain any earlier deferred work before measuring.
+        let drain = send(queue, "commandBuffer");
+        send_void(drain, "commit");
+        send_void(drain, "waitUntilCompleted");
+        assert!(!gpu.has_pending_deferred());
+
+        let private =
+            new_buffer_with_bytes(device, std::ptr::null(), words.as_ptr().cast(), 16, PRIVATE);
+        assert!(!private.is_null());
+        assert!(
+            object::body::<resource::Buffer>(private)
+                .inner
+                .contents
+                .is_null(),
+            "private buffer must still expose null -contents on UMA"
+        );
+        assert!(
+            !gpu.has_pending_deferred(),
+            "UMA private upload should write directly without a deferred transfer batch"
+        );
+
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, private, shared, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let out = object::body::<resource::Buffer>(shared).inner.contents as *const u32;
+        assert_eq!(std::slice::from_raw_parts(out, 4), words);
+
+        // Free and immediately reuse the private range; zeroing must also avoid
+        // opening a deferred transfer batch while still reading back zeros.
+        objc::arc::release(private);
+        let reused = new_buffer(device, std::ptr::null(), 16, PRIVATE);
+        assert!(!reused.is_null());
+        assert!(
+            object::body::<resource::Buffer>(reused)
+                .inner
+                .contents
+                .is_null()
+        );
+        assert!(
+            !gpu.has_pending_deferred(),
+            "UMA private reused-range zeroing should avoid a deferred vkCmdFillBuffer"
+        );
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, reused, shared, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(std::slice::from_raw_parts(out, 4), [0, 0, 0, 0]);
+        objc::arc::release(reused);
+        objc::arc::release(shared);
+    }
+}
+
+/// Contrasting non-UMA fallback: when `unified_memory` is false, private
+/// buffers stay unmapped and use deferred staging uploads and fills.
+#[test]
+fn discrete_private_buffer_falls_back_to_deferred_transfers() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device_without_unified_memory() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    assert!(!gpu.unified_memory);
+    const PRIVATE: u64 = MTL_STORAGE_MODE_PRIVATE << MTL_RESOURCE_STORAGE_MODE_SHIFT;
+    let words: [u32; 4] = [7, 11, 13, 17];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let shared = new_buffer(device, std::ptr::null(), 16, 0);
+        let private =
+            new_buffer_with_bytes(device, std::ptr::null(), words.as_ptr().cast(), 16, PRIVATE);
+        assert!(!private.is_null());
+        assert!(
+            object::body::<resource::Buffer>(private)
+                .inner
+                .contents
+                .is_null()
+        );
+        assert!(
+            gpu.has_pending_deferred(),
+            "discrete private upload must use the deferred staging transfer path"
+        );
+
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, private, shared, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let out = object::body::<resource::Buffer>(shared).inner.contents as *const u32;
+        assert_eq!(std::slice::from_raw_parts(out, 4), words);
+
+        objc::arc::release(private);
+        let reused = new_buffer(device, std::ptr::null(), 16, PRIVATE);
+        assert!(!reused.is_null());
+        assert!(
+            gpu.has_pending_deferred(),
+            "discrete private reused-range zeroing must use deferred vkCmdFillBuffer"
+        );
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, reused, shared, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(std::slice::from_raw_parts(out, 4), [0, 0, 0, 0]);
+        objc::arc::release(reused);
+        objc::arc::release(shared);
+    }
+}
+
+fn make_shared_placement_heap(device: Id) -> Id {
+    const PLACEMENT: u64 = 1;
+    // SAFETY: descriptor class is registered by this crate.
+    unsafe {
+        let descriptor = send(
+            send(
+                objc::class::ptr(objc::class::lookup(c"MTLHeapDescriptor").expect("registered"))
+                    as Id,
+                "alloc",
+            ),
+            "init",
+        );
+        let (set, _) = method::<unsafe extern "C" fn(Id, Sel, u64)>(descriptor, "setSize:");
+        set(descriptor, objc::sel::get("setSize:"), 1 << 20);
+        set(descriptor, objc::sel::get("setType:"), PLACEMENT);
+        set(
+            descriptor,
+            objc::sel::get("setStorageMode:"),
+            MTL_STORAGE_MODE_SHARED,
+        );
+        let heap = new_heap(device, std::ptr::null(), descriptor);
+        objc::arc::release(descriptor);
+        heap
+    }
+}
+
+/// Unified-memory devices support `MTLHeapTypePlacement` with
+/// `MTLStorageModeShared` and expose mapped `-contents` at the placed offset.
+#[test]
+fn shared_placement_heap_works_on_uma() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu.unified_memory {
+        return;
+    }
+    const SHARED: u64 = MTL_STORAGE_MODE_SHARED;
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let heap = make_shared_placement_heap(device);
+        assert!(!heap.is_null());
+        let memory = resource::placement_of(heap).expect("a placement heap");
+        let (place, sel) = method::<unsafe extern "C" fn(Id, Sel, u64, u64, u64) -> Id>(
+            heap,
+            "newBufferWithLength:options:offset:",
+        );
+        let first = place(heap, sel, 16, SHARED << MTL_RESOURCE_STORAGE_MODE_SHIFT, 0);
+        let aliased = place(heap, sel, 16, SHARED << MTL_RESOURCE_STORAGE_MODE_SHIFT, 0);
+        assert!(!first.is_null() && !aliased.is_null());
+        let ptr_first = object::body::<resource::Buffer>(first).inner.contents as *mut u32;
+        let ptr_alias = object::body::<resource::Buffer>(aliased).inner.contents as *const u32;
+        assert!(!ptr_first.is_null());
+        assert_eq!(ptr_first as *const u32, ptr_alias);
+        std::slice::from_raw_parts_mut(ptr_first, 4).copy_from_slice(&[101, 202, 303, 404]);
+        assert_eq!(
+            std::slice::from_raw_parts(ptr_alias, 4),
+            [101, 202, 303, 404]
+        );
+
+        // GPU reads the CPU writes directly through the aliased placed buffer.
+        let readback = new_buffer(device, std::ptr::null(), 16, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, aliased, readback, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let out = object::body::<resource::Buffer>(readback).inner.contents as *const u32;
+        assert_eq!(std::slice::from_raw_parts(out, 4), [101, 202, 303, 404]);
+
+        objc::arc::release(heap);
+        assert!(memory.upgrade().is_some());
+        objc::arc::release(first);
+        objc::arc::release(aliased);
+        objc::arc::release(readback);
+        assert!(memory.upgrade().is_none());
+    }
+}
+
+/// Contrasting non-UMA fallback: discrete devices reject shared placement heaps.
+#[test]
+fn shared_placement_heap_is_rejected_on_discrete() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device_without_unified_memory() else {
+        return;
+    };
+    let heap = make_shared_placement_heap(device);
+    assert!(
+        heap.is_null(),
+        "non-UMA devices must reject shared placement heaps"
+    );
+}
+
+/// Snapshot staging buffers acquired by `UploadArena` return to the device
+/// staging pool when retired rather than being destroyed every submission.
+#[test]
+fn staging_snapshot_buffers_are_recycled_through_the_pool() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let length = gpu::UPLOAD_CHUNK + 4096;
+    let mut arena = encoder::UploadArena::default();
+    let (first_handle, _, _) = arena
+        .reserve_snapshot(gpu, length)
+        .expect("large snapshot staging");
+    arena.release(gpu);
+
+    let reused = gpu.acquire_staging_buffer(length).expect("pooled staging");
+    assert_eq!(
+        reused.buffer, first_handle,
+        "released UploadArena staging buffer should be recycled through the pool"
+    );
+    gpu.release_staging_buffer(reused);
+}

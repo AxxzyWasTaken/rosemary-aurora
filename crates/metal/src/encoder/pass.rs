@@ -70,7 +70,7 @@ pub(super) fn record_depth_stencil_bridge(
         .and_then(|pixels| pixels.checked_mul(bridge.bytes_per_texel))
         .ok_or("depth/stencil bridge size overflow")?;
     let buffer = if bridge.staging == vk::Buffer::null() {
-        let staging = command.gpu.create_staging_buffer(length)?;
+        let staging = command.gpu.acquire_staging_buffer(length)?;
         let buffer = staging.buffer;
         command.arena.staging.push(staging);
         bridge.staging = buffer;

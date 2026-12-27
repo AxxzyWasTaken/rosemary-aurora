@@ -177,7 +177,8 @@ pub struct Gpu {
     /// memory type depends on what a buffer's requirements admit.
     buffers: OnceLock<Heap>,
     /// The blocks `MTLStorageModePrivate` buffers are cut out of: device
-    /// memory, never mapped.
+    /// memory, mapped internally on unified-memory devices so initial uploads
+    /// and reused-range zeroing avoid staging copies and deferred transfers.
     private_buffers: OnceLock<Heap>,
     /// The blocks ordinary textures are cut out of, one heap per memory
     /// type: textures disagree on which types admit them, and none is

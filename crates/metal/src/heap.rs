@@ -99,37 +99,51 @@ impl Heap {
     ) -> Result<Allocation, String> {
         let alignment = alignment.max(1);
         let size = size.max(1).next_multiple_of(alignment);
-        let mut state = self.state.lock().expect("buffer heap");
-        if size <= BLOCK
-            && !dedicate_everything()
-            && let Some(allocation) = state.carve(size, alignment)
-        {
-            return Ok(allocation);
-        }
-        let capacity = match dedicate_everything() {
-            true => size,
-            false => size.max(BLOCK),
-        };
-        let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
-            self.block(device, capacity)
-        })?;
-        let index = state.place(block);
-        if size > BLOCK || dedicate_everything() {
+        let dedicated = size > BLOCK || dedicate_everything();
+        if dedicated {
+            // Allocate dedicated blocks outside `self.state` so concurrent
+            // small carves and frees are never stalled by `vkAllocateMemory`.
+            let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
+                self.block(device, size)
+            })?;
+            let mut state = self.state.lock().expect("buffer heap");
+            let index = state.place(block);
             // Its own block, freed when it is: nothing else is cut from it.
             state.dedicated.push(index);
             let block = &mut state.blocks[index];
             block.free.clear();
-            block.reached = capacity;
+            block.reached = size;
             return Ok(Allocation {
                 memory: block.memory,
                 contents: block.contents,
                 block: Some(index),
                 generation: block.generation,
                 offset: 0,
-                size: capacity,
+                size,
                 pristine: true,
             });
         }
+        {
+            let mut state = self.state.lock().expect("buffer heap");
+            if let Some(allocation) = state.carve(size, alignment) {
+                return Ok(allocation);
+            }
+        }
+        // Release the heap lock before calling `vkAllocateMemory`/`vkMapMemory`
+        // so other threads can continue carving and freeing existing blocks.
+        let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
+            self.block(device, BLOCK)
+        })?;
+        let mut state = self.state.lock().expect("buffer heap");
+        if let Some(allocation) = state.carve(size, alignment) {
+            // Another thread freed space or added a block while we were
+            // allocating; discard our duplicate block outside the lock.
+            drop(state);
+            // SAFETY: nothing was ever bound into `block.memory`.
+            unsafe { self.release_memory(device, block.memory) };
+            return Ok(allocation);
+        }
+        let _index = state.place(block);
         state
             .carve(size, alignment)
             .ok_or_else(|| "a fresh block had no room for the allocation".to_owned())
