@@ -1,3 +1,40 @@
+# Rosemary Aurora (Apple Silicon Linux Fork)
+
+> **One-command setup for macOS Roblox on Apple Silicon Linux:** see **[AxxzyWasTaken/aurora-roblox](https://github.com/AxxzyWasTaken/aurora-roblox)** for the automated installer, tuned Quadra configuration, Retina 2x + 4x MSAA defaults, and optional `rosemary.ko` kernel module setup.
+
+This repository (`AxxzyWasTaken/rosemary-aurora`) is an Apple Silicon / Aurora Linux fork of [QuadraHQ/rosemary-fork](https://github.com/QuadraHQ/rosemary-fork) (`quadra-vr`), which itself builds on [microlift/rosemary](https://github.com/microlift/rosemary). Like upstream, the userspace runtime is licensed under **GPL-3.0-only** ([`LICENSE`](LICENSE)) and the Linux kernel module under `kernel/linux` is licensed under **GPL-2.0-only**.
+
+## What This Fork Adds for Apple Silicon Linux
+
+- **Metal TBDR & AGX / Borealis GPU Path**
+  - Restores TBDR pass overlap across shared placement textures and defers visibility-result pass ordering until a counting run actually draws (`metal: order a pass by its visibility results only once it counts`).
+  - Uses `VK_EXT_host_image_copy` for shared placement textures (avoiding queue stalls and deadlocks during in-flight `MTLSharedEvent` waits while preserving lossless GPU compression on regular textures).
+  - Optimizes TBDR tile store ops, MSAA resolve discard, memoryless attachments, UMA zero-copy memory, placement heaps, staging pools, AGX3 barrier narrowing, redundant host flush elision, and descriptor hot paths.
+  - Paces occluded 120 Hz Wayland swapchain timeouts and makes display-sync waits wakeable.
+- **Shader Translator (`metal_translate`)**
+  - Preserves native FP16 across `dot`, constants, and fragment outputs (with storage-only FP16 fallback).
+  - Adds SSA local promotion (`mem2reg` with scratch reuse), bit-exact constant folding, simdgroup barrier scoping, `CompositeConstruct` coalescing, SPIR-V type interning, and dead-declaration trimming.
+  - Adds singleflight shader-cache compilation, lock-free pending fast-path, and zero-copy hashing/codec.
+- **Native ARM64 Runtime & Linux 7.4 Kernel Module**
+  - Implements ARM64 `sys_icache_invalidate` and `dlopen` instruction-cache flushing (`darwin`, `rosemary`).
+  - Caches host page size (16 KiB Apple Silicon kernels) and fast-paths page-aligned `mmap` in `machish`.
+  - Hardens `kernel/linux/rosemary.ko` for Linux 7.4 `arm64` and `CONFIG_CFI_CLANG` (kCFI).
+  - Prevents `SIGABRT` under `panic = "abort"` when stdout readers close pipes early.
+- **Wayland Retina HiDPI & Native Input**
+  - Fixes Wayland HiDPI/Retina backing scale (e.g., native `3456x2234` at 2x scale instead of quarter-pixel upscaling), off-window view backing scale reporting (`-convertSizeToBacking:`), non-explicit hosted `CAMetalLayer` scale inheritance, and `CVDisplayLink` pacing.
+  - Applies desktop pointer speed to captured relative mouse look (`SDL_MOUSE_RELATIVE_SYSTEM_SCALE`), fixes horizontal scroll sign parity with macOS `NSEvent`, and forwards precise Wayland touchpad scroll distances (`-hasPreciseScrollingDeltas` / `wl_pointer` v5+).
+
+### Building for Apple Silicon (`fullnative`)
+
+```sh
+RUSTFLAGS="-C target-cpu=native" CFLAGS="-march=native" CXXFLAGS="-march=native" \
+  cargo build --bin rosemary --profile fullnative
+```
+
+Or use the provided `./build_fullnative.sh` script (add `-C link-arg=-fuse-ld=mold` to `RUSTFLAGS` if `mold` is installed). For full Roblox setup with Quadra, tuned defaults, and optional `rosemary.ko`, use **[AxxzyWasTaken/aurora-roblox](https://github.com/AxxzyWasTaken/aurora-roblox)**.
+
+---
+
 > **Quadra's fork.** This is QuadraHQ's build of [microlift/rosemary](https://github.com/microlift/rosemary), kept on the
 > `quadra-vr` branch and released as `0.5.0-quadra.N` for x86-64 and aarch64 Linux. It carries the changes Quadra needs
 > before they reach upstream: performance work (see [docs/quadra-performance.md](docs/quadra-performance.md)), the
