@@ -1,9 +1,10 @@
 //! Device-created argument encoders. Keep one entry per descriptor, even
 //! for large arrays. Argument IDs can have gaps and are not byte offsets.
 use super::*;
+use crate::hash::FastMap;
 use metal_translate::ir::{ARGUMENT_HANDLE_SIZE, ARGUMENT_POINTER_SIZE};
-use std::collections::HashMap;
 use std::ptr::null_mut;
+use std::sync::RwLock;
 
 // Argument bytes are guest-writable and may be copied. Never interpret a
 // word supplied by the guest as an object pointer or a Vulkan handle.
@@ -11,7 +12,7 @@ use std::ptr::null_mut;
 pub(crate) struct Token(OnceLock<u64>);
 
 #[static_init::dynamic]
-static RESOURCES: Mutex<HashMap<u64, (usize, Kind, usize)>> = Mutex::new(HashMap::new());
+static RESOURCES: RwLock<FastMap<u64, (usize, Kind, usize)>> = RwLock::new(FastMap::default());
 
 impl Token {
     fn register(&self, id: Id, kind: Kind, gpu: &Gpu) -> u64 {
@@ -19,7 +20,7 @@ impl Token {
         *self.0.get_or_init(|| {
             let token = NEXT.fetch_add(1, Ordering::Relaxed);
             RESOURCES
-                .lock()
+                .write()
                 .unwrap()
                 .insert(token, (id as usize, kind, std::ptr::from_ref(gpu) as usize));
             token
@@ -28,20 +29,20 @@ impl Token {
 
     pub(crate) fn unregister(&self) {
         if let Some(token) = self.0.get() {
-            RESOURCES.lock().unwrap().remove(token);
+            RESOURCES.write().unwrap().remove(token);
         }
     }
 }
 
 /// A +1 reference, held until the command buffer takes ownership.
 pub(crate) fn resolve(token: u64, kind: Kind, gpu: &Gpu) -> Option<Id> {
-    let resources = RESOURCES.lock().unwrap();
+    let resources = RESOURCES.read().unwrap();
     let &(address, actual, owner) = resources.get(&token)?;
     if actual != kind || owner != std::ptr::from_ref(gpu) as usize {
         return None;
     }
     let id = address as Id;
-    // SAFETY: every resource unregisters under this lock before freeing storage.
+    // SAFETY: every resource unregisters under this write lock before freeing storage.
     unsafe { objc::arc::try_retain_inline(id) }.then_some(id)
 }
 

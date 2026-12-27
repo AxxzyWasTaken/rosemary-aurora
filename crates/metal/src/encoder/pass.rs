@@ -72,6 +72,7 @@ pub(super) fn record_depth_stencil_bridge(
         .checked_mul(u64::from(bridge.height))
         .and_then(|pixels| pixels.checked_mul(bridge.bytes_per_texel))
         .ok_or("depth/stencil bridge size overflow")?;
+    command.writes_host_visible = true;
     let buffer = if bridge.staging == vk::Buffer::null() {
         let staging = command.gpu.acquire_staging_buffer(length)?;
         let buffer = staging.buffer;
@@ -1415,7 +1416,9 @@ pub(crate) fn begin_render_pass(
             .attachments
             .push((image.image, gpu::aspect_of(image.format)));
         // Memory another resource may share is not ordered by its image.
-        encoder.writes_elsewhere |= hazards::tracked_image(texture).is_none();
+        let untracked = hazards::tracked_image(texture).is_none();
+        encoder.writes_elsewhere |= untracked;
+        command.writes_host_visible |= untracked;
         command.retain(texture);
     }
     for texture in owned_textures {
@@ -1428,6 +1431,8 @@ pub(crate) fn begin_render_pass(
         || !descriptor.visibility_result_buffer.is_null()
         || !copies.is_empty()
         || !bridges.is_empty();
+    command.writes_host_visible |=
+        secondary || !descriptor.visibility_result_buffer.is_null();
     encoder.visibility = VisibilityTarget::of(descriptor);
     let area = vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
@@ -1435,6 +1440,7 @@ pub(crate) fn begin_render_pass(
     };
     trace_pass(&key, width, height);
     encoder.capture_pass = crate::capture::claim();
+    command.writes_host_visible |= encoder.capture_pass.is_some();
     encoder.resolve_mask = resolve_mask;
     encoder.depth_resolve = key.depth_resolve;
     encoder.in_render_pass = true;

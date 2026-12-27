@@ -60,6 +60,7 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             descriptor_pools: Vec::new(),
             written_sets: Default::default(),
             hazards: Hazards::default(),
+            writes_host_visible: false,
             retained: Vec::new(),
             retained_set: AddressSet::default(),
             arena: UploadArena::default(),
@@ -336,6 +337,7 @@ fn resolve_snapshots(
                 .cmd_copy_buffer(prelude, carried.from, carried.to, &[region])
         };
     }
+    let has_on_device_snapshots = !on_device.is_empty();
     for snapshot in on_device {
         // SAFETY: as above.
         let source = unsafe { object::body_ref::<Buffer>(snapshot.source) };
@@ -350,15 +352,28 @@ fn resolve_snapshots(
                 .cmd_copy_buffer(prelude, from, snapshot.buffer, &[region])
         };
     }
+    let (dst_stage, dst_access) = if has_on_device_snapshots {
+        (
+            vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+            vk::AccessFlags::MEMORY_READ
+                | vk::AccessFlags::MEMORY_WRITE
+                | vk::AccessFlags::HOST_WRITE,
+        )
+    } else {
+        (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        )
+    };
     let memory = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(dst_access);
     // SAFETY: recording into the prelude.
     let ended = unsafe {
         gpu.device.cmd_pipeline_barrier(
             prelude,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::TRANSFER,
+            dst_stage,
             vk::DependencyFlags::empty(),
             &[memory],
             &[],
@@ -417,9 +432,12 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
     command.encoder = None;
     let gpu = command.gpu;
     // Later submissions, and the presentation of what this one drew, see
-    // everything it wrote.
+    // everything it wrote. Only command buffers that wrote host-visible or
+    // reusable mapped buffers need the trailing `ALL_COMMANDS -> HOST` flush.
     command.flush_hazards();
-    command.make_writes_host_visible();
+    if command.writes_host_visible {
+        command.make_writes_host_visible();
+    }
     if command.timestamps != vk::QueryPool::null() {
         // SAFETY: recording into this command buffer, which has not ended.
         unsafe {
@@ -695,7 +713,9 @@ fn split(
     // Work on another queue waiting for the signal, or the CPU waiting on a
     // shared event, reads what came before.
     command.flush_hazards();
-    command.make_writes_host_visible();
+    if std::mem::take(&mut command.writes_host_visible) {
+        command.make_writes_host_visible();
+    }
     let allocate = vk::CommandBufferAllocateInfo::default()
         .command_pool(command.pool)
         .level(vk::CommandBufferLevel::PRIMARY)

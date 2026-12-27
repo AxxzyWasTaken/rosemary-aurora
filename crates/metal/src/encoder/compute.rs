@@ -77,6 +77,7 @@ fn dispatch(encoder: &mut Encoder, groups: MtlSize, per_group: MtlSize, threads:
     gpu::milestone("compute dispatch");
     stats::count(Counter::Dispatches);
     let command = encoder.command();
+    command.writes_host_visible = true;
     // SAFETY: recording into this command buffer.
     let label = state.profile_label.as_ref().map(|label| {
         format!(
@@ -114,17 +115,20 @@ pub(super) unsafe extern "C" fn memory_barrier(receiver: Id, _sel: Sel) {
 impl Encoder {
     /// Order the next dispatch after the ones before it, where it must wait
     /// for them. The barrier is recorded only once another dispatch follows,
-    /// so the encoder's last one is ordered by the full barrier at
-    /// `endEncoding` alone. A compute encoder records nothing but dispatches,
-    /// so only compute work waits.
+    /// so the encoder's last one is ordered by the barrier at `endEncoding`
+    /// alone. Using exact compute shader accesses (`SHADER_WRITE` ->
+    /// `SHADER_READ | SHADER_WRITE | UNIFORM_READ`) rather than `MEMORY_*`
+    /// allows tile/AGX3 drivers such as Borealis to use fast weak compute
+    /// stream ordering instead of full device cache flushes.
     fn order_dispatches(&self) {
         if self.ordered.get() != Ordered::DispatchesOwed {
             return;
         }
         let command = self.command();
+        let (src_access, dst_access) = compute_dispatch_barrier_access();
         let memory = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access);
         // SAFETY: recording into this command buffer, outside a render pass.
         unsafe {
             command.gpu.device.cmd_pipeline_barrier(
@@ -140,4 +144,13 @@ impl Encoder {
         self.ordered.set(Ordered::Dispatches);
         count_barrier();
     }
+}
+
+pub(super) fn compute_dispatch_barrier_access() -> (vk::AccessFlags, vk::AccessFlags) {
+    (
+        vk::AccessFlags::SHADER_WRITE,
+        vk::AccessFlags::SHADER_READ
+            | vk::AccessFlags::SHADER_WRITE
+            | vk::AccessFlags::UNIFORM_READ,
+    )
 }

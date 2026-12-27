@@ -199,6 +199,7 @@ pub(super) fn resolve(encoder: &Encoder) {
     if segments.is_empty() {
         return;
     }
+    command.writes_host_visible = true;
     if let Err(reason) = record_resolve(command, target, segments) {
         gpu::trace(format!("visibility results are not written: {reason}"));
     }

@@ -43,10 +43,13 @@ pub(super) struct Hazards {
     written: Vec<Written>,
     /// Images that work read, which later work may write.
     read: Vec<vk::Image>,
+    /// Pipeline stages that read images in `read`, so WAR barriers narrow
+    /// `srcStageMask` instead of stalling `ALL_COMMANDS`.
+    read_stages: vk::PipelineStageFlags,
 }
 
 impl Hazards {
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.written.is_empty() && self.read.is_empty()
     }
 
@@ -84,10 +87,11 @@ impl Hazards {
         }
     }
 
-    fn note_read(&mut self, image: vk::Image) {
+    fn note_read(&mut self, image: vk::Image, stage: vk::PipelineStageFlags) {
         if !self.read.contains(&image) {
             self.read.push(image);
         }
+        self.read_stages |= stage;
     }
 
     /// Add what `other` touched.
@@ -96,13 +100,36 @@ impl Hazards {
             self.note_written(written.image, written.aspect, written.access);
         }
         for &image in &other.read {
-            self.note_read(image);
+            if !self.read.contains(&image) {
+                self.read.push(image);
+            }
+        }
+        self.read_stages |= other.read_stages;
+    }
+
+    /// Minimal `srcStageMask` covering every pending write and read in this
+    /// tracker, avoiding broad `ALL_COMMANDS` stalls on tile pipelines.
+    pub(super) fn src_stages(&self) -> vk::PipelineStageFlags {
+        let mut stages = self.read_stages;
+        for written in &self.written {
+            if written.access.intersects(ATTACHMENT_WRITES) {
+                stages |= ATTACHMENT_STAGES;
+            }
+            if written.access.contains(vk::AccessFlags::TRANSFER_WRITE) {
+                stages |= vk::PipelineStageFlags::TRANSFER;
+            }
+        }
+        if stages.is_empty() {
+            vk::PipelineStageFlags::ALL_COMMANDS
+        } else {
+            stages
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.written.clear();
         self.read.clear();
+        self.read_stages = vk::PipelineStageFlags::empty();
     }
 }
 
@@ -337,6 +364,25 @@ pub(super) fn count_barrier() {
     TEST_RECORDED_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// All GPU stages that can consume a tracked image (graphics, compute, transfer).
+const IMAGE_CONSUMER_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::ALL_GRAPHICS.as_raw()
+        | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags::TRANSFER.as_raw(),
+);
+
+/// All valid GPU image accesses across [`IMAGE_CONSUMER_STAGES`].
+const IMAGE_CONSUMER_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::SHADER_READ.as_raw()
+        | vk::AccessFlags::SHADER_WRITE.as_raw()
+        | vk::AccessFlags::COLOR_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags::TRANSFER_READ.as_raw()
+        | vk::AccessFlags::TRANSFER_WRITE.as_raw(),
+);
+
 impl CommandBuffer {
     /// Make every write recorded so far visible to the CPU once the batch it
     /// ends is done. A fence or semaphore wait alone does not; Metal's
@@ -380,24 +426,22 @@ impl CommandBuffer {
         count_barrier();
     }
 
-    /// Wait for all the work which ended since the last full barrier, and
-    /// make the images it wrote visible to everything after. Answers whether
-    /// a barrier was recorded.
+    /// Wait for the pending render-pass and blit work recorded since the last
+    /// flush, and make the images it wrote visible to subsequent GPU consumers.
+    /// Answers whether a barrier was recorded.
     pub(super) fn flush_hazards(&mut self) -> bool {
         if self.hazards.is_empty() {
             return false;
         }
-        let barriers = image_barriers(
-            &self.hazards.written,
-            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-        );
+        let src_stage = self.hazards.src_stages();
+        let barriers = image_barriers(&self.hazards.written, IMAGE_CONSUMER_ACCESS);
         // SAFETY: recording into this command buffer, outside a render pass;
         // every image lives in GENERAL.
         unsafe {
             self.gpu.device.cmd_pipeline_barrier(
                 self.command_buffer,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                src_stage,
+                IMAGE_CONSUMER_STAGES,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -588,7 +632,7 @@ impl Encoder {
             hazards.note_written(image, aspect, ATTACHMENT_WRITES);
         }
         for image in lazy.reads {
-            hazards.note_read(image);
+            hazards.note_read(image, vk::PipelineStageFlags::ALL_GRAPHICS);
         }
     }
 
@@ -622,10 +666,14 @@ impl Encoder {
                 self.copies
                     .note_written(image, aspect, vk::AccessFlags::TRANSFER_WRITE)
             }
-            None => self.writes_elsewhere = true,
+            None => {
+                self.writes_elsewhere = true;
+                self.command().writes_host_visible = true;
+            }
         }
         if let Some((image, _)) = source {
-            self.copies.note_read(image);
+            self.copies
+                .note_read(image, vk::PipelineStageFlags::TRANSFER);
         }
     }
 
@@ -668,5 +716,37 @@ mod tests {
             ..corner
         };
         assert!(!corner.overlaps(&depth), "another aspect");
+    }
+
+    #[test]
+    fn hazard_src_stages_narrow_to_exact_producers() {
+        use vk::Handle;
+        let img = vk::Image::from_raw(1);
+
+        let empty = Hazards::default();
+        assert_eq!(empty.src_stages(), vk::PipelineStageFlags::ALL_COMMANDS);
+
+        let mut render_only = Hazards::default();
+        render_only.note_written(img, vk::ImageAspectFlags::COLOR, ATTACHMENT_WRITES);
+        assert_eq!(render_only.src_stages(), ATTACHMENT_STAGES);
+
+        let mut blit_only = Hazards::default();
+        blit_only.note_written(img, vk::ImageAspectFlags::COLOR, vk::AccessFlags::TRANSFER_WRITE);
+        assert_eq!(blit_only.src_stages(), vk::PipelineStageFlags::TRANSFER);
+
+        let mut read_only = Hazards::default();
+        read_only.note_read(img, vk::PipelineStageFlags::ALL_GRAPHICS);
+        assert_eq!(read_only.src_stages(), vk::PipelineStageFlags::ALL_GRAPHICS);
+
+        let mut combined = Hazards::default();
+        combined.merge(&render_only);
+        combined.merge(&blit_only);
+        assert_eq!(
+            combined.src_stages(),
+            ATTACHMENT_STAGES | vk::PipelineStageFlags::TRANSFER
+        );
+        combined.clear();
+        assert!(combined.is_empty());
+        assert_eq!(combined.src_stages(), vk::PipelineStageFlags::ALL_COMMANDS);
     }
 }

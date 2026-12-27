@@ -30,10 +30,11 @@ const BACKLOG: usize = 256;
 /// Emptied op buffers kept for the next chunks.
 const SPARE_CHUNKS: usize = 64;
 
-/// How many times an idle recorder looks for more work before it sleeps. The
-/// guest's next chunk is usually microseconds away, and waking a sleeping
-/// thread costs the guest a system call.
-const IDLE_SPINS: u32 = 2000;
+/// How many times an idle recorder looks for more work mid-command-buffer
+/// before it sleeps. Kept short (and skipped after commit chunks) so
+/// back-to-back 512-op chunks avoid a futex wake without burning CPU power at
+/// frame boundaries.
+const IDLE_SPINS: u32 = 256;
 
 /// `ROSEMARY_METAL_RECORDER_THREAD`: whether encoders record on a thread of
 /// their own. On unless it is `0`, or the host has too few processors for the
@@ -341,12 +342,15 @@ impl Recorder {
         crate::enter_darwin_thread();
         IS_RECORDER.set(true);
         let mut done = 0;
+        let mut was_commit = false;
         loop {
-            for _ in 0..IDLE_SPINS {
-                if self.published.load(Ordering::Acquire) > done {
-                    break;
+            if !was_commit {
+                for _ in 0..IDLE_SPINS {
+                    if self.published.load(Ordering::Acquire) > done {
+                        break;
+                    }
+                    std::hint::spin_loop();
                 }
-                std::hint::spin_loop();
             }
             let mut state = self.lock();
             let mut chunk = loop {
@@ -358,6 +362,7 @@ impl Recorder {
                 state.sleeping = false;
             };
             drop(state);
+            was_commit = chunk.commit.is_some();
             stats::timed(Counter::RecorderMicros, || {
                 // The last reference to an object may go here, and run the
                 // guest's `dealloc`.

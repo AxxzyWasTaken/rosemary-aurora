@@ -132,20 +132,23 @@ impl Batch {
     }
 
     /// Everything recorded so far completes, with its writes visible, before
-    /// anything recorded after.
+    /// anything recorded after. Every deferred command in a batch is a
+    /// transfer (`cmd_copy_*`, `cmd_fill_buffer`, `cmd_clear_*_image`), so
+    /// narrowing the source scope to `TRANSFER` avoids stalling unrelated
+    /// graphics and compute stages.
     fn barrier(&mut self, gpu: &Gpu) {
         if !self.unordered {
             return;
         }
         let memory = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
         // SAFETY: the batch's command buffer is recording, and the batch lock
         // makes this the only thread recording into it.
         unsafe {
             gpu.device.cmd_pipeline_barrier(
                 self.command_buffer(),
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &[memory],

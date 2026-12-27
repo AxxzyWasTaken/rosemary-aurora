@@ -323,7 +323,11 @@ impl Encoder {
             );
             return false;
         };
-        let push_compatible = self.bound[bind_point_slot(bind_point)].layouts == layouts.sets;
+        let first_diff = prefix_compatible_sets(
+            &self.bound[bind_point_slot(bind_point)].layouts,
+            &layouts.sets,
+        );
+        let push_compatible = layouts.push_set.is_some_and(|index| index < first_diff);
         let Some(sets) = self.materialize_sets(&layouts.sets, &used, &stale, layouts.push_set)
         else {
             gpu::trace_once(
@@ -695,7 +699,8 @@ impl Encoder {
                 }
             }
             let (mut next_buffer, mut next_image, mut next_texel) = (0, 0, 0);
-            let mut writes = Vec::with_capacity(buffer_infos.len() + image_infos.len());
+            let mut writes =
+                InlineWrites::with_capacity(buffer_infos.len() + image_infos.len() + texel_views.len());
             for index in (0..SETS).filter(|index| fresh[*index]) {
                 for entry in &self.set_cache[index].entries {
                     let write = vk::WriteDescriptorSet::default()
@@ -725,7 +730,7 @@ impl Encoder {
             if !writes.is_empty() {
                 // SAFETY: every referenced info lives across the call, and the
                 // sets are fresh, so no recorded command refers to them yet.
-                unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
+                unsafe { gpu.device.update_descriptor_sets(writes.as_slice(), &[]) };
             }
             for index in (0..SETS).filter(|index| fresh[*index]) {
                 command.remember_set(layouts[index], &self.set_cache[index].entries, sets[index]);
@@ -804,7 +809,8 @@ impl Encoder {
             }
         }
         let (mut next_buffer, mut next_image, mut next_texel) = (0, 0, 0);
-        let mut writes = Vec::with_capacity(buffer_infos.len() + image_infos.len());
+        let mut writes =
+            InlineWrites::with_capacity(buffer_infos.len() + image_infos.len() + texel_views.len());
         for entry in changed {
             let write = vk::WriteDescriptorSet::default()
                 .dst_binding(entry.binding)
@@ -838,7 +844,7 @@ impl Encoder {
                 bind_point,
                 pipeline_layout,
                 index as u32,
-                &writes,
+                writes.as_slice(),
             )
         };
         stats::add(Counter::PushDescriptorWrites, writes.len() as u64);
@@ -862,14 +868,20 @@ impl Encoder {
     ) {
         let command = self.command();
         let gpu = command.gpu;
-        // Pipeline layouts built from the same set layouts are compatible, so
-        // a set already bound under an identical shape stays bound.
+        // Vulkan 14.2.2: Rosemary's pipeline layouts declare no push-constant
+        // ranges, so two layouts are compatibly defined for every set index
+        // strictly below `first_diff`, where their set layouts first diverge.
+        // Only sets at or above `first_diff` are invalidated.
         let bound = &mut self.bound[bind_point_slot(bind_point)];
-        let compatible = bound.layouts == *layouts;
-        if !compatible {
+        let first_diff = prefix_compatible_sets(&bound.layouts, layouts);
+        if first_diff < SETS {
             bound.layouts = *layouts;
-            bound.sets = [vk::DescriptorSet::null(); SETS];
-            bound.offsets.clear();
+            for slot in &mut bound.sets[first_diff..] {
+                *slot = vk::DescriptorSet::null();
+            }
+            if BUFFER_SET >= first_diff {
+                bound.offsets.clear();
+            }
         }
         for index in (0..SETS).filter(|index| used[*index]) {
             if sets[index] == vk::DescriptorSet::null() {
@@ -924,11 +936,12 @@ impl Encoder {
         };
     }
 
-    /// A full barrier: everything recorded before it completes, and its
-    /// writes are visible, before anything after it runs. It closes compute
-    /// encoders, which are not tracked by what they touch, and render passes
-    /// and blit encoders which wrote more than tracked images; see
-    /// [`hazards`](super::hazards) for those which did not.
+    /// Order everything this encoder wrote before subsequent GPU work.
+    ///
+    /// When `command.hazards` is empty, compute encoders narrow to
+    /// `COMPUTE_SHADER (SHADER_WRITE)` -> GPU consumer stages/accesses (keeping
+    /// Borealis AGX3 weak compute stream ordering active across consecutive
+    /// compute encoders), and blit encoders narrow to `TRANSFER (TRANSFER_WRITE)`.
     ///
     /// A second barrier with no work recorded since the first orders
     /// nothing more and is skipped.
@@ -937,15 +950,17 @@ impl Encoder {
             return;
         }
         let command = self.command();
+        let (src_stage, src_access, dst_stage, dst_access) =
+            encoder_barrier_scope(self.kind, !command.hazards.is_empty());
         let memory = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access);
         // SAFETY: recording into this command buffer.
         unsafe {
             command.gpu.device.cmd_pipeline_barrier(
                 command.command_buffer,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                src_stage,
+                dst_stage,
                 vk::DependencyFlags::empty(),
                 &[memory],
                 &[],
@@ -1022,6 +1037,9 @@ impl Encoder {
         // SAFETY: only a render pipeline state of this crate's is ever bound.
         let state = unsafe { object::body::<RenderPipeline>(self.render_pipeline) };
         self.writes_elsewhere |= state.writes_resources;
+        if state.writes_resources {
+            self.command().writes_host_visible = true;
+        }
         if !state.supports_base_instance(base_instance) {
             gpu::trace_once(
                 "a draw with a vertex step rate greater than one and a non-zero base instance is unsupported by this Vulkan device",
@@ -1075,5 +1093,215 @@ impl Encoder {
         gpu::milestone("draw");
         stats::count(Counter::Draws);
         Some((device, vk_command))
+    }
+}
+
+const INLINE_DESCRIPTOR_WRITES: usize = 32;
+
+/// Stack-backed descriptor write buffer that avoids per-draw heap allocations
+/// for the common `<= 32` descriptor case while spilling cleanly to `Vec` for
+/// larger updates.
+enum InlineWrites<'a> {
+    Stack([vk::WriteDescriptorSet<'a>; INLINE_DESCRIPTOR_WRITES], usize),
+    Heap(Vec<vk::WriteDescriptorSet<'a>>),
+}
+
+impl<'a> InlineWrites<'a> {
+    fn with_capacity(capacity: usize) -> Self {
+        if capacity <= INLINE_DESCRIPTOR_WRITES {
+            Self::Stack([vk::WriteDescriptorSet::default(); INLINE_DESCRIPTOR_WRITES], 0)
+        } else {
+            Self::Heap(Vec::with_capacity(capacity))
+        }
+    }
+
+    fn push(&mut self, write: vk::WriteDescriptorSet<'a>) {
+        match self {
+            Self::Stack(items, len) if *len < INLINE_DESCRIPTOR_WRITES => {
+                items[*len] = write;
+                *len += 1;
+            }
+            Self::Stack(items, len) => {
+                let mut vec = Vec::with_capacity(*len + 1);
+                vec.extend_from_slice(&items[..*len]);
+                vec.push(write);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(write),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Stack(_, len) => *len,
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn as_slice(&self) -> &[vk::WriteDescriptorSet<'a>] {
+        match self {
+            Self::Stack(items, len) => &items[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// First set index where `previous` and `next` diverge (or `SETS` when
+/// identical). Per Vulkan 14.2.2, because Rosemary pipeline layouts carry no
+/// push-constant ranges, every set strictly below this index remains
+/// compatibly bound/pushed across the layout switch.
+pub(super) fn prefix_compatible_sets(
+    previous: &[vk::DescriptorSetLayout; SETS],
+    next: &[vk::DescriptorSetLayout; SETS],
+) -> usize {
+    (0..SETS)
+        .position(|index| previous[index] != next[index])
+        .unwrap_or(SETS)
+}
+
+/// All GPU consumer stages (graphics, indirect draw, compute, transfer).
+/// Matches Borealis `hk_dependency_is_compute_stream_ssbo()`'s admitted stages
+/// so closing a compute encoder preserves AGX3 weak CDM stream ordering.
+const GPU_CONSUMER_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::DRAW_INDIRECT.as_raw()
+        | vk::PipelineStageFlags::ALL_GRAPHICS.as_raw()
+        | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags::TRANSFER.as_raw(),
+);
+
+/// All valid GPU consumer accesses across [`GPU_CONSUMER_STAGES`].
+const GPU_CONSUMER_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::INDIRECT_COMMAND_READ.as_raw()
+        | vk::AccessFlags::INDEX_READ.as_raw()
+        | vk::AccessFlags::VERTEX_ATTRIBUTE_READ.as_raw()
+        | vk::AccessFlags::UNIFORM_READ.as_raw()
+        | vk::AccessFlags::SHADER_READ.as_raw()
+        | vk::AccessFlags::SHADER_WRITE.as_raw()
+        | vk::AccessFlags::COLOR_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags::TRANSFER_READ.as_raw()
+        | vk::AccessFlags::TRANSFER_WRITE.as_raw(),
+);
+
+pub(super) fn encoder_barrier_scope(
+    kind: Kind,
+    has_pending_hazards: bool,
+) -> (
+    vk::PipelineStageFlags,
+    vk::AccessFlags,
+    vk::PipelineStageFlags,
+    vk::AccessFlags,
+) {
+    match (kind, has_pending_hazards) {
+        (Kind::Compute, false) => (
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_WRITE,
+            GPU_CONSUMER_STAGES,
+            GPU_CONSUMER_ACCESS,
+        ),
+        (Kind::Blit, false) => (
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            GPU_CONSUMER_STAGES,
+            GPU_CONSUMER_ACCESS,
+        ),
+        _ => (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_WRITE,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_compatible_sets_finds_first_diverging_set() {
+        use vk::Handle;
+        let a = vk::DescriptorSetLayout::from_raw(1);
+        let b = vk::DescriptorSetLayout::from_raw(2);
+        let c = vk::DescriptorSetLayout::from_raw(3);
+        let d = vk::DescriptorSetLayout::from_raw(4);
+        let e = vk::DescriptorSetLayout::from_raw(5);
+
+        assert_eq!(prefix_compatible_sets(&[a, b, c, d], &[a, b, c, d]), SETS);
+        assert_eq!(prefix_compatible_sets(&[a, b, c, d], &[a, e, c, d]), 1);
+        assert_eq!(prefix_compatible_sets(&[a, b, c, d], &[a, b, e, d]), 2);
+        assert_eq!(prefix_compatible_sets(&[a, b, c, d], &[a, b, c, e]), 3);
+        assert_eq!(prefix_compatible_sets(&[a, b, c, d], &[e, b, c, d]), 0);
+    }
+
+    #[test]
+    fn inline_writes_stays_on_stack_and_spills_cleanly_above_limit() {
+        let mut small = InlineWrites::with_capacity(4);
+        for binding in 0..4u32 {
+            small.push(vk::WriteDescriptorSet::default().dst_binding(binding));
+        }
+        assert!(matches!(small, InlineWrites::Stack(_, 4)));
+        assert_eq!(small.as_slice().len(), 4);
+        assert_eq!(small.as_slice()[3].dst_binding, 3);
+
+        // Exceeding INLINE_DESCRIPTOR_WRITES spills cleanly to Heap even if
+        // constructed with a smaller initial hint.
+        let mut spilled = InlineWrites::with_capacity(INLINE_DESCRIPTOR_WRITES);
+        for binding in 0..(INLINE_DESCRIPTOR_WRITES as u32 + 5) {
+            spilled.push(vk::WriteDescriptorSet::default().dst_binding(binding));
+        }
+        assert!(matches!(spilled, InlineWrites::Heap(_)));
+        assert_eq!(spilled.len(), INLINE_DESCRIPTOR_WRITES + 5);
+        assert_eq!(
+            spilled.as_slice()[INLINE_DESCRIPTOR_WRITES + 4].dst_binding,
+            INLINE_DESCRIPTOR_WRITES as u32 + 4
+        );
+    }
+
+    #[test]
+    fn compute_and_blit_barriers_avoid_all_commands_and_memory_wildcards() {
+        let (disp_src, disp_dst) = compute_dispatch_barrier_access();
+        assert_eq!(disp_src, vk::AccessFlags::SHADER_WRITE);
+        assert_eq!(
+            disp_dst,
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::UNIFORM_READ
+        );
+        assert!(!disp_src.intersects(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE));
+        assert!(!disp_dst.intersects(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE));
+
+        let (src_s, src_a, dst_s, dst_a) = encoder_barrier_scope(Kind::Compute, false);
+        assert_eq!(src_s, vk::PipelineStageFlags::COMPUTE_SHADER);
+        assert_eq!(src_a, vk::AccessFlags::SHADER_WRITE);
+        assert!(!dst_s.contains(vk::PipelineStageFlags::ALL_COMMANDS));
+        assert!(dst_s.contains(vk::PipelineStageFlags::COMPUTE_SHADER));
+        assert!(dst_s.contains(vk::PipelineStageFlags::ALL_GRAPHICS));
+        assert!(dst_s.contains(vk::PipelineStageFlags::DRAW_INDIRECT));
+        assert!(dst_s.contains(vk::PipelineStageFlags::TRANSFER));
+        assert!(!dst_a.intersects(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE));
+
+        let (src_s, src_a, _, _) = encoder_barrier_scope(Kind::Blit, false);
+        assert_eq!(src_s, vk::PipelineStageFlags::TRANSFER);
+        assert_eq!(src_a, vk::AccessFlags::TRANSFER_WRITE);
+
+        // Contrasting safety fallback: render encoders or pending hazards keep ALL_COMMANDS.
+        let (src_s, src_a, dst_s, dst_a) = encoder_barrier_scope(Kind::Render, false);
+        assert_eq!(src_s, vk::PipelineStageFlags::ALL_COMMANDS);
+        assert_eq!(src_a, vk::AccessFlags::MEMORY_WRITE);
+        assert_eq!(dst_s, vk::PipelineStageFlags::ALL_COMMANDS);
+        assert_eq!(
+            dst_a,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
+        );
+
+        let (src_s, _, _, _) = encoder_barrier_scope(Kind::Compute, true);
+        assert_eq!(src_s, vk::PipelineStageFlags::ALL_COMMANDS);
     }
 }

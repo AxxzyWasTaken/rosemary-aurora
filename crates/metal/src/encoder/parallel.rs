@@ -86,6 +86,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             descriptor_pools: Vec::new(),
             written_sets: Default::default(),
             hazards: Hazards::default(),
+            writes_host_visible: false,
             retained: Vec::new(),
             retained_set: AddressSet::default(),
             arena: UploadArena::default(),

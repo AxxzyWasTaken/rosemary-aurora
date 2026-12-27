@@ -299,6 +299,12 @@ pub(crate) struct CommandBuffer {
     /// What render passes since the last full barrier touched, which later
     /// work waits for only where it conflicts.
     hazards: Hazards,
+    /// Whether this command buffer recorded any write that can target a buffer
+    /// or other host-visible/reusable mapped memory (compute, storage-writing
+    /// draw, visibility resolve, capture, bridge staging, or buffer/placed
+    /// blit). Pure attachment rendering and image-to-image blits leave this
+    /// false and skip the trailing `ALL_COMMANDS -> HOST` cache flush.
+    writes_host_visible: bool,
 }
 
 pub(crate) struct Encoder {

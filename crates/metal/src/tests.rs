@@ -7360,3 +7360,189 @@ fn mid_pass_split_preserves_half_one_when_store_is_dont_care_without_dynamic_ren
         check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device);
     }
 }
+
+/// Pure-graphics command buffers skip the trailing `ALL_COMMANDS -> HOST`
+/// flush barrier at commit, while command buffers that write buffers (compute
+/// or blit-to-buffer) still emit it and deliver exact CPU-visible results.
+#[test]
+fn pure_graphics_command_buffer_skips_host_flush_while_buffer_writes_keep_it() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let target = fixture.target();
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        // Pure render command buffer: flush_hazards emits 1 barrier at commit,
+        // and make_writes_host_visible is skipped (no 2nd barrier).
+        let command = send(fixture.queue, "commandBuffer");
+        let pass = render_encoder(command, single_target_pass(target, LOAD_DONT_CARE, BLUE));
+        fixture.prepare(pass, red);
+        draw(pass, 3);
+        send_void(pass, "endEncoding");
+        let before_commit = recorded_barriers(command);
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let commit_barriers = recorded_barriers(command) - before_commit;
+        assert_eq!(
+            commit_barriers, 1,
+            "pure graphics commit should emit only flush_hazards (no ALL_COMMANDS -> HOST flush)"
+        );
+
+        // Blit-to-buffer readback sets writes_host_visible, emits the host
+        // flush at commit, and sees the rendered red pixels on the CPU.
+        let readback = new_buffer(device, std::ptr::null(), (HAZARD_SIZE * HAZARD_SIZE * 4) as usize, 0);
+        let command = send(fixture.queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_texture_to_buffer(blit, target, readback, HAZARD_SIZE);
+        send_void(blit, "endEncoding");
+        let before_commit = recorded_barriers(command);
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let commit_barriers = recorded_barriers(command) - before_commit;
+        assert!(
+            commit_barriers >= 1,
+            "blit-to-buffer commit must emit the host-visibility flush"
+        );
+        let contents = object::body::<resource::Buffer>(readback).inner.contents;
+        let pixels: Vec<[u8; 4]> = std::slice::from_raw_parts(
+            contents,
+            (HAZARD_SIZE * HAZARD_SIZE * 4) as usize,
+        )
+        .chunks(4)
+        .map(|px| px.try_into().expect("four bytes"))
+        .collect();
+        assert_all(&pixels, RED_PIXEL, "rendered pixels read back after pure-graphics commit");
+        objc::arc::release(readback);
+
+        // Compute dispatch also preserves host visibility and writes 42.
+        let kernel = kernel_from_source(device, TEST_KERNEL, "clear");
+        let out = new_buffer(device, std::ptr::null(), 16, 0);
+        let command = send(fixture.queue, "commandBuffer");
+        let compute = send(command, "computeCommandEncoder");
+        send_with_object(compute, "setComputePipelineState:", kernel);
+        set_buffer_at(compute, out, 0, 0);
+        dispatch(compute, 1);
+        send_void(compute, "endEncoding");
+        let before_commit = recorded_barriers(command);
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert!(
+            recorded_barriers(command) - before_commit >= 1,
+            "compute commit must emit the host-visibility flush"
+        );
+        let word = *(object::body::<resource::Buffer>(out).inner.contents as *const u32);
+        assert_eq!(word, 42);
+        objc::arc::release(out);
+    }
+}
+
+fn check_prefix_compatible_pipeline_switch_preserves_set_zero(device: Id) {
+    // Two pipelines sharing the exact same Set 0 buffer layout (vertex +
+    // fragment uniforms/buffers) while differing in Set 1 (1 texture vs 2
+    // textures), so `first_diff == 1` preserves Set 0 across the switch.
+    const SINGLE_TEX_SHADER: &str = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Uniforms { float4 row0; float4 row1; float4 row2; float4 row3; float4 scale; };
+        struct VOut { float4 pos [[position]]; float2 uv; };
+        vertex VOut resource_vertex(
+            const device float4* verts [[buffer(0)]],
+            constant Uniforms& u [[buffer(1)]],
+            const device float4* inst [[buffer(2)]],
+            uint vid [[vertex_id]],
+            uint iid [[instance_id]]
+        ) {
+            VOut o;
+            float4 p = verts[vid] + inst[iid] * 0.0;
+            o.pos = float4(dot(u.row0, p), dot(u.row1, p), dot(u.row2, p), dot(u.row3, p));
+            o.uv = float2(0.5, 0.5);
+            return o;
+        }
+        fragment float4 resource_fragment(
+            VOut in [[stage_in]],
+            constant float4& tint [[buffer(0)]],
+            texture2d<float> a [[texture(0)]],
+            sampler s [[sampler(0)]]
+        ) {
+            return a.sample(s, in.uv) * tint;
+        }
+    "#;
+    let fixture = SamplingDraw::new(device);
+    let single_tex_pipeline = resource_draw_pipeline_from(device, SINGLE_TEX_SHADER);
+    let red = fixture.filled(RED);
+    let blue = fixture.filled(BLUE);
+    let target = fixture.target();
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let pass = render_encoder(command, single_target_pass(target, LOAD_CLEAR, BLUE));
+        let (set_scissor, scissor_sel) =
+            method::<unsafe extern "C" fn(Id, Sel, encoder::ScissorRect)>(pass, "setScissorRect:");
+
+        // Draw 1: two-texture pipeline (left half = red).
+        fixture.prepare(pass, red);
+        set_scissor(
+            pass,
+            scissor_sel,
+            encoder::ScissorRect {
+                x: 0,
+                y: 0,
+                width: HAZARD_SIZE / 2,
+                height: HAZARD_SIZE,
+            },
+        );
+        draw(pass, 3);
+
+        // Draw 2: switch to one-texture pipeline with identical Set 0 layout
+        // (buffers untouched!), change Set 1 texture to blue (right half = blue).
+        send_with_object(pass, "setRenderPipelineState:", single_tex_pipeline);
+        let (set_texture, tex_sel) =
+            method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(pass, "setFragmentTexture:atIndex:");
+        set_texture(pass, tex_sel, blue, 0);
+        set_scissor(
+            pass,
+            scissor_sel,
+            encoder::ScissorRect {
+                x: HAZARD_SIZE / 2,
+                y: 0,
+                width: HAZARD_SIZE / 2,
+                height: HAZARD_SIZE,
+            },
+        );
+        draw(pass, 3);
+        send_void(pass, "endEncoding");
+
+        let pixels = fixture.read(command, &[target]);
+        let size = HAZARD_SIZE as usize;
+        for y in 0..size {
+            for x in 0..size {
+                let expected = if x < size / 2 { RED_PIXEL } else { BLUE_PIXEL };
+                assert_eq!(
+                    pixels[0][y * size + x],
+                    expected,
+                    "pixel ({x},{y}) after prefix-compatible pipeline switch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_compatible_pipeline_switch_preserves_set_zero_with_push_descriptors() {
+    isolate_metal_fixture!();
+    if let Some(device) = gpu_device() {
+        check_prefix_compatible_pipeline_switch_preserves_set_zero(device);
+    }
+}
+
+#[test]
+fn prefix_compatible_pipeline_switch_preserves_set_zero_without_push_descriptors() {
+    isolate_metal_fixture!();
+    gpu::TEST_WITHOUT_PUSH_DESCRIPTORS.store(true, Ordering::Release);
+    if let Some(device) = gpu_device() {
+        check_prefix_compatible_pipeline_switch_preserves_set_zero(device);
+    }
+}
