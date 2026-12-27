@@ -56,6 +56,10 @@ pub struct View {
     /// `-setBoundsOrigin:`: where the view's own coordinates start, which is
     /// how a clip view scrolls its document. The bounds' size is the frame's.
     bounds_origin: NSPoint,
+    /// The backing scale the view was last told it has, and the width that was
+    /// rounded to. Zero until it is in a window, for the main display's.
+    told_scale: f64,
+    told_scale_width: f64,
 }
 
 /// The bits of [`View::layer_backing`]: the view asked for a layer, and the
@@ -3388,29 +3392,57 @@ impl Drop for Retained {
     }
 }
 
+const BACKING_CHANGED: &str = "viewDidChangeBackingProperties";
+
 /// [`tell_tree`] for a hook that takes nothing.
 ///
 /// Retains `view` and a snapshot of its direct subviews across guest callbacks
 /// so removing a sibling, removing self, or replacing a content view during a
 /// hook cannot cause a use-after-free.
 fn tell_tree_bare(view: Id, selector: &str) {
+    tell_tree_where(view, selector, |_| true);
+}
+
+/// [`tell_tree_bare`] for the views of the tree `wanted` picks.
+fn tell_tree_where(view: Id, selector: &str, wanted: fn(Id) -> bool) {
     if !is_view(view) {
         return;
     }
     let _keep_view = Retained::new(view);
-    let sel = objc::sel::get(selector);
-    // SAFETY: `void (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
-        f(view, sel);
+    if wanted(view) {
+        tell_bare(view, selector);
     }
     let children: Vec<Retained> = subviews_of(view).into_iter().map(Retained::new).collect();
     for child in &children {
         // SAFETY: `child.0` is retained for the loop and was a live subview.
         if is_view(child.0) && unsafe { superview_of(child.0) } == view {
-            tell_tree_bare(child.0, selector);
+            tell_tree_where(child.0, selector, wanted);
         }
     }
+}
+
+/// Record the backing scale `view` has now, and say whether it is another than
+/// it was told before.
+fn note_backing_scale(view: Id) -> bool {
+    // SAFETY: a view of this crate's.
+    let window = unsafe { window_of(view) };
+    if window.is_null() {
+        return false;
+    }
+    let (scale, width) = crate::window::backing_scale_and_width(window);
+    let state = view_of(view);
+    let (told, told_width) = match state.told_scale > 0.0 {
+        true => (state.told_scale, state.told_scale_width),
+        false => crate::window::backing_scale_and_width(std::ptr::null_mut()),
+    };
+    (state.told_scale, state.told_scale_width) = (scale, width);
+    crate::window::backing_scale_differs(told, told_width, scale, width)
+}
+
+/// Tell the views of a tree which came into a window at another backing scale
+/// than they had, for a framebuffer sized before the move.
+pub(crate) fn tell_new_backing_scale(view: Id) {
+    tell_tree_where(view, BACKING_CHANGED, note_backing_scale);
 }
 
 fn tell(view: Id, selector: &str, argument: Id) {
@@ -3447,6 +3479,7 @@ pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
             sync_backing_layer_scales(view);
         }
         tell_tree_bare(view, "viewDidMoveToWindow");
+        tell_new_backing_scale(view);
     }
     // Reparenting also changes the presentation frame when the window is unchanged.
     // Retire Metal views from the old SDL window after the hierarchy is updated.
@@ -3482,7 +3515,10 @@ pub(crate) fn backing_properties_changed(view: Id) {
     }
     let _keep = Retained::new(view);
     sync_backing_layer_scales(view);
-    tell_tree_bare(view, "viewDidChangeBackingProperties");
+    tell_tree_where(view, BACKING_CHANGED, |view| {
+        note_backing_scale(view);
+        true
+    });
     // A callback may replace the window's content view and detach `view`.
     // SAFETY: `view` is retained above.
     if !unsafe { window_of(view) }.is_null() {
@@ -4745,27 +4781,29 @@ mod tests {
         assert_eq!(view_of(subview).frame, rect(0.0, 0.0, 100.0, 100.0));
     }
 
-    /// A view with no window scales by one, whatever it was asked - which is
-    /// the case a headless test and a program before `-setContentView:` are in.
+    /// A guest sizes its framebuffer in `-initWithFrame:`, before the view is
+    /// in a window, so a Retina display has to show already.
     #[test]
-    fn a_view_with_no_window_does_not_scale_its_backing() {
-        let rect = NSRect {
-            origin: NSPoint::default(),
-            size: NSSize {
-                width: 640.0,
-                height: 480.0,
-            },
+    fn a_view_with_no_window_converts_by_the_main_displays_scale() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let points = rect(1.0, 2.0, 1728.0, 1117.0);
+        let v = view(points);
+        // SAFETY: both conversions are `NSRect (id, SEL, NSRect)`.
+        let to = || unsafe {
+            convert_rect_to_backing(v, objc::sel::get("convertRectToBacking:"), points)
         };
-        let v = view(rect);
-        // SAFETY: `-convertRectToBacking:` is `NSRect (id, SEL, NSRect)`.
-        let backing =
-            unsafe { convert_rect_to_backing(v, objc::sel::get("convertRectToBacking:"), rect) };
-        assert_eq!(backing, rect);
-        let point = NSPoint { x: 12.0, y: 34.0 };
-        // SAFETY: `-convertPointToBacking:` is `NSPoint (id, SEL, NSPoint)`.
-        let backing =
-            unsafe { convert_point_to_backing(v, objc::sel::get("convertPointToBacking:"), point) };
-        assert_eq!(backing, point);
+        assert_eq!(to(), points);
+
+        *crate::screen::tests::MAIN_WINDOW_SCALE.lock().unwrap() = Some(2.0);
+        let pixels = rect(2.0, 4.0, 3456.0, 2234.0);
+        assert_eq!(to(), pixels);
+        // SAFETY: as above.
+        let back = unsafe {
+            convert_rect_from_backing(v, objc::sel::get("convertRectFromBacking:"), pixels)
+        };
+        assert_eq!(back, points);
     }
 
     /// A subview knows its superview, and the superview lists it.
@@ -8842,6 +8880,84 @@ mod native_partial_draw_regression {
         assert_eq!(SELF_REMOVER_CALLS.load(Ordering::Relaxed), self_before + 1);
         assert_eq!(REMOVED_SIBLING_CALLS.load(Ordering::Relaxed), victim_before);
 
+        objc::arc::release(window);
+    }
+
+    /// A view outside every window converts by the main display's scale. The
+    /// window it moves into may be at another from the start, so that no change
+    /// of density ever says so.
+    #[test]
+    fn a_view_moving_into_a_window_at_another_scale_is_told_so_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn count(_receiver: Id, _sel: Sel) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        crate::bootstrap();
+        let class = objc::class::allocate_pair(
+            objc::class::lookup(c"NSView"),
+            c"RosemaryMovedScaleView",
+            0,
+        )
+        .unwrap();
+        assert!(class.add_method(
+            objc::sel::get("viewDidChangeBackingProperties"),
+            count as objc::class::Imp,
+            c"v16@0:8",
+        ));
+        objc::class::register_pair(class);
+
+        let view = || {
+            // SAFETY: a fresh view of this crate's.
+            unsafe {
+                init_with_frame(
+                    objc::object::create_instance(class, 0),
+                    objc::sel::get("initWithFrame:"),
+                    rect(0., 0., 80., 80.),
+                )
+            }
+        };
+        let told_moving_in = |main_scale| {
+            *crate::screen::tests::MAIN_WINDOW_SCALE.lock().unwrap() = Some(main_scale);
+            let window =
+                objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+            // SAFETY: a fresh window of this crate's.
+            assert!(unsafe {
+                crate::window::init_with_content_rect_for_tests(window, rect(0., 0., 80., 80.))
+            });
+            let (content, late) = (view(), view());
+            let before = CALLS.load(Ordering::Relaxed);
+            send_object(window, "setContentView:", content);
+            let first = CALLS.load(Ordering::Relaxed);
+            send_object(content, "addSubview:", late);
+            let second = CALLS.load(Ordering::Relaxed);
+            objc::arc::release(late);
+            objc::arc::release(content);
+            objc::arc::release(window);
+            (first - before, second - first)
+        };
+        assert_eq!(told_moving_in(2.0), (1, 1));
+        assert_eq!(told_moving_in(1.0), (0, 0));
+
+        // What a view was told lasts while it is out of every window.
+        let told = view();
+        view_of(told).told_scale = 2.0;
+        view_of(told).told_scale_width = 80.0;
+        *crate::screen::tests::MAIN_WINDOW_SCALE.lock().unwrap() = Some(1.0);
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        // SAFETY: a fresh window of this crate's.
+        assert!(unsafe {
+            crate::window::init_with_content_rect_for_tests(window, rect(0., 0., 80., 80.))
+        });
+        let before = CALLS.load(Ordering::Relaxed);
+        send_object(window, "setContentView:", told);
+        assert_eq!(CALLS.load(Ordering::Relaxed) - before, 1);
+        objc::arc::release(told);
         objc::arc::release(window);
     }
 }

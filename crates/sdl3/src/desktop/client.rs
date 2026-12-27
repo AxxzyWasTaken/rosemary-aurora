@@ -594,6 +594,12 @@ pub(crate) fn window_pixel_density(window: Window) -> Option<f32> {
     client.carrier(window).map(|_| client.density)
 }
 
+/// The density every window on the desktop has, or `None` for a process which
+/// has not joined one: the desktop's own window has its display's.
+pub(crate) fn pixel_density() -> Option<f32> {
+    UP.load(Ordering::Acquire).then(|| client().density)
+}
+
 /// The window a popup hangs off, or null; `None` for a window not here.
 pub(crate) fn window_parent(window: Window) -> Option<Window> {
     let parent = state_of(window)?.parent;

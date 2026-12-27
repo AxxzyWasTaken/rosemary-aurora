@@ -905,6 +905,7 @@ fn install_frame_view(receiver: Id) {
     }
     // SAFETY: a view of this crate's, now this window's root.
     unsafe { crate::view::set_window(frame_view, receiver) };
+    crate::view::tell_new_backing_scale(frame_view);
 }
 
 /// `+[NSWindow frameViewClassForStyleMask:]`.
@@ -3371,21 +3372,28 @@ unsafe extern "C" fn user_space_scale_factor(receiver: Id, sel: Sel) -> f64 {
     unsafe { backing_scale_factor(receiver, sel) }
 }
 
+/// The backing scale of an SDL window, or with none the scale it would have on
+/// the main display. A guest sizes a framebuffer in `-initWithFrame:`, before
+/// its view is in a window, and may not ask again.
+///
+/// FIXME (ACCURACY): AppKit does not document the scale a view outside every
+/// window converts by.
 pub(crate) fn backing_scale_of_sdl(sdl: sdl3::Window) -> f64 {
     if sdl.is_null() {
-        return 1.0;
+        return crate::screen::main_window_scale();
     }
     sdl3::video::window_pixel_density(sdl) as f64
 }
 
 fn backing_width_of_sdl(sdl: sdl3::Window) -> f64 {
     if sdl.is_null() {
-        return 0.0;
+        // A display's own scale is not rounded to any width.
+        return f64::INFINITY;
     }
     sdl3::video::window_size(sdl).map_or(0.0, |(width, _)| f64::from(width.max(0)))
 }
 
-fn backing_scale_differs(prev: f64, prev_w: f64, cur: f64, cur_w: f64) -> bool {
+pub(crate) fn backing_scale_differs(prev: f64, prev_w: f64, cur: f64, cur_w: f64) -> bool {
     // SDL_GetWindowPixelDensity returns `(float)pixel_w / logical_w` where
     // `pixel_w = lround(logical_w * scale)`, so width steps at a constant
     // fractional scale vary the ratio by up to half a pixel over each width.
@@ -3416,6 +3424,14 @@ pub(crate) fn backing_scale_changed(object: Id) -> bool {
         return true;
     }
     false
+}
+
+/// The scale a view in `window`, or in none, converts by, and the width that
+/// scale is rounded to.
+pub(crate) fn backing_scale_and_width(window: Id) -> (f64, f64) {
+    // SAFETY: null or a live object this runtime allocated.
+    let sdl = unsafe { sdl_window(window) };
+    (backing_scale_of_sdl(sdl), backing_width_of_sdl(sdl))
 }
 
 #[cfg(test)]

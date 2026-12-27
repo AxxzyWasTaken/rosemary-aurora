@@ -197,6 +197,17 @@ fn display_backing_scale(display: u32) -> CGFloat {
     backing_scale_from_mode(is_wayland, mode_density, content_scale)
 }
 
+/// The backing scale a window has on the main screen.
+pub(crate) fn main_window_scale() -> CGFloat {
+    #[cfg(test)]
+    if let Some(scale) = *tests::MAIN_WINDOW_SCALE.lock().unwrap() {
+        return scale;
+    }
+    sdl3::video::displays().first().map_or(1.0, |display| {
+        sdl3::video::display_pixel_density(*display).into()
+    })
+}
+
 unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
     display_backing_scale(display_of(receiver))
 }
@@ -1326,8 +1337,13 @@ pub(crate) fn install() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Stands in for a main display of another density, which SDL's dummy
+    /// driver cannot make. Set only in an isolated test.
+    pub(crate) static MAIN_WINDOW_SCALE: std::sync::Mutex<Option<CGFloat>> =
+        std::sync::Mutex::new(None);
 
     #[test]
     fn backing_scale_uses_mode_density_on_wayland_and_content_scale_elsewhere() {

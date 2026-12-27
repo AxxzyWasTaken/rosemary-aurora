@@ -5070,6 +5070,17 @@ pub mod video {
         }
     }
 
+    /// The [`window_pixel_density`] a window has once it is on `display`.
+    ///
+    /// Not [`display_content_scale`], which is a preference about sizes: on X11
+    /// it can be two where every window's density is one.
+    pub fn display_pixel_density(display: u32) -> f32 {
+        crate::desktop::pixel_density()
+            .or_else(|| desktop_mode(display).map(|mode| mode.pixel_density))
+            .filter(|density| density.is_finite() && *density > 0.0)
+            .unwrap_or(1.0)
+    }
+
     fn refresh_rate_override() -> Option<f32> {
         static RATE: LazyLock<Option<f32>> = LazyLock::new(|| {
             let value = std::env::var("ROSEMARY_SCREEN_REFRESH_RATE").ok()?;
