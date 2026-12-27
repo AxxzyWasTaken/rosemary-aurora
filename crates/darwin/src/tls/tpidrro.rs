@@ -47,6 +47,7 @@ enum Unavailable {
     NoDevice(io::Error),
     Version(u32),
     Kpti,
+    InUse,
     Lost(&'static str),
 }
 
@@ -67,6 +68,10 @@ impl fmt::Display for Unavailable {
             Unavailable::Kpti => write!(
                 f,
                 "this kernel uses KPTI, whose trampoline clears TPIDRRO_EL0 on every exception"
+            ),
+            Unavailable::InUse => write!(
+                f,
+                "TPIDRRO_EL0 is already owned by another kernel feature (such as PR_GET_TPIDRRO_CPU)"
             ),
             Unavailable::Lost(when) => write!(
                 f,
@@ -139,7 +144,11 @@ fn probe() -> Result<File, Unavailable> {
     }
 
     if ioctl_set(fd, SENTINEL) != 0 {
-        return Err(Unavailable::NoDevice(io::Error::last_os_error()));
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EBUSY) {
+            return Err(Unavailable::InUse);
+        }
+        return Err(Unavailable::NoDevice(err));
     }
     let kept = keeps(SENTINEL);
     ioctl_set(fd, 0);
