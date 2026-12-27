@@ -259,6 +259,36 @@ pub(super) fn resolves(metal: u64) -> bool {
     )
 }
 
+const TBDR_RESOLVE_DISCARD_ENV: &str = "ROSEMARY_METAL_TBDR_RESOLVE_DISCARD";
+
+fn parse_tbdr_resolve_discard(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
+}
+
+fn tbdr_resolve_discard_enabled() -> bool {
+    #[static_init::dynamic]
+    static ENABLED: bool =
+        parse_tbdr_resolve_discard(std::env::var(TBDR_RESOLVE_DISCARD_ENV).ok().as_deref());
+    *ENABLED
+}
+
+/// Whether shaders may read or write this texture outside render-pass
+/// attachment traffic.
+///
+/// `select_image_usage` marks both `MTLTextureUsageShaderRead` and
+/// `MTLTextureUsageUnknown` (0) with `SAMPLED`, so returning `false` guarantees
+/// the guest explicitly opted out of shader sampling/storage (e.g. a pure
+/// `MTLTextureUsageRenderTarget` MSAA attachment).
+fn is_shader_accessible(texture: &Texture) -> bool {
+    texture
+        .image
+        .usage
+        .intersects(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE)
+}
+
 /// Map an attachment to Vulkan `VkAttachmentStoreOp`.
 ///
 /// Rosemary advertises `MTLGPUFamilyMac2` (not `MTLGPUFamilyApple*`), so
@@ -266,14 +296,41 @@ pub(super) fn resolves(metal: u64) -> bool {
 /// attachments written with `MTLStoreActionDontCare` or
 /// `MTLStoreActionMultisampleResolve` remain valid in memory for later passes
 /// (for example depth sampled by SSAO/UI or 4x MSAA colour reloaded by a
-/// transparent pass). Only `MTLStorageModeMemoryless` attachments may discard
-/// (`DONT_CARE`); every non-memoryless attachment preserves `STORE`.
-pub(super) fn store_op(memoryless: bool) -> vk::AttachmentStoreOp {
+/// transparent pass). By default, only `MTLStorageModeMemoryless` attachments
+/// discard (`DONT_CARE`); every non-memoryless attachment preserves `STORE`.
+///
+/// When `ROSEMARY_METAL_TBDR_RESOLVE_DISCARD=1` is opted in on a TBDR device
+/// with dynamic rendering and `STORE_OP_NONE`, continuation (`MTLLoadActionLoad`)
+/// passes on non-shader-accessible attachments may also discard dead tile
+/// writebacks:
+/// - a multisampled attachment with a Vulkan subpass resolve and
+///   `MTLStoreActionMultisampleResolve` (not `StoreAndMultisampleResolve`),
+///   while undrawn intermediate resolve passes still upgrade to
+///   `VK_ATTACHMENT_STORE_OP_NONE` in `RenderingAttachment::info` so later
+///   transparent passes keep their MSAA samples;
+/// - a depth/stencil attachment with `MTLStoreActionDontCare`, while `CLEAR`
+///   passes and shader-readable depth (e.g. SSAO) still keep `STORE`.
+pub(super) fn store_op(
+    memoryless: bool,
+    tbdr_resolve_discard: bool,
+    metal_load: u64,
+    metal_store: u64,
+    msaa_resolve: bool,
+    shader_accessible: bool,
+    is_depth_stencil: bool,
+) -> vk::AttachmentStoreOp {
     if memoryless {
-        vk::AttachmentStoreOp::DONT_CARE
-    } else {
-        vk::AttachmentStoreOp::STORE
+        return vk::AttachmentStoreOp::DONT_CARE;
     }
+    if tbdr_resolve_discard && !shader_accessible && metal_load == MTL_LOAD_ACTION_LOAD {
+        if msaa_resolve && metal_store == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE {
+            return vk::AttachmentStoreOp::DONT_CARE;
+        }
+        if is_depth_stencil && metal_store == MTL_STORE_ACTION_DONT_CARE {
+            return vk::AttachmentStoreOp::DONT_CARE;
+        }
+    }
+    vk::AttachmentStoreOp::STORE
 }
 
 fn is_memoryless_texture(texture: &Texture) -> bool {
@@ -745,6 +802,8 @@ fn gather_attachments(
     // The targets only matter to `ROSEMARY_PASS_OUT`, and naming each one
     // formats a string.
     let capturing = crate::capture::enabled();
+    let tbdr_resolve_discard =
+        gpu.is_tbdr && gpu.dynamic_rendering && gpu.store_op_none && tbdr_resolve_discard_enabled();
 
     let last_color = descriptor
         .colors
@@ -783,7 +842,15 @@ fn gather_attachments(
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let color_store = store_op(memoryless);
+        let color_store = store_op(
+            memoryless,
+            tbdr_resolve_discard,
+            color.load_action,
+            color.store_action,
+            subpass_resolve.is_some(),
+            is_shader_accessible(texture),
+            false,
+        );
         key.colors.push((
             format,
             load_op(color.load_action, color.store_action, memoryless),
@@ -953,12 +1020,28 @@ fn gather_attachments(
         let image = unsafe { object::body_ref::<Texture>(combined) }.image.image;
         let depth_memoryless = is_memoryless_texture(depth);
         let stencil_memoryless = is_memoryless_texture(stencil);
-        let depth_bridge_store = store_op(depth_memoryless) == vk::AttachmentStoreOp::STORE
+        let depth_bridge_store = store_op(
+            depth_memoryless,
+            tbdr_resolve_discard,
+            descriptor.depth.load_action,
+            descriptor.depth.store_action,
+            false,
+            is_shader_accessible(depth),
+            true,
+        ) == vk::AttachmentStoreOp::STORE
             && depth
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_DST);
-        let stencil_bridge_store = store_op(stencil_memoryless) == vk::AttachmentStoreOp::STORE
+        let stencil_bridge_store = store_op(
+            stencil_memoryless,
+            tbdr_resolve_discard,
+            descriptor.stencil.load_action,
+            descriptor.stencil.store_action,
+            false,
+            is_shader_accessible(stencil),
+            true,
+        ) == vk::AttachmentStoreOp::STORE
             && stencil
                 .image
                 .usage
@@ -1046,7 +1129,19 @@ fn gather_attachments(
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let depth_store = store_op(depth_memoryless);
+        let depth_msaa_resolve = multisampled
+            && resolve
+                .as_ref()
+                .is_some_and(|target| !target.resolve.depth_mode.is_empty());
+        let depth_store = store_op(
+            depth_memoryless,
+            tbdr_resolve_discard,
+            attachment.load_action,
+            attachment.store_action,
+            depth_msaa_resolve,
+            is_shader_accessible(texture),
+            true,
+        );
         key.depth = Some((
             pass_texture.image.format,
             load_op(
@@ -1279,7 +1374,16 @@ fn gather_attachments(
                 .image
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let stencil_store = store_op(stencil_memoryless);
+        let stencil_msaa_resolve = stencil_resolve_view.is_some();
+        let stencil_store = store_op(
+            stencil_memoryless,
+            tbdr_resolve_discard,
+            attachment.load_action,
+            attachment.store_action,
+            stencil_msaa_resolve,
+            is_shader_accessible(texture),
+            true,
+        );
         key.stencil = Some((
             pass_texture.image.format,
             load_op(
@@ -2088,9 +2192,176 @@ mod tests {
     }
 
     #[test]
-    fn store_op_discards_only_memoryless_attachments() {
-        assert_eq!(store_op(false), vk::AttachmentStoreOp::STORE);
-        assert_eq!(store_op(true), vk::AttachmentStoreOp::DONT_CARE);
+    fn parse_tbdr_resolve_discard_env_accepts_one_and_true() {
+        assert!(!parse_tbdr_resolve_discard(None));
+        assert!(!parse_tbdr_resolve_discard(Some("")));
+        assert!(!parse_tbdr_resolve_discard(Some("0")));
+        assert!(!parse_tbdr_resolve_discard(Some("false")));
+        assert!(parse_tbdr_resolve_discard(Some("1")));
+        assert!(parse_tbdr_resolve_discard(Some(" 1 ")));
+        assert!(parse_tbdr_resolve_discard(Some("true")));
+        assert!(parse_tbdr_resolve_discard(Some("TRUE")));
+    }
+
+    #[test]
+    fn store_op_discards_only_memoryless_attachments_by_default() {
+        assert_eq!(
+            store_op(
+                false,
+                false,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                true,
+                false,
+                false,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
+        assert_eq!(
+            store_op(
+                false,
+                false,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_DONT_CARE,
+                false,
+                false,
+                true,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
+        assert_eq!(
+            store_op(
+                true,
+                false,
+                MTL_LOAD_ACTION_CLEAR,
+                MTL_STORE_ACTION_DONT_CARE,
+                false,
+                false,
+                false,
+            ),
+            vk::AttachmentStoreOp::DONT_CARE
+        );
+    }
+
+    #[test]
+    fn store_op_tbdr_resolve_discard_drops_only_dead_continuation_stores() {
+        // LOAD + MultisampleResolve on non-sampled MSAA colour -> DONT_CARE.
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                true,
+                false,
+                false,
+            ),
+            vk::AttachmentStoreOp::DONT_CARE
+        );
+        // CLEAR + MultisampleResolve stays STORE (opaque pass may be reloaded).
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_CLEAR,
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                true,
+                false,
+                false,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
+        // StoreAndMultisampleResolve always stays STORE.
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE,
+                true,
+                false,
+                false,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
+        // Shader-accessible MSAA colour stays STORE.
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                true,
+                true,
+                false,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
+        // Missing/1x resolve (msaa_resolve=false) stays STORE.
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                false,
+                false,
+                false,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
+        // 1x colour DontCare stays STORE.
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_DONT_CARE,
+                false,
+                false,
+                false,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
+        // Continuation depth/stencil with DontCare and no shader access -> DONT_CARE.
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_DONT_CARE,
+                false,
+                false,
+                true,
+            ),
+            vk::AttachmentStoreOp::DONT_CARE
+        );
+        // Initial CLEAR depth with DontCare stays STORE (opaque depth for transparent/UI).
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_CLEAR,
+                MTL_STORE_ACTION_DONT_CARE,
+                false,
+                false,
+                true,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
+        // Shader-readable depth (e.g. SSAO) always stays STORE.
+        assert_eq!(
+            store_op(
+                false,
+                true,
+                MTL_LOAD_ACTION_LOAD,
+                MTL_STORE_ACTION_DONT_CARE,
+                false,
+                true,
+                true,
+            ),
+            vk::AttachmentStoreOp::STORE
+        );
     }
 
     #[test]
