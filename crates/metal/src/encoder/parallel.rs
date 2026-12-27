@@ -135,6 +135,9 @@ pub(super) fn close_secondary(command: &mut CommandBuffer) {
     }
     command
         .occlusion
+        .begin_waiting(command.gpu, command.command_buffer);
+    command
+        .occlusion
         .end(&command.gpu.device, command.command_buffer);
     // SAFETY: recording began when the sub-encoder was made.
     if let Err(error) = unsafe {

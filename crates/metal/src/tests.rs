@@ -8,12 +8,15 @@ static GPU_TEST_SUBPROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 macro_rules! isolate_metal_fixture {
     () => {
+        isolate_metal_fixture!(&[])
+    };
+    ($vars:expr) => {
         let here = {
             // A child that fails poisons this; the next must still run.
             let _serial = GPU_TEST_SUBPROCESS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            sdl3::isolated::run_here()
+            sdl3::isolated::run_here_with_env($vars)
         };
         if !here {
             return;
@@ -3111,6 +3114,17 @@ fn resource_draw_pipeline(device: Id) -> Id {
 }
 
 fn resource_draw_pipeline_from(device: Id, source: &str) -> Id {
+    resource_draw_pipeline_for(device, source, 0, 1)
+}
+
+/// The pipeline for a target with a depth attachment of `depth_format`, or
+/// none for zero, and `sample_count` samples.
+fn resource_draw_pipeline_for(
+    device: Id,
+    source: &str,
+    depth_format: u64,
+    sample_count: u64,
+) -> Id {
     const FLOAT4: u64 = 31; // MTLVertexFormatFloat4
     let library = source_library(device, source);
     assert!(!library.is_null(), "the benchmark shaders must translate");
@@ -3152,9 +3166,9 @@ fn resource_draw_pipeline_from(device: Id, source: &str) -> Id {
                 fragment_function: fragment,
                 vertex_descriptor,
                 colors: [pipeline::ColorAttachment::fresh(); pipeline::COLOR_ATTACHMENTS],
-                depth_format: 0,
+                depth_format,
                 stencil_format: 0,
-                sample_count: 1,
+                sample_count,
                 alpha_to_coverage: false,
                 alpha_to_one: false,
                 rasterization: true,
@@ -3349,7 +3363,6 @@ fn encoder_barrier_device_cost() {
     const UINT16: u64 = 0; // MTLIndexTypeUInt16
     const TRIANGLES: u64 = 3; // MTLPrimitiveTypeTriangle
     const LOAD: u64 = 1; // MTLLoadActionLoad
-    const STORE: u64 = 1; // MTLStoreActionStore
     let gpu = gpu_of(device).expect("a Vulkan device");
     let state = resource_draw_pipeline(device);
     // SAFETY: objects this test made, sent the selectors they implement.
@@ -3478,7 +3491,6 @@ struct ClearColor([f64; 4]);
 ///
 /// `target` must be a texture of this crate's.
 unsafe fn single_target_pass(target: Id, load: u64, clear: [f64; 4]) -> Id {
-    const STORE: u64 = 1;
     // SAFETY: objects this function makes, sent the selectors they implement.
     unsafe {
         let pass = object::make(
@@ -3722,6 +3734,7 @@ fragment float4 mark(float4 position [[position]], device uint* out [[buffer(0)]
 /// The side of the targets the hazard tests draw into.
 const HAZARD_SIZE: u64 = 4;
 const LOAD_CLEAR: u64 = 2; // MTLLoadActionClear
+const STORE: u64 = 1; // MTLStoreActionStore
 const LOAD_LOAD: u64 = 1; // MTLLoadActionLoad
 const LOAD_DONT_CARE: u64 = 0; // MTLLoadActionDontCare
 /// Blue and red as `-setClearColor:` takes them, and as BGRA8 bytes.
@@ -4380,6 +4393,7 @@ fn check_fill_and_depth_clip_modes(device: Id) {
 const MTL_PIXEL_FORMAT_DEPTH32_FLOAT: u64 = 252;
 const MTL_PIXEL_FORMAT_STENCIL8: u64 = 253;
 const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
+const MTL_COMPARE_FUNCTION_LESS: u64 = 1;
 const MTL_COMPARE_FUNCTION_LESS_EQUAL: u64 = 3;
 const MTL_LOAD_ACTION_CLEAR: u64 = 2;
 const MTL_STORE_ACTION_STORE: u64 = 1;
@@ -4914,6 +4928,158 @@ fn visibility_results_add_each_offsets_runs_in_a_pass() {
     assert_eq!(result_at(results, 0), 2 * COVERING_SIZE * COVERING_SIZE);
     assert_ne!(result_at(results, 1), 0);
     assert_eq!(result_at(results, 2), UNTOUCHED);
+}
+
+/// A run ended before anything is drawn counts zero and leaves the draw after
+/// it uncounted, and a run the pass ends in with nothing drawn counts zero.
+#[test]
+fn visibility_runs_nothing_is_drawn_in_count_zero() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    const UNTOUCHED: u64 = 7;
+    let results = results_buffer(device, 3, UNTOUCHED);
+    let pass = fixture.pass(results);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+        draw(render, 3);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    assert_eq!(
+        [0, 1, 2].map(|index| result_at(results, index)),
+        [0, 0, UNTOUCHED]
+    );
+}
+
+/// An engine may give every pass its results buffer and count in few of them.
+/// The others write nothing but their attachments, so they neither wait for
+/// each other nor make the command buffer flush to the host.
+#[test]
+fn a_visibility_buffer_nothing_counts_into_orders_nothing() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let results = results_buffer(device, 1, 0);
+    let targets = [fixture.target(), fixture.target()];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let before = recorded_barriers(command);
+        for target in targets {
+            let pass = single_target_pass(target, LOAD_CLEAR, BLUE);
+            send_with_object(pass, "setVisibilityResultBuffer:", results);
+            let render = render_encoder(command, pass);
+            fixture.prepare(render, red);
+            draw(render, 3);
+            send_void(render, "endEncoding");
+        }
+        assert_eq!(recorded_barriers(command) - before, 0, "between the passes");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(recorded_barriers(command) - before, 1, "no host flush");
+        let command = send(fixture.queue, "commandBuffer");
+        for pixels in fixture.read(command, &targets) {
+            assert_all(&pixels, RED_PIXEL, "both passes drew");
+        }
+    }
+}
+
+/// Binding what an earlier pass drew splits the pass, and a query cannot
+/// cross that: the run goes on in another, and both are added up.
+#[test]
+fn a_visibility_run_goes_on_past_a_split() {
+    isolate_metal_fixture!();
+    if let Some(device) = gpu_device() {
+        check_visibility_run_past_a_split(device);
+    }
+}
+
+#[test]
+fn a_visibility_run_goes_on_past_a_split_without_dynamic_rendering() {
+    isolate_metal_fixture!();
+    if let Some(device) = gpu_device_without_dynamic_rendering() {
+        check_visibility_run_past_a_split(device);
+    }
+}
+
+fn check_visibility_run_past_a_split(device: Id) {
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let (drawn, target) = (fixture.target(), fixture.target());
+    let results = results_buffer(device, 1, 0);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let clear = render_encoder(command, single_target_pass(drawn, LOAD_CLEAR, BLUE));
+        send_void(clear, "endEncoding");
+        let before = recorded_barriers(command);
+        let pass = single_target_pass(target, LOAD_CLEAR, RED);
+        send_with_object(pass, "setVisibilityResultBuffer:", results);
+        let render = render_encoder(command, pass);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        fixture.prepare(render, red);
+        draw(render, 3);
+        assert_eq!(
+            recorded_barriers(command) - before,
+            0,
+            "counting alone waits"
+        );
+        fixture.bind(render, drawn);
+        draw(render, 3);
+        send_void(render, "endEncoding");
+        let pixels = fixture.read(command, &[target]);
+        assert_all(&pixels[0], BLUE_PIXEL, "the second draw saw the first pass");
+    }
+    assert_eq!(result_at(results, 0), 2 * HAZARD_SIZE * HAZARD_SIZE);
+}
+
+/// A texture an earlier pass wrote is bound after the last draw, so nothing
+/// reads it and an empty run begun past it has no reason to split the pass.
+#[test]
+fn a_run_nothing_is_drawn_in_splits_no_pass() {
+    isolate_metal_fixture!(&[("ROSEMARY_METAL_STATS", "1")]);
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let (drawn, target) = (fixture.target(), fixture.target());
+    let results = results_buffer(device, 2, 7);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let clear = render_encoder(command, single_target_pass(drawn, LOAD_CLEAR, BLUE));
+        send_void(clear, "endEncoding");
+        let pass = single_target_pass(target, LOAD_CLEAR, BLUE);
+        send_with_object(pass, "setVisibilityResultBuffer:", results);
+        let render = render_encoder(command, pass);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        fixture.prepare(render, red);
+        draw(render, 3);
+        fixture.bind(render, drawn);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        send_void(render, "endEncoding");
+        let pixels = fixture.read(command, &[target]);
+        assert_all(&pixels[0], RED_PIXEL, "the one draw");
+    }
+    assert_eq!(result_at(results, 0), HAZARD_SIZE * HAZARD_SIZE);
+    assert_eq!(result_at(results, 1), 0);
+    assert_eq!(stats::value(stats::Counter::PassSplits), 0);
 }
 
 /// `MTLVisibilityResultTypeAccumulate` adds to the count already in the
@@ -7195,7 +7361,7 @@ fn msaa_multisample_resolve_and_store_and_resolve_preserve_expected_pixels() {
     }
 }
 
-fn check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device: Id) {
+fn check_a_multisampled_pass_waits_rather_than_splits(device: Id) {
     let gpu = gpu_of(device).expect("a Vulkan device");
     if !gpu
         .limits
@@ -7225,65 +7391,11 @@ fn check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device: Id) {
         },
     );
     assert!(!msaa.is_null());
-    // Build a 4x MSAA pipeline matching SamplingDraw's shader.
+    let msaa_pipeline = resource_draw_pipeline_for(device, RESOURCE_DRAW_SOURCE, 0, 4);
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {
-        const FLOAT4: u64 = 31; // MTLVertexFormatFloat4
-        let library = source_library(device, RESOURCE_DRAW_SOURCE);
-        let vs = new_function_with_name(
-            library,
-            std::ptr::null(),
-            foundation::string::from_str("resource_vertex"),
-        );
-        let fs = new_function_with_name(
-            library,
-            std::ptr::null(),
-            foundation::string::from_str("resource_fragment"),
-        );
-        let vertex_descriptor = object::make(
-            c"MTLVertexDescriptor",
-            resource::VertexDescriptor {
-                layouts: [resource::VertexLayout::default(); resource::VERTEX_SLOTS],
-                attributes: [resource::VertexAttribute::default(); resource::VERTEX_SLOTS],
-                layout_objects: std::ptr::null_mut(),
-                attribute_objects: std::ptr::null_mut(),
-            },
-        );
-        send_number(
-            element_at(send(vertex_descriptor, "layouts"), 0),
-            "setStride:",
-            16,
-        );
-        let attribute = element_at(send(vertex_descriptor, "attributes"), 0);
-        send_number(attribute, "setFormat:", FLOAT4);
-        send_number(attribute, "setBufferIndex:", 0);
-        let desc = object::make(
-            c"MTLRenderPipelineDescriptor",
-            pipeline::RenderPipelineDescriptor {
-                vertex_buffers: std::ptr::null_mut(),
-                fragment_buffers: std::ptr::null_mut(),
-                vertex_function: vs,
-                fragment_function: fs,
-                vertex_descriptor,
-                colors: [pipeline::ColorAttachment::fresh(); pipeline::COLOR_ATTACHMENTS],
-                depth_format: 0,
-                stencil_format: 0,
-                sample_count: 4,
-                alpha_to_coverage: false,
-                alpha_to_one: false,
-                rasterization: true,
-                input_topology: 0,
-                color_objects: std::ptr::null_mut(),
-            },
-        );
-        let color_desc = element_at(send(desc, "colorAttachments"), 0);
-        send_number(color_desc, "setPixelFormat:", MTL_PIXEL_FORMAT_BGRA8_UNORM);
-        let mut error = std::ptr::null_mut();
-        let msaa_pipeline = new_render_pipeline(device, std::ptr::null(), desc, &mut error);
-        assert!(!msaa_pipeline.is_null(), "4x MSAA render pipeline");
-
         let command = send(fixture.queue, "commandBuffer");
-        // Pass 1 leaves `drawn` in `command.hazards` so Pass 2 is splittable!
+        // Pass 1 leaves `drawn` pending, which pass 2 binds half way.
         let clear = render_encoder(command, single_target_pass(drawn, LOAD_CLEAR, BLUE));
         send_void(clear, "endEncoding");
         let before = recorded_barriers(command);
@@ -7303,7 +7415,7 @@ fn check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device: Id) {
         send_with_object(pass, "setRenderPipelineState:", msaa_pipeline);
         let (set_scissor, scissor_sel) =
             method::<unsafe extern "C" fn(Id, Sel, encoder::ScissorRect)>(pass, "setScissorRect:");
-        // Half 1: draw red on the left half.
+        // Draw red on the left half.
         set_scissor(
             pass,
             scissor_sel,
@@ -7315,14 +7427,9 @@ fn check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device: Id) {
             },
         );
         draw(pass, 3);
-        assert_eq!(
-            recorded_barriers(command) - before,
-            0,
-            "no upfront barrier before half-1 so the pass actually splits mid-pass"
-        );
-        // Binding `drawn` triggers a mid-pass split!
+        assert_eq!(recorded_barriers(command) - before, 1, "waits up front");
         fixture.bind(pass, drawn);
-        // Half 2: draw blue on the right half.
+        // Draw blue on the right half.
         set_scissor(
             pass,
             scissor_sel,
@@ -7335,44 +7442,138 @@ fn check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device: Id) {
         );
         draw(pass, 3);
         send_void(pass, "endEncoding");
-        assert_eq!(recorded_barriers(command) - before, 1, "one mid-pass split");
+        assert_eq!(recorded_barriers(command) - before, 1, "and never splits");
 
         let pixels = fixture.read(command, &[resolved]);
         let size = HAZARD_SIZE as usize;
         for y in 0..size {
             for x in 0..size {
                 let expected = if x < size / 2 { RED_PIXEL } else { BLUE_PIXEL };
-                assert_eq!(
-                    pixels[0][y * size + x],
-                    expected,
-                    "pixel ({x},{y}) must survive mid-pass split even when storeAction discards MSAA"
-                );
+                assert_eq!(pixels[0][y * size + x], expected, "pixel ({x},{y})");
             }
         }
     }
 }
 
-/// Contrasting soundness test: when a TBDR pass whose storeAction discards MSAA
-/// (`MultisampleResolve` -> `DONT_CARE`) follows an earlier pass and binds its
-/// output mid-pass, both halves render intact under dynamic rendering.
+/// Splitting a multisampled pass on a tile-based GPU stores and reloads every
+/// sample, so binding what an earlier pass drew half way must not split it.
 #[test]
-fn mid_pass_split_preserves_half_one_when_store_is_dont_care() {
+fn a_multisampled_pass_waits_rather_than_splits() {
     isolate_metal_fixture!();
     gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
     if let Some(device) = gpu_device() {
         assert!(gpu_of(device).expect("a GPU").tbdr_discard);
-        check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device);
+        check_a_multisampled_pass_waits_rather_than_splits(device);
     }
 }
 
-/// Same TBDR discard-pass soundness test on the legacy `VkRenderPass` path.
 #[test]
-fn mid_pass_split_preserves_half_one_when_store_is_dont_care_without_dynamic_rendering() {
+fn a_multisampled_pass_waits_rather_than_splits_without_dynamic_rendering() {
     isolate_metal_fixture!();
     gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
     if let Some(device) = gpu_device_without_dynamic_rendering() {
         assert!(gpu_of(device).expect("a GPU").tbdr_discard);
-        check_mid_pass_split_preserves_half_one_when_store_is_dont_care(device);
+        check_a_multisampled_pass_waits_rather_than_splits(device);
+    }
+}
+
+/// A pass split half way keeps the depth it drew, though it discards that in
+/// the end.
+#[test]
+fn a_split_pass_keeps_depth_it_discards_at_its_end() {
+    isolate_metal_fixture!();
+    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    if let Some(device) = gpu_device() {
+        check_a_split_pass_keeps_discarded_depth(device);
+    }
+}
+
+#[test]
+fn a_split_pass_keeps_depth_it_discards_at_its_end_without_dynamic_rendering() {
+    isolate_metal_fixture!();
+    gpu::TEST_TBDR_DISCARD.store(true, Ordering::Release);
+    if let Some(device) = gpu_device_without_dynamic_rendering() {
+        check_a_split_pass_keeps_discarded_depth(device);
+    }
+}
+
+fn check_a_split_pass_keeps_discarded_depth(device: Id) {
+    const DONT_CARE: u64 = 0;
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let (drawn, target) = (fixture.target(), fixture.target());
+    let depth = resource::new_texture(
+        gpu,
+        resource::TextureDescriptor {
+            texture_type: MTL_TEXTURE_TYPE_2D,
+            pixel_format: MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+            width: HAZARD_SIZE,
+            height: HAZARD_SIZE,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: MTL_STORAGE_MODE_PRIVATE,
+            usage: gpu::USAGE_RENDER_TARGET,
+        },
+    );
+    let pipeline = resource_draw_pipeline_for(
+        device,
+        RESOURCE_DRAW_SOURCE,
+        MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+        1,
+    );
+    let nearer = resource::new_depth_stencil_state(resource::DepthStencilState {
+        depth_compare: MTL_COMPARE_FUNCTION_LESS,
+        depth_write: true,
+        ..resource::DepthStencilState::default()
+    });
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let pass_storing_depth = |store: u64| {
+            let pass = single_target_pass(target, LOAD_CLEAR, [0.0, 0.0, 0.0, 1.0]);
+            let attachment = send(pass, "depthAttachment");
+            send_with_object(attachment, "setTexture:", depth);
+            send_number(attachment, "setLoadAction:", LOAD_CLEAR);
+            send_number(attachment, "setStoreAction:", store);
+            pass
+        };
+        // Memory holds the far depth, so losing what the split pass drew shows.
+        let far = send(fixture.queue, "commandBuffer");
+        send_void(
+            render_encoder(far, pass_storing_depth(STORE)),
+            "endEncoding",
+        );
+        send_void(far, "commit");
+        send_void(far, "waitUntilCompleted");
+
+        let command = send(fixture.queue, "commandBuffer");
+        let clear = render_encoder(command, single_target_pass(drawn, LOAD_CLEAR, BLUE));
+        send_void(clear, "endEncoding");
+        let before = recorded_barriers(command);
+
+        let render = render_encoder(command, pass_storing_depth(DONT_CARE));
+        fixture.prepare(render, red);
+        send_with_object(render, "setRenderPipelineState:", pipeline);
+        send_with_object(render, "setDepthStencilState:", nearer);
+        draw(render, 3);
+        assert_eq!(
+            recorded_barriers(command) - before,
+            0,
+            "nothing to wait for"
+        );
+        fixture.bind(render, drawn);
+        draw(render, 3);
+        send_void(render, "endEncoding");
+        assert_eq!(recorded_barriers(command) - before, 1, "one split");
+
+        let pixels = fixture.read(command, &[target]);
+        assert_all(
+            &pixels[0],
+            RED_PIXEL,
+            "no nearer than the draw before the split",
+        );
     }
 }
 
@@ -7836,62 +8037,14 @@ fn independent_tbdr_passes_with_dont_care_depth_record_no_barrier() {
     let depth_a = make_depth();
     let depth_b = make_depth();
 
+    let depth_pipeline = resource_draw_pipeline_for(
+        device,
+        RESOURCE_DRAW_SOURCE,
+        MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+        1,
+    );
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {
-        const FLOAT4: u64 = 31; // MTLVertexFormatFloat4
-        let library = source_library(device, RESOURCE_DRAW_SOURCE);
-        let vs = new_function_with_name(
-            library,
-            std::ptr::null(),
-            foundation::string::from_str("resource_vertex"),
-        );
-        let fs = new_function_with_name(
-            library,
-            std::ptr::null(),
-            foundation::string::from_str("resource_fragment"),
-        );
-        let vertex_descriptor = object::make(
-            c"MTLVertexDescriptor",
-            resource::VertexDescriptor {
-                layouts: [resource::VertexLayout::default(); resource::VERTEX_SLOTS],
-                attributes: [resource::VertexAttribute::default(); resource::VERTEX_SLOTS],
-                layout_objects: std::ptr::null_mut(),
-                attribute_objects: std::ptr::null_mut(),
-            },
-        );
-        send_number(
-            element_at(send(vertex_descriptor, "layouts"), 0),
-            "setStride:",
-            16,
-        );
-        let attribute = element_at(send(vertex_descriptor, "attributes"), 0);
-        send_number(attribute, "setFormat:", FLOAT4);
-        send_number(attribute, "setBufferIndex:", 0);
-        let desc = object::make(
-            c"MTLRenderPipelineDescriptor",
-            pipeline::RenderPipelineDescriptor {
-                vertex_buffers: std::ptr::null_mut(),
-                fragment_buffers: std::ptr::null_mut(),
-                vertex_function: vs,
-                fragment_function: fs,
-                vertex_descriptor,
-                colors: [pipeline::ColorAttachment::fresh(); pipeline::COLOR_ATTACHMENTS],
-                depth_format: MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
-                stencil_format: 0,
-                sample_count: 1,
-                alpha_to_coverage: false,
-                alpha_to_one: false,
-                rasterization: true,
-                input_topology: 0,
-                color_objects: std::ptr::null_mut(),
-            },
-        );
-        let color_desc = element_at(send(desc, "colorAttachments"), 0);
-        send_number(color_desc, "setPixelFormat:", MTL_PIXEL_FORMAT_BGRA8_UNORM);
-        let mut error = std::ptr::null_mut();
-        let depth_pipeline = new_render_pipeline(device, std::ptr::null(), desc, &mut error);
-        assert!(!depth_pipeline.is_null(), "depth-enabled render pipeline");
-
         let make_pass = |color_target: Id, depth_target: Id| {
             let pass_desc = single_target_pass(color_target, LOAD_CLEAR, [0.0, 0.0, 0.0, 1.0]);
             let depth_att = send(pass_desc, "depthAttachment");

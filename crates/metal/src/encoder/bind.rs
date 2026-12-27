@@ -86,8 +86,15 @@ impl Encoder {
             return;
         }
         let mut recorded = true;
+        let command = encoder.command();
+        // A run nothing was drawn in still writes its count of zero.
+        if encoder.in_render_pass && command.occlusion.is_waiting() {
+            encoder.begin_undrawn_pass();
+            command
+                .occlusion
+                .begin_waiting(command.gpu, command.command_buffer);
+        }
         if encoder.in_render_pass {
-            let command = encoder.command();
             command
                 .occlusion
                 .end(&command.gpu.device, command.command_buffer);
@@ -1091,6 +1098,7 @@ impl Encoder {
         if !self.ensure_pass() {
             return None;
         }
+        command.occlusion.begin_waiting(command.gpu, vk_command);
         gpu::milestone("draw");
         stats::count(Counter::Draws);
         Some((device, vk_command))

@@ -12,7 +12,9 @@
 //! A pass's attachments are known when it is made, but what it samples is
 //! only known as its textures are bound, so its Vulkan render pass begins
 //! at its first draw. A texture an earlier pass wrote which is bound after
-//! drawing began ends the Vulkan pass, waits, and continues it.
+//! drawing began ends the Vulkan pass, waits, and continues it. Where that
+//! would move every sample out of tile memory and back, the pass waits for
+//! all pending work as it begins instead.
 //!
 //! Only images are tracked. A pass or blit which writes anything else waits
 //! for all the work before it and ends with a full barrier, and so does every
@@ -298,6 +300,10 @@ pub(super) struct LazyPass {
     /// Whether this pass began while `command.hazards` was non-empty and
     /// therefore stored all attachments in case a later binding splits it.
     pub splittable: bool,
+    /// Whether a split would write every sample out of tile memory and read
+    /// it back. That costs more than waiting for all pending work as the pass
+    /// begins, which such a pass does instead.
+    pub costly_split: bool,
 }
 
 /// The image a texture's memory is reached through, where no other image
@@ -521,6 +527,9 @@ impl Encoder {
                 "a pass can only split when hazards were pending when it began"
             );
             let command = self.command();
+            command
+                .occlusion
+                .pause(&command.gpu.device, command.command_buffer);
             end_pass(command.gpu, command.command_buffer);
             // What the pass drew so far is what its continuation loads.
             for &(image, aspect) in &self.attachments {
@@ -570,7 +579,8 @@ impl Encoder {
         // passes that share no resources stay unordered (so vertex work on
         // shadow cascades / atlas tiles still overlaps); `splittable` ensures
         // any `DONT_CARE` attachment stores on half-1 if a split later occurs.
-        if must_flush || rereads || command.hazards.copied() {
+        let costly_split = self.lazy.as_ref().expect("a lazy pass").costly_split;
+        if must_flush || rereads || command.hazards.copied() || (allow_split && costly_split) {
             command.flush_hazards();
         } else {
             let rewritten: Vec<_> = self
@@ -601,6 +611,15 @@ impl Encoder {
         );
     }
 
+    /// Begin a lazy pass which ends without another draw, so nothing splits it.
+    pub(super) fn begin_undrawn_pass(&mut self) {
+        let Some(lazy) = self.lazy.as_ref().filter(|lazy| !lazy.begun) else {
+            return;
+        };
+        let must_flush = self.must_flush(lazy);
+        self.begin_lazy_pass(must_flush, false);
+    }
+
     /// End a render pass which began lazily. A pass which drew nothing and
     /// neither clears a stored attachment nor resolves changes nothing, and is
     /// not recorded.
@@ -615,9 +634,7 @@ impl Encoder {
                 stats::count(Counter::EmptyPasses);
                 return false;
             }
-            let must_flush = self.must_flush(lazy);
-            // Ending immediately: no later draw can split this pass.
-            self.begin_lazy_pass(must_flush, false);
+            self.begin_undrawn_pass();
         }
         let command = self.command();
         end_pass(command.gpu, command.command_buffer);

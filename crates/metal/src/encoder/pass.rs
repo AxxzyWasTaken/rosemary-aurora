@@ -1458,15 +1458,13 @@ pub(crate) fn begin_render_pass(
     for texture in owned_textures {
         objc::arc::release(texture);
     }
-    // Sub-encoders record into command buffers of their own, query results
-    // land in a buffer, and a resolve copy writes through a transfer: each
-    // reaches memory other than through the attachments.
-    encoder.writes_elsewhere |= secondary
-        || !descriptor.visibility_result_buffer.is_null()
-        || !copies.is_empty()
-        || !bridges.is_empty();
-    command.writes_host_visible |= secondary || !descriptor.visibility_result_buffer.is_null();
+    // Sub-encoders record into command buffers of their own, and a resolve
+    // copy writes through a transfer: each reaches memory other than through
+    // the attachments. So do visibility results, but only once a pass counts.
+    encoder.writes_elsewhere |= secondary || !copies.is_empty() || !bridges.is_empty();
+    command.writes_host_visible |= secondary;
     encoder.visibility = VisibilityTarget::of(descriptor);
+    command.occlusion.begin_pass();
     let area = vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
         extent: vk::Extent2D { width, height },
@@ -1477,14 +1475,10 @@ pub(crate) fn begin_render_pass(
     encoder.resolve_mask = resolve_mask;
     encoder.depth_resolve = key.depth_resolve;
     encoder.in_render_pass = true;
-    // Queries and captures run in the pass as it is begun, and a parallel
-    // pass's sub-encoders inherit it, so those begin now, behind every pass
-    // before them. Every other pass begins at its first draw.
-    if !secondary
-        && encoder.visibility.is_none()
-        && encoder.capture_pass.is_none()
-        && bridges.is_empty()
-    {
+    // Captures run in the pass as it is begun, and a parallel pass's
+    // sub-encoders inherit it, so those begin now, behind every pass before
+    // them. Every other pass begins at its first draw.
+    if !secondary && encoder.capture_pass.is_none() && bridges.is_empty() {
         record_pass_defaults(
             &gpu.device,
             command.command_buffer,
@@ -1493,6 +1487,7 @@ pub(crate) fn begin_render_pass(
             &mut encoder.viewports,
         );
         let works_undrawn = target.works_undrawn() || !copies.is_empty();
+        let costly_split = gpu.tbdr_discard && key.samples != vk::SampleCountFlags::TYPE_1;
         encoder.lazy = Some(LazyPass {
             target,
             area,
@@ -1501,6 +1496,7 @@ pub(crate) fn begin_render_pass(
             reads: Vec::new(),
             read_hazard: false,
             splittable: false,
+            costly_split,
         });
         encoder.pending_copies = copies;
         encoder.capture_targets = capture_targets;

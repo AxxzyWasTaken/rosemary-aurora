@@ -109,6 +109,11 @@ pub fn count(counter: Counter) {
     add(counter, 1);
 }
 
+#[cfg(test)]
+pub(crate) fn value(counter: Counter) -> u64 {
+    VALUES[counter as usize].load(Ordering::Relaxed)
+}
+
 /// Keep the largest value a counter has been offered this interval.
 pub fn peak(counter: Counter, amount: u64) {
     if enabled() {
