@@ -520,7 +520,14 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // recompute pixel-sized viewports with this notification.
         Event::WindowBackingChanged { window } => {
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
-            post(window, window::DID_CHANGE_BACKING_PROPERTIES);
+            let object = object_for(window);
+            if window::backing_scale_changed(object) {
+                let content = window::content_view_of(object);
+                if !content.is_null() {
+                    crate::view::backing_properties_changed(content);
+                }
+                post(window, window::DID_CHANGE_BACKING_PROPERTIES);
+            }
         }
         // Contents that did not change are not presented again on their own.
         Event::WindowExposed { window } => {

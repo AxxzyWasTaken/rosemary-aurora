@@ -157,8 +157,48 @@ unsafe extern "C" fn refresh_interval(receiver: Id, _sel: Sel) -> f64 {
     1.0 / refresh_rate(receiver)
 }
 
+/// Backing pixels per point for `display`.
+///
+/// On Wayland, SDL reports logical output sizes in `desktop_mode` with the
+/// backing ratio in `pixel_density` and leaves `SDL_GetDisplayContentScale` at
+/// `1.0` unless `SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY` is enabled (in which case
+/// `pixel_density` drops to `1.0` to match `window_pixel_density`).
+fn backing_scale_from_mode(
+    is_wayland: bool,
+    mode_density: Option<f32>,
+    content_scale: f32,
+) -> CGFloat {
+    let raw = if is_wayland {
+        mode_density
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0)
+    } else {
+        content_scale
+    };
+    if raw.is_finite() && raw > 0.0 {
+        raw as CGFloat
+    } else {
+        1.0
+    }
+}
+
+fn display_backing_scale(display: u32) -> CGFloat {
+    let is_wayland = sdl3::video::is_wayland();
+    let mode_density = if is_wayland {
+        sdl3::video::desktop_mode(display).map(|mode| mode.pixel_density)
+    } else {
+        None
+    };
+    let content_scale = if is_wayland {
+        1.0
+    } else {
+        sdl3::video::display_content_scale(display)
+    };
+    backing_scale_from_mode(is_wayland, mode_density, content_scale)
+}
+
 unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
-    sdl3::video::display_content_scale(display_of(receiver)) as f64
+    display_backing_scale(display_of(receiver))
 }
 
 /// `-deviceDescription`: `NSScreenNumber` for a `CGDirectDisplayID`, and
@@ -174,13 +214,7 @@ unsafe extern "C" fn device_description(receiver: Id, _sel: Sel) -> Id {
     let display = display_of(receiver);
     // SAFETY: a screen of this crate's, which is what this method is sent to.
     let frame = unsafe { frame(receiver, objc::sel::get("frame")) };
-    let scale = sdl3::video::display_content_scale(display) as f64;
-    // A scale of zero would make the resolution zero, which is the value this
-    // whole entry exists to keep a caller from dividing by.
-    let scale = match scale > 0.0 {
-        true => scale,
-        false => 1.0,
-    };
+    let scale = display_backing_scale(display);
     // Every value is autoreleased, so this function owns none of them and the
     // dictionary's retain is the only one that matters. Mixing an owned value
     // in with autoreleased ones is how a leak or a double release gets written.
@@ -1294,6 +1328,18 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backing_scale_uses_mode_density_on_wayland_and_content_scale_elsewhere() {
+        assert_eq!(backing_scale_from_mode(true, Some(2.0), 1.0), 2.0);
+        assert_eq!(backing_scale_from_mode(true, Some(1.5), 1.0), 1.5);
+        assert_eq!(backing_scale_from_mode(true, Some(1.0), 2.0), 1.0);
+        assert_eq!(backing_scale_from_mode(true, None, 2.0), 1.0);
+        assert_eq!(backing_scale_from_mode(true, Some(0.0), 2.0), 1.0);
+        assert_eq!(backing_scale_from_mode(false, Some(1.0), 2.0), 2.0);
+        assert_eq!(backing_scale_from_mode(false, Some(2.0), 2.0), 2.0);
+        assert_eq!(backing_scale_from_mode(false, None, 0.0), 1.0);
+    }
 
     #[test]
     fn display_units_and_masks_survive_reordering_and_reject_disconnected_ids() {

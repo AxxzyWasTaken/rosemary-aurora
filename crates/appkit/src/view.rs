@@ -1892,6 +1892,12 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
         return;
     }
     crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
+    // Only apply the window's scale when attached; off-window views keep any
+    // scale chosen by a custom `-makeBackingLayer` until moved into a window.
+    // SAFETY: receiver is a live view of this crate's.
+    if !unsafe { window_of(receiver) }.is_null() {
+        crate::layer::set_contents_scale_of(layer, scale(receiver));
+    }
     // A backing layer's delegate is its view, which is what routes the
     // layer's `-display` to the view.
     if crate::layer::delegate_of(layer).is_null() {
@@ -2858,10 +2864,7 @@ fn scale(receiver: Id) -> f64 {
     let window = unsafe { window_of(receiver) };
     // SAFETY: null or a window this crate made.
     let sdl = unsafe { crate::window::sdl_window(window) };
-    match sdl.is_null() {
-        true => 1.0,
-        false => sdl3::video::window_pixel_density(sdl) as f64,
-    }
+    crate::window::backing_scale_of_sdl(sdl)
 }
 
 /// `-init`, which is `-initWithFrame:` with an empty frame: sent, so a
@@ -3364,19 +3367,43 @@ fn tell_tree(view: Id, selector: &str, argument: Id) {
     }
 }
 
+struct Retained(Id);
+
+impl Retained {
+    fn new(object: Id) -> Self {
+        objc::arc::retain(object);
+        Self(object)
+    }
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        objc::arc::release(self.0);
+    }
+}
+
 /// [`tell_tree`] for a hook that takes nothing.
+///
+/// Retains `view` and a snapshot of its direct subviews across guest callbacks
+/// so removing a sibling, removing self, or replacing a content view during a
+/// hook cannot cause a use-after-free.
 fn tell_tree_bare(view: Id, selector: &str) {
     if !is_view(view) {
         return;
     }
+    let _keep_view = Retained::new(view);
     let sel = objc::sel::get(selector);
     // SAFETY: `void (id, SEL)`.
     unsafe {
         let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
         f(view, sel);
     }
-    for child in subviews_of(view) {
-        tell_tree_bare(child, selector);
+    let children: Vec<Retained> = subviews_of(view).into_iter().map(Retained::new).collect();
+    for child in &children {
+        // SAFETY: `child.0` is retained for the loop and was a live subview.
+        if is_view(child.0) && unsafe { superview_of(child.0) } == view {
+            tell_tree_bare(child.0, selector);
+        }
     }
 }
 
@@ -3404,13 +3431,56 @@ pub(crate) fn will_move_to_window(view: Id, old: Id, new: Id) {
 
 /// ...and the did-move ones, once the move is made.
 pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
+    if !is_view(view) {
+        return;
+    }
+    let _keep = Retained::new(view);
     if old != new {
         crate::layout::note_tree_changed();
+        if !new.is_null() {
+            sync_backing_layer_scales(view);
+        }
         tell_tree_bare(view, "viewDidMoveToWindow");
     }
     // Reparenting also changes the presentation frame when the window is unchanged.
     // Retire Metal views from the old SDL window after the hierarchy is updated.
     notify_metal_view_tree(view);
+}
+
+fn sync_backing_layer_scales(view: Id) {
+    if !is_view(view) {
+        return;
+    }
+    let layer = {
+        let state = view_of(view);
+        (state.layer_backing & BACKING_LAYER != 0).then_some(state.layer)
+    };
+    if let Some(layer) = layer
+        && !layer.is_null()
+    {
+        crate::layer::set_contents_scale_of(layer, scale(view));
+    }
+    for child in subviews_of(view) {
+        sync_backing_layer_scales(child);
+    }
+}
+
+/// The window's backing scale changed: update AppKit-owned backing layer
+/// scales, notify every view in the tree, and refresh Metal and CPU backing
+/// stores while the view remains attached to a window.
+pub(crate) fn backing_properties_changed(view: Id) {
+    if !is_view(view) {
+        return;
+    }
+    let _keep = Retained::new(view);
+    sync_backing_layer_scales(view);
+    tell_tree_bare(view, "viewDidChangeBackingProperties");
+    // A callback may replace the window's content view and detach `view`.
+    // SAFETY: `view` is retained above.
+    if !unsafe { window_of(view) }.is_null() {
+        notify_metal_view_tree(view);
+        crate::backing::needs_display(view);
+    }
 }
 
 fn notify_metal_view_tree(view: Id) {
@@ -4019,6 +4089,7 @@ pub(crate) fn install() {
         "isDescendantOf:" => is_descendant_of, c"c24@0:8@16";
         "viewWillMoveToWindow:" => hook_with_object, c"v24@0:8@16";
         "viewDidMoveToWindow" => hook, c"v16@0:8";
+        "viewDidChangeBackingProperties" => hook, c"v16@0:8";
         "viewWillMoveToSuperview:" => hook_with_object, c"v24@0:8@16";
         "viewDidMoveToSuperview" => hook, c"v16@0:8";
         "didAddSubview:" => hook_with_object, c"v24@0:8@16";
@@ -8443,6 +8514,326 @@ mod native_partial_draw_regression {
             crate::backing::native_scene_pixels_cropped_with_damage(child, 32, 24, crop).unwrap();
         assert_eq!(opaque.2.unwrap().rect, crop);
         crate::backing::forget(child);
+        objc::arc::release(window);
+    }
+
+    #[test]
+    fn backing_properties_changed_notifies_view_tree_and_syncs_backing_layers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn on_backing_changed(_receiver: Id, _sel: Sel) {
+            CALLED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        crate::bootstrap();
+        let cls = objc::class::lookup(c"RosemaryBackingChangedTestView").unwrap_or_else(|| {
+            let class = objc::class::allocate_pair(
+                objc::class::lookup(c"NSView"),
+                c"RosemaryBackingChangedTestView",
+                0,
+            )
+            .unwrap();
+            assert!(class.add_method(
+                objc::sel::get("viewDidChangeBackingProperties"),
+                on_backing_changed as objc::class::Imp,
+                c"v16@0:8",
+            ));
+            objc::class::register_pair(class);
+            class
+        });
+
+        let root = unsafe {
+            init_with_frame(
+                objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0),
+                objc::sel::get("initWithFrame:"),
+                rect(0., 0., 100., 100.),
+            )
+        };
+        let backed = unsafe {
+            init_with_frame(
+                objc::object::create_instance(cls, 0),
+                objc::sel::get("initWithFrame:"),
+                rect(0., 0., 50., 50.),
+            )
+        };
+        let hosted = unsafe {
+            init_with_frame(
+                objc::object::create_instance(cls, 0),
+                objc::sel::get("initWithFrame:"),
+                rect(50., 0., 50., 50.),
+            )
+        };
+
+        let add_subview: unsafe extern "C" fn(Id, Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe {
+            add_subview(root, objc::sel::get("addSubview:"), backed);
+            add_subview(root, objc::sel::get("addSubview:"), hosted);
+        }
+
+        let set_wants: unsafe extern "C" fn(Id, Sel, u8) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe { set_wants(backed, objc::sel::get("setWantsLayer:"), 1) };
+        let backing_layer = view_of(backed).layer;
+        assert!(!backing_layer.is_null());
+        crate::layer::set_contents_scale_of(backing_layer, 3.0);
+
+        let custom_layer = unsafe {
+            let layer_cls = objc::class::lookup(c"CALayer").unwrap();
+            objc::msg_send!(objc::class::ptr(layer_cls) as Id, objc::sel::get("layer"); Id)
+        };
+        crate::layer::set_contents_scale_of(custom_layer, 2.5);
+        send_object(hosted, "setLayer:", custom_layer);
+
+        let before = CALLED.load(Ordering::Relaxed);
+        backing_properties_changed(root);
+        assert_eq!(CALLED.load(Ordering::Relaxed), before + 2);
+        assert_eq!(crate::layer::contents_scale_of(backing_layer), 1.0);
+        assert_eq!(crate::layer::contents_scale_of(custom_layer), 2.5);
+
+        objc::arc::release(backed);
+        objc::arc::release(hosted);
+        objc::arc::release(root);
+    }
+
+    #[test]
+    fn constant_scale_backing_event_skips_callbacks_and_preserves_custom_scale() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        crate::bootstrap();
+        assert!(sdl3::may_pump());
+
+        static VIEW_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static WINDOW_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn on_view_backing_changed(_receiver: Id, _sel: Sel) {
+            VIEW_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn on_window_backing_changed(_receiver: Id, _sel: Sel, _note: Id) {
+            WINDOW_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let view_cls =
+            objc::class::lookup(c"RosemaryConstantScaleBackingTestView").unwrap_or_else(|| {
+                let class = objc::class::allocate_pair(
+                    objc::class::lookup(c"NSView"),
+                    c"RosemaryConstantScaleBackingTestView",
+                    0,
+                )
+                .unwrap();
+                assert!(class.add_method(
+                    objc::sel::get("viewDidChangeBackingProperties"),
+                    on_view_backing_changed as objc::class::Imp,
+                    c"v16@0:8",
+                ));
+                objc::class::register_pair(class);
+                class
+            });
+        let delegate_cls = objc::class::lookup(c"RosemaryConstantScaleWindowDelegate")
+            .unwrap_or_else(|| {
+                let class = objc::class::allocate_pair(
+                    objc::class::lookup(c"NSObject"),
+                    c"RosemaryConstantScaleWindowDelegate",
+                    0,
+                )
+                .unwrap();
+                assert!(class.add_method(
+                    objc::sel::get("windowDidChangeBackingProperties:"),
+                    on_window_backing_changed as objc::class::Imp,
+                    c"v24@0:8@16",
+                ));
+                objc::class::register_pair(class);
+                class
+            });
+
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        assert!(unsafe {
+            crate::window::init_with_content_rect_for_tests(window, rect(0., 0., 160., 120.))
+        });
+        let delegate = objc::object::create_instance(delegate_cls, 0);
+        send_object(window, "setDelegate:", delegate);
+
+        let content = unsafe {
+            init_with_frame(
+                objc::object::create_instance(view_cls, 0),
+                objc::sel::get("initWithFrame:"),
+                rect(0., 0., 160., 120.),
+            )
+        };
+        send_object(window, "setContentView:", content);
+        let set_wants: unsafe extern "C" fn(Id, Sel, u8) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe { set_wants(content, objc::sel::get("setWantsLayer:"), 1) };
+        let backing_layer = view_of(content).layer;
+        assert!(!backing_layer.is_null());
+        crate::layer::set_contents_scale_of(backing_layer, 0.5);
+
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let sdl_id = sdl3::video::window_id(sdl);
+        let views_before = VIEW_CALLS.load(Ordering::Relaxed);
+        let windows_before = WINDOW_CALLS.load(Ordering::Relaxed);
+
+        // Constant-scale pixel-size change must not fire callbacks or clobber custom scale.
+        crate::event::deliver_past_modal(sdl3::video::Event::WindowBackingChanged {
+            window: sdl_id,
+        });
+        assert_eq!(VIEW_CALLS.load(Ordering::Relaxed), views_before);
+        assert_eq!(WINDOW_CALLS.load(Ordering::Relaxed), windows_before);
+        assert_eq!(crate::layer::contents_scale_of(backing_layer), 0.5);
+
+        // A real backing-scale transition delivers both and resyncs AppKit-owned layers.
+        crate::window::set_reported_backing_scale_for_tests(window, 2.0, 160.0);
+        crate::event::deliver_past_modal(sdl3::video::Event::WindowBackingChanged {
+            window: sdl_id,
+        });
+        assert_eq!(VIEW_CALLS.load(Ordering::Relaxed), views_before + 1);
+        assert_eq!(WINDOW_CALLS.load(Ordering::Relaxed), windows_before + 1);
+        assert_eq!(
+            crate::layer::contents_scale_of(backing_layer),
+            crate::window::backing_scale_of_sdl(sdl)
+        );
+
+        send_object(window, "setDelegate:", std::ptr::null_mut());
+        objc::arc::release(content);
+        objc::arc::release(delegate);
+        objc::arc::release(window);
+    }
+
+    #[test]
+    fn backing_properties_changed_survives_tree_mutation_and_content_replacement() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SIBLING_TO_REMOVE: AtomicUsize = AtomicUsize::new(0);
+        static WINDOW_TO_SWAP: AtomicUsize = AtomicUsize::new(0);
+        static REMOVED_SIBLING_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SELF_REMOVER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ROOT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn remove_sibling(_receiver: Id, _sel: Sel) {
+            let victim = SIBLING_TO_REMOVE.swap(0, Ordering::AcqRel) as Id;
+            if !victim.is_null() {
+                tell_bare(victim, "removeFromSuperview");
+            }
+        }
+        unsafe extern "C" fn victim_called(_receiver: Id, _sel: Sel) {
+            REMOVED_SIBLING_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn remove_self(receiver: Id, _sel: Sel) {
+            SELF_REMOVER_CALLS.fetch_add(1, Ordering::Relaxed);
+            tell_bare(receiver, "removeFromSuperview");
+        }
+        unsafe extern "C" fn swap_content(_receiver: Id, _sel: Sel) {
+            ROOT_CALLS.fetch_add(1, Ordering::Relaxed);
+            let window = WINDOW_TO_SWAP.swap(0, Ordering::AcqRel) as Id;
+            if !window.is_null() {
+                let fresh = unsafe {
+                    init_with_frame(
+                        objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0),
+                        objc::sel::get("initWithFrame:"),
+                        rect(0., 0., 80., 80.),
+                    )
+                };
+                send_object(window, "setContentView:", fresh);
+                objc::arc::release(fresh);
+            }
+        }
+
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        crate::bootstrap();
+        assert!(sdl3::may_pump());
+
+        let register = |name: &std::ffi::CStr, imp: unsafe extern "C" fn(Id, Sel)| {
+            objc::class::lookup(name).unwrap_or_else(|| {
+                let class =
+                    objc::class::allocate_pair(objc::class::lookup(c"NSView"), name, 0).unwrap();
+                assert!(class.add_method(
+                    objc::sel::get("viewDidChangeBackingProperties"),
+                    imp as objc::class::Imp,
+                    c"v16@0:8",
+                ));
+                objc::class::register_pair(class);
+                class
+            })
+        };
+
+        let remover_cls = register(c"RosemaryBackingSiblingRemoverView", remove_sibling);
+        let victim_cls = register(c"RosemaryBackingRemovedSiblingView", victim_called);
+        let self_cls = register(c"RosemaryBackingSelfRemoverView", remove_self);
+        let swapper_cls = register(c"RosemaryBackingContentSwapperView", swap_content);
+
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        assert!(unsafe {
+            crate::window::init_with_content_rect_for_tests(window, rect(0., 0., 80., 80.))
+        });
+
+        let root = unsafe {
+            init_with_frame(
+                objc::object::create_instance(swapper_cls, 0),
+                objc::sel::get("initWithFrame:"),
+                rect(0., 0., 80., 80.),
+            )
+        };
+        let remover = unsafe {
+            init_with_frame(
+                objc::object::create_instance(remover_cls, 0),
+                objc::sel::get("initWithFrame:"),
+                rect(0., 0., 20., 20.),
+            )
+        };
+        let victim = unsafe {
+            init_with_frame(
+                objc::object::create_instance(victim_cls, 0),
+                objc::sel::get("initWithFrame:"),
+                rect(20., 0., 20., 20.),
+            )
+        };
+        let self_remover = unsafe {
+            init_with_frame(
+                objc::object::create_instance(self_cls, 0),
+                objc::sel::get("initWithFrame:"),
+                rect(40., 0., 20., 20.),
+            )
+        };
+
+        let add_subview: unsafe extern "C" fn(Id, Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe {
+            add_subview(root, objc::sel::get("addSubview:"), remover);
+            add_subview(root, objc::sel::get("addSubview:"), victim);
+            add_subview(root, objc::sel::get("addSubview:"), self_remover);
+        }
+        send_object(window, "setContentView:", root);
+
+        // Drop every caller retain so superview/window hold the only references;
+        // any missing retain during traversal would free live pointers under us.
+        SIBLING_TO_REMOVE.store(victim as usize, Ordering::Release);
+        WINDOW_TO_SWAP.store(window as usize, Ordering::Release);
+        objc::arc::release(remover);
+        objc::arc::release(victim);
+        objc::arc::release(self_remover);
+        objc::arc::release(root);
+
+        let victim_before = REMOVED_SIBLING_CALLS.load(Ordering::Relaxed);
+        let self_before = SELF_REMOVER_CALLS.load(Ordering::Relaxed);
+        let root_before = ROOT_CALLS.load(Ordering::Relaxed);
+
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let sdl_id = sdl3::video::window_id(sdl);
+        crate::window::set_reported_backing_scale_for_tests(window, 2.0, 80.0);
+        crate::event::deliver_past_modal(sdl3::video::Event::WindowBackingChanged {
+            window: sdl_id,
+        });
+
+        assert_eq!(ROOT_CALLS.load(Ordering::Relaxed), root_before + 1);
+        assert_eq!(SELF_REMOVER_CALLS.load(Ordering::Relaxed), self_before + 1);
+        assert_eq!(REMOVED_SIBLING_CALLS.load(Ordering::Relaxed), victim_before);
+
         objc::arc::release(window);
     }
 }

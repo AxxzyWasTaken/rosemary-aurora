@@ -126,6 +126,10 @@ pub struct Window {
     /// `-frameAutosaveName`, an owned copy, or null for none.
     autosave_name: Id,
     restoring_frame: bool,
+    /// Last backing scale and logical width delivered for this window, or 0.0
+    /// before init.
+    reported_backing_scale: CGFloat,
+    reported_backing_width: CGFloat,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Window>();
@@ -715,6 +719,8 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
             if let Some(object) = owned {
                 let child = window_of(object);
                 child.sdl = std::ptr::null_mut();
+                child.reported_backing_scale = 0.0;
+                child.reported_backing_width = 0.0;
                 child.shown = 0;
                 if crate::event::forget(&KEY, object) {
                     crate::event::announce_resign(object);
@@ -1742,6 +1748,8 @@ unsafe extern "C" fn init_with_content_rect(
     sdl3::video::set_window_position(sdl, x, y);
     crate::icon::apply(sdl);
     window.sdl = sdl;
+    window.reported_backing_scale = backing_scale_of_sdl(sdl);
+    window.reported_backing_width = backing_width_of_sdl(sdl);
     trace!(
         "{receiver:p} created: style {style_mask:#x} frame ({:.0},{:.0} {:.0}x{:.0}) sdl \
          ({x},{y} {width}x{height}) id {}",
@@ -3036,6 +3044,8 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
         crate::opengl::protect_remade_family(sdl);
         destroy_sdl_window(sdl);
         window.sdl = std::ptr::null_mut();
+        window.reported_backing_scale = 0.0;
+        window.reported_backing_width = 0.0;
     }
     objc::arc::destroy_weak(&mut window.first_responder);
     objc::arc::destroy_weak(&mut window.initial_first_responder);
@@ -3361,12 +3371,64 @@ unsafe extern "C" fn user_space_scale_factor(receiver: Id, sel: Sel) -> f64 {
     unsafe { backing_scale_factor(receiver, sel) }
 }
 
-unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
-    let sdl = window_of(receiver).sdl;
-    match sdl.is_null() {
-        true => 1.0,
-        false => sdl3::video::window_pixel_density(sdl) as f64,
+pub(crate) fn backing_scale_of_sdl(sdl: sdl3::Window) -> f64 {
+    if sdl.is_null() {
+        return 1.0;
     }
+    sdl3::video::window_pixel_density(sdl) as f64
+}
+
+fn backing_width_of_sdl(sdl: sdl3::Window) -> f64 {
+    if sdl.is_null() {
+        return 0.0;
+    }
+    sdl3::video::window_size(sdl).map_or(0.0, |(width, _)| f64::from(width.max(0)))
+}
+
+fn backing_scale_differs(prev: f64, prev_w: f64, cur: f64, cur_w: f64) -> bool {
+    // SDL_GetWindowPixelDensity returns `(float)pixel_w / logical_w` where
+    // `pixel_w = lround(logical_w * scale)`, so width steps at a constant
+    // fractional scale vary the ratio by up to half a pixel over each width.
+    let rounding = 0.5 / prev_w.max(1.0) + 0.5 / cur_w.max(1.0);
+    (prev - cur).abs() > rounding + f64::from(f32::EPSILON) * prev.max(cur)
+}
+
+/// Update the window's last delivered backing scale and report whether it
+/// changed beyond fractional pixel-width rounding since creation or the
+/// previous delivery.
+pub(crate) fn backing_scale_changed(object: Id) -> bool {
+    if !is_window(object) {
+        return false;
+    }
+    let window = window_of(object);
+    let current = backing_scale_of_sdl(window.sdl);
+    let current_w = backing_width_of_sdl(window.sdl);
+    let previous = window.reported_backing_scale;
+    let previous_w = window.reported_backing_width;
+    if previous <= 0.0 {
+        window.reported_backing_scale = current;
+        window.reported_backing_width = current_w;
+        return false;
+    }
+    if backing_scale_differs(previous, previous_w, current, current_w) {
+        window.reported_backing_scale = current;
+        window.reported_backing_width = current_w;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn set_reported_backing_scale_for_tests(object: Id, scale: f64, width: f64) {
+    if is_window(object) {
+        let window = window_of(object);
+        window.reported_backing_scale = scale;
+        window.reported_backing_width = width;
+    }
+}
+
+unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
+    backing_scale_of_sdl(window_of(receiver).sdl)
 }
 
 fn scale_rect(rect: NSRect, scale: CGFloat) -> NSRect {
@@ -6563,5 +6625,33 @@ mod tests {
         objc::arc::release(view);
         assert!(window_of(window).first_responder.is_null());
         objc::arc::destroy_weak(&mut window_of(window).first_responder);
+    }
+
+    #[test]
+    fn backing_scale_differs_ignores_fractional_rounding_and_detects_real_changes() {
+        assert!(!backing_scale_differs(
+            1.5,
+            1000.0,
+            f64::from(1502.0_f32 / 1001.0_f32),
+            1001.0
+        ));
+        assert!(backing_scale_differs(1.5, 1000.0, 2.0, 1000.0));
+        assert!(backing_scale_differs(1.5, 1000.0, 1.25, 1000.0));
+        assert!(backing_scale_differs(1.0, 1000.0, 1.25, 1001.0));
+
+        // Dragging across widths 800..1200 at a constant fractional output scale
+        // must never cross the rounding tolerance.
+        for scale in [1.25_f64, 1.5, 1.6, 2.0] {
+            let base_w = 800.0;
+            let base_density = f64::from((base_w * scale).round() as f32 / base_w as f32);
+            for width in 800..1200 {
+                let w = f64::from(width);
+                let density = f64::from((w * scale).round() as f32 / w as f32);
+                assert!(
+                    !backing_scale_differs(base_density, base_w, density, w),
+                    "false trigger at scale {scale}, width {width}: {base_density} -> {density}"
+                );
+            }
+        }
     }
 }
