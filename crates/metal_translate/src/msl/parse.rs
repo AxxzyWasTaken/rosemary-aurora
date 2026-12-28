@@ -485,7 +485,9 @@ impl Parser<'_> {
         let space = self.skip_qualifiers().or(space);
         let ty = self.ty()?;
         let name = self.ident()?;
-        if ty == Ty::Sampler && self.is_punct("(") {
+        if ty == Ty::Sampler
+            && (self.is_punct("(") || self.is_punct("{") || self.is_punct(";"))
+        {
             if stage.is_some() {
                 return Err(syntax_error(line, "a stage function returning a sampler"));
             }
@@ -1203,7 +1205,10 @@ impl Parser<'_> {
             let ty = self.ty()?;
             if ty == Ty::Sampler
                 && matches!(self.peek(), Some(Kind::Ident(_)))
-                && matches!(self.peek_at(1), Some(Kind::Punct("(")))
+                && matches!(
+                    self.peek_at(1),
+                    Some(Kind::Punct("(") | Kind::Punct("{") | Kind::Punct(";"))
+                )
             {
                 let name = self.ident()?;
                 let sampler = self.inline_sampler()?;
@@ -1300,56 +1305,68 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// The `(...)` of a `constexpr sampler`, recorded in the program; answers
-    /// its index there.
+    /// The `(...)` or `{...}` (or omitted default initializer) of a
+    /// `constexpr sampler`, recorded in the program; answers its index there.
     fn inline_sampler(&mut self) -> Result<usize> {
         let mut sampler = crate::ir::InlineSampler::default();
-        self.expect("(")?;
-        while !self.eat(")") {
-            let line = self.line();
-            let key = self.ident()?;
-            if self.eat("::") {
-                let value = self.ident()?;
-                inline_sampler_value(&mut sampler, &key, &value).ok_or_else(|| {
-                    syntax_error(
-                        line,
-                        format!("unsupported constexpr sampler argument {key}::{value}"),
-                    )
-                })?;
-            } else {
-                let mut numbers = Vec::new();
-                self.expect("(")?;
-                while !self.eat(")") {
-                    numbers.push(match self.peek() {
-                        Some(Kind::Int { value, .. }) => *value as f64,
-                        Some(Kind::Float { value, .. }) => *value,
-                        _ => return Err(self.error("a constexpr sampler argument must be a literal")),
-                    });
-                    self.at += 1;
-                    if !self.eat(",") {
-                        self.expect(")")?;
-                        break;
-                    }
-                }
-                match (key.as_str(), numbers.as_slice()) {
-                    ("max_anisotropy", [n]) if (1.0..=16.0).contains(n) => {
-                        sampler.max_anisotropy = *n as u8;
-                    }
-                    ("lod_clamp", [min, max]) => {
-                        sampler.lod_min_clamp = (*min as f32).to_bits();
-                        sampler.lod_max_clamp = (*max as f32).to_bits();
-                    }
-                    _ => {
-                        return Err(syntax_error(
+        let close = if self.eat("(") {
+            Some(")")
+        } else if self.eat("{") {
+            Some("}")
+        } else {
+            None
+        };
+        if let Some(close) = close {
+            while !self.eat(close) {
+                let line = self.line();
+                let key = self.ident()?;
+                if self.eat("::") {
+                    let value = self.ident()?;
+                    inline_sampler_value(&mut sampler, &key, &value).ok_or_else(|| {
+                        syntax_error(
                             line,
-                            format!("unsupported constexpr sampler argument {key}(...)"),
-                        ));
+                            format!("unsupported constexpr sampler argument {key}::{value}"),
+                        )
+                    })?;
+                } else {
+                    let mut numbers = Vec::new();
+                    self.expect("(")?;
+                    while !self.eat(")") {
+                        numbers.push(match self.peek() {
+                            Some(Kind::Int { value, .. }) => *value as f64,
+                            Some(Kind::Float { value, .. }) => *value,
+                            _ => {
+                                return Err(
+                                    self.error("a constexpr sampler argument must be a literal")
+                                );
+                            }
+                        });
+                        self.at += 1;
+                        if !self.eat(",") {
+                            self.expect(")")?;
+                            break;
+                        }
+                    }
+                    match (key.as_str(), numbers.as_slice()) {
+                        ("max_anisotropy", [n]) if (1.0..=16.0).contains(n) => {
+                            sampler.max_anisotropy = *n as u8;
+                        }
+                        ("lod_clamp", [min, max]) => {
+                            sampler.lod_min_clamp = (*min as f32).to_bits();
+                            sampler.lod_max_clamp = (*max as f32).to_bits();
+                        }
+                        _ => {
+                            return Err(syntax_error(
+                                line,
+                                format!("unsupported constexpr sampler argument {key}(...)"),
+                            ));
+                        }
                     }
                 }
-            }
-            if !self.eat(",") {
-                self.expect(")")?;
-                break;
+                if !self.eat(",") {
+                    self.expect(close)?;
+                    break;
+                }
             }
         }
         let line = self.line();

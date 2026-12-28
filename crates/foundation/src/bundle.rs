@@ -2004,6 +2004,22 @@ pub(crate) mod class {
         }))
     }
 
+    unsafe extern "C" fn url_for_auxiliary_executable(receiver: Id, _sel: Sel, name: Id) -> Id {
+        // SAFETY: an `NSString` or nil.
+        let name = unsafe { crate::string::bytes(name) };
+        let Ok(name) = std::str::from_utf8(&name) else {
+            return std::ptr::null_mut();
+        };
+        if name.is_empty() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the receiver is an `NSBundle`.
+        resource_file_url(unsafe { layout_of(receiver) }.and_then(|b| {
+            let candidate = b.executable.parent()?.join(name);
+            candidate.exists().then_some(candidate)
+        }))
+    }
+
     const SHARED_SUPPORT: &str = "SharedSupport";
 
     unsafe extern "C" fn private_frameworks_path(receiver: Id, _sel: Sel) -> Id {
@@ -2136,6 +2152,7 @@ pub(crate) mod class {
             "executablePath" => executable_path, c"@16@0:8";
             "executableArchitectures" => executable_architectures, c"@16@0:8";
             "pathForAuxiliaryExecutable:" => path_for_auxiliary_executable, c"@24@0:8@16";
+            "URLForAuxiliaryExecutable:" => url_for_auxiliary_executable, c"@24@0:8@16";
             "privateFrameworksPath" => private_frameworks_path, c"@16@0:8";
             "builtInPlugInsPath" => built_in_plug_ins_path, c"@16@0:8";
             "privateFrameworksURL" => private_frameworks_url, c"@16@0:8";

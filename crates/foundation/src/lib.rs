@@ -331,7 +331,6 @@ fn declare_abstract() {
     corefoundation::base::abstract_class(c"NSXMLDTDNode", xml_node);
     let ordered_set = corefoundation::base::abstract_class(c"NSOrderedSet", None);
     corefoundation::base::abstract_class(c"NSMutableOrderedSet", Some(ordered_set));
-    corefoundation::base::abstract_class(c"NSISO8601DateFormatter", Some(formatter));
     corefoundation::base::abstract_class(c"NSRelativeDateTimeFormatter", Some(formatter));
     let char_set = objc::class::lookup(c"NSCharacterSet");
     corefoundation::base::abstract_class(c"NSMutableCharacterSet", char_set);

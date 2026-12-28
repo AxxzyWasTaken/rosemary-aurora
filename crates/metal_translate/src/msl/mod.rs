@@ -336,3 +336,56 @@ fn syntax_at(source: &str, offset: usize, message: impl Into<String>) -> Transla
         + 1;
     TranslateError::one(Diagnostic::new(Phase::AirSyntax, message).at_line(line))
 }
+
+#[cfg(test)]
+mod ghost_blit_tests {
+    #[test]
+    fn translates_brace_initialized_constexpr_sampler_blit_shader() {
+        let source = r#"
+            using namespace metal;
+
+            struct Vertex {
+              float4 position [[position]];
+              float2 texCoord [[attribute(0)]];
+            };
+
+            vertex Vertex vertex_shader(uint v_id [[vertex_id]]) {
+              Vertex vtx;
+              vtx.position.x = float(v_id & 1) * 4.0 - 1.0;
+              vtx.position.y = float(v_id >> 1) * 4.0 - 1.0;
+              vtx.position.z = 0.0;
+              vtx.position.w = 1.0;
+              vtx.texCoord = vtx.position.xy * 0.5 + 0.5;
+              return vtx;
+            }
+
+            constexpr sampler s {};
+
+            fragment float4 fragment_shader(Vertex v [[stage_in]],
+                            texture2d<float> t [[texture(0)]]) {
+              float4 out_tex = t.sample(s, v.texCoord);
+              out_tex.rgb = min(out_tex.rgb, 16384.0);
+              out_tex.a = 1.0;
+              return out_tex;
+            }
+        "#;
+        let translated = crate::translate_msl_specialized(
+            source,
+            &[],
+            &crate::TargetProfile::vulkan_1_3(),
+            &crate::PassPipeline::default(),
+            &crate::FunctionConstantValues::new(),
+        )
+        .expect("GHOST_ContextMTL blit shader must translate cleanly");
+        assert!(
+            translated.entries.iter().any(|e| e.name == "vertex_shader"),
+            "missing vertex_shader: {:?}",
+            translated.rejected
+        );
+        assert!(
+            translated.entries.iter().any(|e| e.name == "fragment_shader"),
+            "missing fragment_shader: {:?}",
+            translated.rejected
+        );
+    }
+}

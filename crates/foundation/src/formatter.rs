@@ -1921,6 +1921,301 @@ mod byte_count_api {
     }
 }
 
+/// `NSISO8601DateFormatter`: parses and formats ISO 8601 / RFC 3339 timestamps.
+mod iso8601_api {
+    use super::*;
+    use objc::sel::Sel;
+
+    /// `NSISO8601DateFormatWithInternetDateTime` (year | month | day | time | timeZone | dash | colon).
+    const DEFAULT_OPTIONS: usize = 0x0773;
+    const WITH_FRACTIONAL_SECONDS: usize = 1 << 11;
+    const WITH_SPACE_BETWEEN_DATE_AND_TIME: usize = 1 << 7;
+
+    struct Iso8601State {
+        format_options: usize,
+        timezone: CFTypeRef,
+    }
+
+    impl Default for Iso8601State {
+        fn default() -> Self {
+            Self {
+                format_options: DEFAULT_OPTIONS,
+                timezone: std::ptr::null(),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct Iso8601Body {
+        isa: *const Class,
+        state: *mut Iso8601State,
+    }
+
+    unsafe fn state<'a>(receiver: Id) -> &'a mut Iso8601State {
+        let body = receiver as *mut Iso8601Body;
+        if unsafe { (*body).state }.is_null() {
+            unsafe { (*body).state = Box::into_raw(Box::new(Iso8601State::default())) };
+        }
+        unsafe { &mut *(*body).state }
+    }
+
+    fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+        let y = year - i64::from(month <= 2);
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    fn civil_from_days(z: i64) -> (i64, u32, u32) {
+        let z = z + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = mp + if mp < 10 { 3 } else { -9 };
+        (y + i64::from(m <= 2), m as u32, d as u32)
+    }
+
+    fn take_digits(bytes: &[u8], pos: &mut usize, count: usize) -> Option<i64> {
+        if *pos + count > bytes.len() {
+            return None;
+        }
+        let mut val = 0i64;
+        for &b in &bytes[*pos..*pos + count] {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            val = val * 10 + i64::from(b - b'0');
+        }
+        *pos += count;
+        Some(val)
+    }
+
+    fn parse_iso8601(text: &str) -> Option<f64> {
+        let s = text.trim();
+        let bytes = s.as_bytes();
+        let mut pos = 0;
+        let year = take_digits(bytes, &mut pos, 4)?;
+        if bytes.get(pos) == Some(&b'-') {
+            pos += 1;
+        }
+        let month = take_digits(bytes, &mut pos, 2)?;
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        if bytes.get(pos) == Some(&b'-') {
+            pos += 1;
+        }
+        let day = take_digits(bytes, &mut pos, 2)?;
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+
+        let mut hour = 0i64;
+        let mut minute = 0i64;
+        let mut second = 0i64;
+        let mut frac = 0.0f64;
+        let mut tz_offset_secs = 0i64;
+
+        if matches!(bytes.get(pos), Some(b'T' | b't' | b' ')) {
+            pos += 1;
+            hour = take_digits(bytes, &mut pos, 2)?;
+            if bytes.get(pos) == Some(&b':') {
+                pos += 1;
+            }
+            minute = take_digits(bytes, &mut pos, 2)?;
+            if bytes.get(pos) == Some(&b':') {
+                pos += 1;
+            }
+            if pos + 2 <= bytes.len() && bytes[pos].is_ascii_digit() {
+                second = take_digits(bytes, &mut pos, 2)?;
+            }
+            if matches!(bytes.get(pos), Some(b'.' | b',')) {
+                pos += 1;
+                let mut scale = 0.1f64;
+                while let Some(&b) = bytes.get(pos) {
+                    if !b.is_ascii_digit() {
+                        break;
+                    }
+                    frac += f64::from(b - b'0') * scale;
+                    scale *= 0.1;
+                    pos += 1;
+                }
+            }
+            match bytes.get(pos) {
+                Some(b'Z' | b'z') => {}
+                Some(&sign @ (b'+' | b'-')) => {
+                    pos += 1;
+                    let tz_h = take_digits(bytes, &mut pos, 2)?;
+                    if bytes.get(pos) == Some(&b':') {
+                        pos += 1;
+                    }
+                    let tz_m = if pos + 2 <= bytes.len() && bytes[pos].is_ascii_digit() {
+                        take_digits(bytes, &mut pos, 2)?
+                    } else {
+                        0
+                    };
+                    let total = tz_h * 3600 + tz_m * 60;
+                    tz_offset_secs = if sign == b'+' { total } else { -total };
+                }
+                _ => {}
+            }
+        }
+
+        let days = days_from_civil(year, month, day);
+        let secs = days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
+        Some(secs as f64 + frac)
+    }
+
+    fn format_iso8601(when: f64, tz_offset_secs: i64, options: usize) -> String {
+        let local = when + tz_offset_secs as f64;
+        let whole = local.floor() as i64;
+        let frac = (local - whole as f64).clamp(0.0, 0.999_999);
+        let days = whole.div_euclid(86_400);
+        let rem = whole.rem_euclid(86_400);
+        let (year, month, day) = civil_from_days(days);
+        let hour = rem / 3600;
+        let minute = (rem % 3600) / 60;
+        let second = rem % 60;
+        let sep = if options & WITH_SPACE_BETWEEN_DATE_AND_TIME != 0 {
+            ' '
+        } else {
+            'T'
+        };
+        let frac_part = if options & WITH_FRACTIONAL_SECONDS != 0 {
+            format!(".{:03}", (frac * 1000.0).round() as u32)
+        } else {
+            String::new()
+        };
+        let tz_part = if tz_offset_secs == 0 {
+            "Z".to_string()
+        } else {
+            let sign = if tz_offset_secs >= 0 { '+' } else { '-' };
+            let abs = tz_offset_secs.abs();
+            format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+        };
+        format!(
+            "{year:04}-{month:02}-{day:02}{sep}{hour:02}:{minute:02}:{second:02}{frac_part}{tz_part}"
+        )
+    }
+
+    unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
+        let _ = unsafe { state(receiver) };
+        receiver
+    }
+
+    unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+        let body = receiver as *mut Iso8601Body;
+        let ptr = unsafe { (*body).state };
+        if !ptr.is_null() {
+            let boxed = unsafe { Box::from_raw(ptr) };
+            if !boxed.timezone.is_null() {
+                objc::arc::release(boxed.timezone as Id);
+            }
+            unsafe { (*body).state = std::ptr::null_mut() };
+        }
+        objc::arc::finalize(receiver);
+    }
+
+    unsafe extern "C" fn format_options(receiver: Id, _sel: Sel) -> usize {
+        unsafe { state(receiver).format_options }
+    }
+
+    unsafe extern "C" fn set_format_options(receiver: Id, _sel: Sel, options: usize) {
+        unsafe { state(receiver).format_options = options };
+    }
+
+    unsafe extern "C" fn time_zone(receiver: Id, _sel: Sel) -> Id {
+        unsafe { state(receiver).timezone as Id }
+    }
+
+    unsafe extern "C" fn set_time_zone(receiver: Id, _sel: Sel, tz: Id) {
+        let st = unsafe { state(receiver) };
+        if !st.timezone.is_null() {
+            objc::arc::release(st.timezone as Id);
+        }
+        st.timezone = if tz.is_null() {
+            std::ptr::null()
+        } else {
+            objc::arc::retain(tz) as CFTypeRef
+        };
+    }
+
+    unsafe extern "C" fn date_from_string(_receiver: Id, _sel: Sel, string: Id) -> Id {
+        if string.is_null() {
+            return std::ptr::null_mut();
+        }
+        let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) }).into_owned();
+        parse_iso8601(&text).map_or(std::ptr::null_mut(), crate::timer::date_since_1970)
+    }
+
+    unsafe extern "C" fn string_from_date(receiver: Id, _sel: Sel, date: Id) -> Id {
+        let Some(when) = crate::timer::interval_since_1970(date) else {
+            return std::ptr::null_mut();
+        };
+        let st = unsafe { state(receiver) };
+        let offset = if st.timezone.is_null() {
+            0
+        } else {
+            unsafe { super::offset_at(st.timezone, when) }
+        };
+        let text = format_iso8601(when, offset, st.format_options);
+        objc::arc::autorelease(crate::string::from_str(&text))
+    }
+
+    unsafe extern "C" fn string_for_object_value(receiver: Id, sel: Sel, obj: Id) -> Id {
+        unsafe { string_from_date(receiver, sel, obj) }
+    }
+
+    unsafe extern "C" fn class_string_from_date(
+        _cls: Id,
+        _sel: Sel,
+        date: Id,
+        tz: Id,
+        options: usize,
+    ) -> Id {
+        let Some(when) = crate::timer::interval_since_1970(date) else {
+            return std::ptr::null_mut();
+        };
+        let offset = if tz.is_null() {
+            0
+        } else {
+            unsafe { super::offset_at(tz as CFTypeRef, when) }
+        };
+        let text = format_iso8601(when, offset, options);
+        objc::arc::autorelease(crate::string::from_str(&text))
+    }
+
+    pub(super) fn install() {
+        let formatter = objc::class::lookup(c"NSFormatter");
+        let class = corefoundation::base::register(
+            c"NSISO8601DateFormatter",
+            formatter,
+            size_of::<Iso8601Body>(),
+            false,
+        );
+        crate::define::class_methods!(class, {
+            "stringFromDate:timeZone:formatOptions:" => class_string_from_date, c"@40@0:8@16@24Q32";
+        });
+        crate::define::methods!(class, {
+            "init" => init, c"@16@0:8";
+            "dealloc" => dealloc, c"v16@0:8";
+            "formatOptions" => format_options, c"Q16@0:8";
+            "setFormatOptions:" => set_format_options, c"v24@0:8Q16";
+            "timeZone" => time_zone, c"@16@0:8";
+            "setTimeZone:" => set_time_zone, c"v24@0:8@16";
+            "dateFromString:" => date_from_string, c"@24@0:8@16";
+            "stringFromDate:" => string_from_date, c"@24@0:8@16";
+            "stringForObjectValue:" => string_for_object_value, c"@24@0:8@16";
+        });
+    }
+}
+
 /// Register the formatter classes, so that a guest binding `_OBJC_CLASS_$_NSCalendar`
 /// or `_OBJC_CLASS_$_NSByteCountFormatter` gets the same class this module allocates from.
 pub fn install() {
@@ -1930,6 +2225,7 @@ pub fn install() {
     objc_api::install();
     number_api::install();
     byte_count_api::install();
+    iso8601_api::install();
 }
 
 /// The C entry points, and the property keys that go with them.

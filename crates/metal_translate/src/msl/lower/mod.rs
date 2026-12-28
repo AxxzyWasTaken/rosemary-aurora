@@ -1589,6 +1589,9 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         field.name.clone(),
                     ));
                 }
+                // Metal ignores [[attribute(n)]] on fragment stage_in structs
+                // shared with vertex outputs; let the field link as a varying.
+                "attribute" if self.stage == Stage::Fragment => {}
                 "user" if self.stage == Stage::Fragment => {
                     binding = Some((self.varying(next_location, None), user_name(attribute)?));
                 }
@@ -1741,7 +1744,9 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     },
                     field.name.clone(),
                 ),
-                // Fragment interpolation qualifiers matter on the input side.
+                // Fragment interpolation qualifiers matter on the input side,
+                // and Metal ignores [[attribute(n)]] on vertex return structs
+                // shared with fragment stage_in inputs.
                 (
                     "flat"
                     | "center_perspective"
@@ -1750,7 +1755,8 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     | "centroid_no_perspective"
                     | "sample_perspective"
                     | "sample_no_perspective"
-                    | "invariant",
+                    | "invariant"
+                    | "attribute",
                     Stage::Vertex,
                 ) => continue,
                 ("depth", Stage::Fragment) => {
