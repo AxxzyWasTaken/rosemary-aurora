@@ -5,6 +5,8 @@ pub mod decode;
 pub mod ir;
 pub mod merge_calls;
 pub mod provenance;
+pub mod spirv;
+pub mod structurize;
 
 pub use decode::decode_bitcode;
 pub use ir::{
@@ -20,6 +22,12 @@ pub use provenance::{
     AllocaClass, FuncContext, FuncProvenance, Provenance, ProvenanceConflict, ProvenanceResult,
     analyze_module, unsink_mixed_pointer_loads,
 };
+pub use spirv::{
+    PsbCompiledLibrary, PsbKernelArtifact, compile_msl_psb_library, emit_kernel_spirv,
+    translate_llvm_psb_kernel,
+};
+
+pub type Module = PsbModule;
 
 #[cfg(test)]
 mod tests {
@@ -341,6 +349,239 @@ kernel void mixed_ptr_load(device const float *dev_buf [[buffer(0)]],
                     report.after_inlined_insts
                 );
             }
+        }
+    }
+
+    fn validate_spirv_vulkan13(name: &str, words: &[u32]) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut child = Command::new("/usr/bin/spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn /usr/bin/spirv-val: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&bytes)
+                .map_err(|e| format!("failed to write spirv to spirv-val stdin: {e}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting for spirv-val: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Err(format!(
+                "spirv-val failed for {name} (status {:?}):\nstderr:\n{stderr}\nstdout:\n{stdout}",
+                output.status.code()
+            ))
+        }
+    }
+
+    #[test]
+    fn emits_and_validates_synthetic_cycles_abi_kernels() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+static constant float LUT[4] = {1.25f, 2.5f, 3.75f, 5.0f};
+
+struct TextureParams {
+    texture2d<float, access::sample> tex;
+};
+
+__attribute__((noinline))
+static float eval_helper(device const float *in_buf, thread float *scratch, int idx) {
+    float acc = in_buf[idx] + LUT[idx & 3];
+    for (int i = 0; i < 4; i++) {
+        switch ((idx + i) & 3) {
+            case 0: acc += in_buf[i]; break;
+            case 1: acc *= 1.05f; break;
+            case 2: acc -= 0.25f; break;
+            default: acc = metal::fmax(acc, LUT[i]); break;
+        }
+    }
+    *scratch = acc;
+    return *scratch;
+}
+
+kernel void synthetic_psb_abi(
+    device const float *in_buf [[buffer(0)]],
+    device float *out_buf [[buffer(1)]],
+    device const TextureParams *tex_params [[buffer(2)]],
+    threadgroup metal::atomic_int *tg [[threadgroup(0)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    float r = eval_helper(in_buf, &s0, int(gid)) + eval_helper(in_buf, &s1, int(gid + 1));
+
+    atomic_fetch_add_explicit((threadgroup metal::atomic_uint *)tg, 1u, metal::memory_order_relaxed);
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    uint tg_sum = uint(atomic_load_explicit(tg, metal::memory_order_relaxed));
+
+    simd_vote vote = simd_ballot(r > 0.0f);
+    uint active = uint(uint64_t(simd_vote::vote_t(vote)) & 0xffffffffu);
+
+    constexpr sampler samp(address::repeat, filter::linear);
+    float4 c = tex_params[0].tex.sample(samp, float2(0.25f, 0.75f));
+
+    if (metal::isfinite(r) && !metal::isnan(c.x)) {
+        device metal::atomic_float *af = (device metal::atomic_float *)(out_buf + gid);
+        float expected = 0.0f;
+        atomic_compare_exchange_weak_explicit(
+            af, &expected, r, metal::memory_order_relaxed, metal::memory_order_relaxed);
+        atomic_fetch_add_explicit(af, c.x + float(tg_sum + active + lid + lane), metal::memory_order_relaxed);
+    }
+}
+
+kernel void simple_dispatch_bounds(
+    device const float *in_buf [[buffer(0)]],
+    device float *out_buf [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    out_buf[gid] = in_buf[gid] * 2.0f;
+}
+"#;
+        let lib = compile_msl_psb_library(msl, &[]).expect("synthetic PSB library should compile");
+        assert_eq!(lib.kernel_names().len(), 2);
+
+        let a1 = lib
+            .translate_kernel("synthetic_psb_abi")
+            .expect("synthetic_psb_abi should emit SPIR-V");
+        assert!(a1.uses_workgroup_mem, "expected uses_workgroup_mem=true");
+        assert!(
+            a1.uses_bindless_textures,
+            "expected uses_bindless_textures=true"
+        );
+        assert!(
+            a1.uses_atomic_float_add,
+            "expected uses_atomic_float_add=true"
+        );
+        assert!(a1.uses_subgroups, "expected uses_subgroups=true");
+        validate_spirv_vulkan13(&a1.name, &a1.words).expect("synthetic_psb_abi must pass spirv-val");
+
+        let a2 = lib
+            .translate_kernel("simple_dispatch_bounds")
+            .expect("simple_dispatch_bounds should emit SPIR-V");
+        assert!(!a2.uses_workgroup_mem, "expected uses_workgroup_mem=false");
+        assert!(
+            !a2.uses_bindless_textures,
+            "expected uses_bindless_textures=false"
+        );
+        validate_spirv_vulkan13(&a2.name, &a2.words)
+            .expect("simple_dispatch_bounds must pass spirv-val");
+    }
+
+    #[test]
+    fn cycles_all_78_kernels_emit_and_validate_spirv_vulkan13() {
+        let cycles_path = std::path::Path::new("/home/gast/.cache/agent-tmp/cycles-msl.metal");
+        if !cycles_path.is_file() {
+            eprintln!("skipping Cycles 78-kernel SPIR-V validation test (fixture not present)");
+            return;
+        }
+        let source = std::fs::read_to_string(cycles_path).expect("read cycles-msl.metal");
+        let t_lib = std::time::Instant::now();
+        let lib = compile_msl_psb_library(&source, &[])
+            .expect("compile_msl_psb_library should succeed on cycles-msl.metal");
+        eprintln!(
+            "compile_msl_psb_library: {:.2}s, {} kernels",
+            t_lib.elapsed().as_secs_f64(),
+            lib.kernel_names().len()
+        );
+        assert_eq!(lib.kernel_names().len(), 78, "expected all 78 Cycles kernels");
+
+        let highlight: std::collections::HashSet<&str> = [
+            "cycles_metal_integrator_reset",
+            "cycles_metal_prefix_sum",
+            "cycles_metal_integrator_intersect_closest",
+            "cycles_metal_integrator_shade_surface",
+            "cycles_metal_integrator_shade_shadow",
+            "cycles_metal_integrator_shade_volume",
+            "cycles_metal_film_convert_combined_half_rgba",
+        ]
+        .into_iter()
+        .collect();
+
+        let filter: Option<Vec<String>> = std::env::var("CYCLES_KERNEL_FILTER")
+            .ok()
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
+
+        let mut passed = 0usize;
+        let mut tested = 0usize;
+        let mut failures: Vec<(String, String)> = Vec::new();
+        let t_all = std::time::Instant::now();
+
+        for (ki, name) in lib.kernel_names().iter().enumerate() {
+            if let Some(ref flt) = filter
+                && !flt.iter().any(|pat| name.contains(pat.as_str()))
+            {
+                continue;
+            }
+            tested += 1;
+            let t_k = std::time::Instant::now();
+            match lib.translate_kernel(name) {
+                Ok(art) => {
+                    let emit_ms = t_k.elapsed().as_secs_f64() * 1000.0;
+                    match validate_spirv_vulkan13(&art.name, &art.words) {
+                        Ok(()) => {
+                            passed += 1;
+                            if highlight.contains(name.as_str()) || filter.is_some() {
+                                eprintln!(
+                                    "PASS [{}/78] {:48} words={:>7} emit={:>7.1}ms wg={} tex={} fadd={} sg={} scratch={}B const={}B",
+                                    ki + 1,
+                                    art.name,
+                                    art.words.len(),
+                                    emit_ms,
+                                    art.uses_workgroup_mem,
+                                    art.uses_bindless_textures,
+                                    art.uses_atomic_float_add,
+                                    art.uses_subgroups,
+                                    art.scratch_bytes,
+                                    art.const_bytes
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("FAIL(val)  [{}/78] {name}: {e}", ki + 1);
+                            failures.push((name.clone(), e));
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("FAIL(emit) [{}/78] {name}: {e}", ki + 1);
+                    failures.push((name.clone(), e.to_string()));
+                }
+            }
+        }
+
+        eprintln!(
+            "Cycles SPIR-V validation summary: {}/{} passed in {:.2}s ({} failures)",
+            passed,
+            tested,
+            t_all.elapsed().as_secs_f64(),
+            failures.len()
+        );
+        assert!(
+            failures.is_empty(),
+            "{} of {} Cycles kernels failed SPIR-V emission/validation (first 5): {:#?}",
+            failures.len(),
+            tested,
+            &failures[..failures.len().min(5)]
+        );
+        if filter.is_none() {
+            assert_eq!(passed, 78);
         }
     }
 }

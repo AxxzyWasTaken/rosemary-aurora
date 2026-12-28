@@ -313,7 +313,13 @@ fn analyze_function_ctx(
     }
 
     // Iterate to intra-procedural fixed point.
+    // Phase 1 (`fallback_psb = false`): discover all stores into local allocas
+    // before defaulting any unstored alloca pointer load to `Psb`. Without this
+    // staging, a `Load` placed in an earlier block than its `Store` (e.g. inside
+    // a dispatch loop) would speculatively get `Psb` on iteration 0 and then
+    // conflict with the real `PrivateScratch` store on iteration 1.
     let mut return_prov = Provenance::Unknown;
+    let mut fallback_psb = false;
     for _iter in 0..64 {
         let mut changed = false;
         discovered_callees.clear();
@@ -475,8 +481,14 @@ fn analyze_function_ctx(
                                             (None, Some(b)) => b,
                                             // If nothing local was stored into this slot (e.g.
                                             // populated by memcpy from a device buffer), default
-                                            // to Psb.
-                                            (None, None) => Provenance::Psb,
+                                            // to Psb only after all stores have been discovered.
+                                            (None, None) => {
+                                                if fallback_psb {
+                                                    Provenance::Psb
+                                                } else {
+                                                    Provenance::Unknown
+                                                }
+                                            }
                                         }
                                     }
                                     PtrOrigin::Other => Provenance::Psb,
@@ -539,6 +551,7 @@ fn analyze_function_ctx(
                         }
                         let mut acc = Provenance::Unknown;
                         let mut alloca_roots: HashSet<ValueId> = HashSet::new();
+                        let mut real_origins: Vec<PtrOrigin> = Vec::new();
                         for (op, _) in incoming {
                             let p = operand_prov(module, op, &prov);
                             let next = acc.join(p);
@@ -555,11 +568,17 @@ fn analyze_function_ctx(
                                 });
                             }
                             acc = next;
-                            if let PtrOrigin::Alloca { root, .. } = operand_origin(op, &origin) {
-                                alloca_roots.insert(root);
+                            if !is_trivial_null_or_undef_ptr(op) {
+                                let o = operand_origin(op, &origin);
+                                if let PtrOrigin::Alloca { root, .. } = &o {
+                                    alloca_roots.insert(*root);
+                                }
+                                real_origins.push(o);
                             }
                         }
-                        if alloca_roots.len() > 1 {
+                        if alloca_roots.len() > 1
+                            || (acc == Provenance::PrivateScratch && !alloca_roots.is_empty())
+                        {
                             for r in &alloca_roots {
                                 if !alloca_escaped[r] {
                                     alloca_escaped.insert(*r, true);
@@ -573,17 +592,11 @@ fn analyze_function_ctx(
                         if update_prov(&mut prov, res, acc) {
                             changed = true;
                         }
-                        let new_orig = if alloca_roots.len() == 1 {
-                            let r = *alloca_roots.iter().next().unwrap();
-                            PtrOrigin::Alloca {
-                                root: r,
-                                const_offset: None,
-                                typed_path: false,
-                            }
-                        } else {
-                            PtrOrigin::Other
-                        };
-                        origin.insert(res, new_orig);
+                        let new_orig = merge_ptr_origins(&real_origins);
+                        if origin.get(&res) != Some(&new_orig) {
+                            origin.insert(res, new_orig);
+                            changed = true;
+                        }
                     }
                     InstKind::Select {
                         ty,
@@ -610,26 +623,35 @@ fn analyze_function_ctx(
                                     .to_string(),
                             });
                         }
-                        let o1 = operand_origin(true_val, &origin);
-                        let o2 = operand_origin(false_val, &origin);
-                        match (&o1, &o2) {
-                            (
-                                PtrOrigin::Alloca { root: r1, .. },
-                                PtrOrigin::Alloca { root: r2, .. },
-                            ) if r1 != r2 => {
-                                for r in [*r1, *r2] {
-                                    if !alloca_escaped[&r] {
-                                        alloca_escaped.insert(r, true);
-                                        changed = true;
-                                    }
+                        let mut real_origins: Vec<PtrOrigin> = Vec::with_capacity(2);
+                        let mut alloca_roots: HashSet<ValueId> = HashSet::new();
+                        for op in [true_val, false_val] {
+                            if !is_trivial_null_or_undef_ptr(op) {
+                                let o = operand_origin(op, &origin);
+                                if let PtrOrigin::Alloca { root, .. } = &o {
+                                    alloca_roots.insert(*root);
+                                }
+                                real_origins.push(o);
+                            }
+                        }
+                        if alloca_roots.len() > 1
+                            || (joined == Provenance::PrivateScratch && !alloca_roots.is_empty())
+                        {
+                            for r in &alloca_roots {
+                                if !alloca_escaped[r] {
+                                    alloca_escaped.insert(*r, true);
+                                    changed = true;
                                 }
                             }
-                            _ => {}
                         }
                         if update_prov(&mut prov, res, joined) {
                             changed = true;
                         }
-                        origin.insert(res, PtrOrigin::Other);
+                        let new_orig = merge_ptr_origins(&real_origins);
+                        if origin.get(&res) != Some(&new_orig) {
+                            origin.insert(res, new_orig);
+                            changed = true;
+                        }
                     }
                     InstKind::Freeze { ty, val } => {
                         let Some(res) = inst.result else { continue };
@@ -766,6 +788,10 @@ fn analyze_function_ctx(
         }
 
         if !changed {
+            if !fallback_psb {
+                fallback_psb = true;
+                continue;
+            }
             break;
         }
     }
@@ -849,6 +875,52 @@ fn operand_origin(op: &Operand, origin: &HashMap<ValueId, PtrOrigin>) -> PtrOrig
     match op {
         Operand::Value(v) => origin.get(v).cloned().unwrap_or(PtrOrigin::Other),
         _ => PtrOrigin::Other,
+    }
+}
+
+fn is_trivial_null_or_undef_ptr(op: &Operand) -> bool {
+    matches!(
+        op,
+        Operand::Const(Constant::Poison(_) | Constant::Undef(_) | Constant::Null(_))
+    )
+}
+
+fn merge_ptr_origins(origins: &[PtrOrigin]) -> PtrOrigin {
+    let mut iter = origins.iter();
+    let Some(first) = iter.next() else {
+        return PtrOrigin::Other;
+    };
+    let PtrOrigin::Alloca {
+        root,
+        const_offset,
+        typed_path,
+    } = *first
+    else {
+        return PtrOrigin::Other;
+    };
+    let mut merged_off = const_offset;
+    let mut merged_typed = typed_path;
+    for o in iter {
+        match *o {
+            PtrOrigin::Alloca {
+                root: r2,
+                const_offset: off2,
+                typed_path: tp2,
+            } if r2 == root => {
+                if merged_off != off2 {
+                    merged_off = None;
+                    merged_typed = false;
+                } else {
+                    merged_typed &= tp2;
+                }
+            }
+            _ => return PtrOrigin::Other,
+        }
+    }
+    PtrOrigin::Alloca {
+        root,
+        const_offset: merged_off,
+        typed_path: merged_typed,
     }
 }
 
