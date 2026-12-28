@@ -58,10 +58,25 @@ fn pointer_auth_is_inert() -> bool {
     use std::sync::OnceLock;
     static INERT: OnceLock<bool> = OnceLock::new();
     *INERT.get_or_init(|| {
+        // On Linux aarch64 with ARMv8.3-PAuth hardware (such as Apple Silicon),
+        // the kernel enables the four pointer-authentication keys (APIA/APIB/
+        // APDA/APDB = 0x0f) for every process by default. Disabling them via
+        // PR_PAC_SET_ENABLED_KEYS makes PAC sign/auth/branch instructions
+        // behave as plain unwrapped-pointer operations, letting arm64e slices
+        // and dyld_shared_cache_arm64e code execute natively without forged
+        // signatures.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            const PR_PAC_SET_ENABLED_KEYS: libc::c_int = 60;
+            const PR_PAC_ALL_PTR_KEYS: libc::c_ulong = 0x0f;
+            let _ = libc::prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_ALL_PTR_KEYS, 0, 0, 0);
+        }
+
         let probe = pointer_auth_is_inert as *const () as u64;
         let mut signed = probe;
         // SAFETY: `pacia` only rewrites its register operand; on a CPU without
-        // pointer authentication the encoding is a hint and executes as a nop.
+        // pointer authentication (or with PAC keys disabled above) it executes
+        // as a nop.
         unsafe {
             core::arch::asm!(
                 "hint #8", // pacia1716: sign x17 with modifier x16
@@ -184,6 +199,9 @@ impl Native {
         let openal = crate::openal::provider();
         let dsc = crate::dsc::DscProvider::for_cpu_type(HostSpec::CPU_TYPE);
         if let Some(dsc) = &dsc {
+            // Ensure PAC keys are disabled before executing arm64e DSC code
+            // even when the main guest binary itself is plain arm64.
+            let _ = pointer_auth_is_inert();
             let bottom_floor: [&dyn SymbolProvider; 4] =
                 [&runtime, &platform, &dyld, &frameworks];
             dsc.runtime().patch_bottom_floor_once(&bottom_floor);
