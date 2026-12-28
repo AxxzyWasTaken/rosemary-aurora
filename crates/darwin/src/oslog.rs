@@ -290,7 +290,10 @@ unsafe extern "C" fn os_log_create(
 }
 
 /// `bool os_log_type_enabled(os_log_t, os_log_type_t)`
-unsafe extern "C" fn os_log_type_enabled(_log: *const c_void, kind: u8) -> bool {
+unsafe extern "C" fn os_log_type_enabled(log: *const c_void, kind: u8) -> bool {
+    if log as usize == crate::data::disabled_log_address() {
+        return false;
+    }
     kind != log_type::DEBUG || debug_enabled()
 }
 
@@ -481,6 +484,65 @@ unsafe extern "C" fn os_activity_scope_enter(_activity: *mut c_void, state: *mut
 
 unsafe extern "C" fn os_activity_scope_leave(_state: *mut u64) {}
 
+/// `bool os_signpost_enabled(os_log_t log)`: signposts are disabled so
+/// instrument-only call sites take their fast skip branch.
+unsafe extern "C" fn os_signpost_enabled(_log: *const c_void) -> bool {
+    false
+}
+
+/// `os_signpost_id_t os_signpost_id_generate(os_log_t log)`: monotonic non-zero id.
+unsafe extern "C" fn os_signpost_id_generate(_log: *const c_void) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `os_signpost_id_t os_signpost_id_make_with_pointer(os_log_t log, const void *ptr)`.
+unsafe extern "C" fn os_signpost_id_make_with_pointer(
+    _log: *const c_void,
+    ptr: *const c_void,
+) -> u64 {
+    ptr as usize as u64
+}
+
+/// `void _os_signpost_emit_with_name_impl(...)`: no-op.
+unsafe extern "C" fn _os_signpost_emit_with_name_impl(
+    _dso: *const c_void,
+    _log: *const c_void,
+    _kind: u8,
+    _spid: u64,
+    _name: *const c_char,
+    _format: *const c_char,
+    _buffer: *const u8,
+    _size: u32,
+) {
+}
+
+/// `size_t _os_log_pack_size(size_t os_log_format_buffer_size)`.
+unsafe extern "C" fn _os_log_pack_size(size: usize) -> usize {
+    size.saturating_add(64)
+}
+
+/// `uint8_t *_os_log_pack_fill(os_log_pack_t pack, size_t size, int saved_errno,
+/// const void *dso, const char *fmt)`.
+unsafe extern "C" fn _os_log_pack_fill(
+    pack: *mut u8,
+    size: usize,
+    _saved_errno: i32,
+    _dso: *const c_void,
+    _fmt: *const c_char,
+) -> *mut u8 {
+    if !pack.is_null() && size > 0 {
+        // SAFETY: caller provides writable `pack` of `size` bytes.
+        unsafe { std::ptr::write_bytes(pack, 0, size) };
+    }
+    pack
+}
+
+/// `bool os_log_shim_enabled(void *addr)`.
+unsafe extern "C" fn os_log_shim_enabled(_addr: *const c_void) -> bool {
+    false
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_TRACE {
         "os_log_create" => os_log_create,
@@ -497,6 +559,13 @@ exports::exports! {
         "_os_activity_create" => _os_activity_create,
         "os_activity_scope_enter" => os_activity_scope_enter,
         "os_activity_scope_leave" => os_activity_scope_leave,
+        "os_signpost_enabled" => os_signpost_enabled,
+        "os_signpost_id_generate" => os_signpost_id_generate,
+        "os_signpost_id_make_with_pointer" => os_signpost_id_make_with_pointer,
+        "_os_signpost_emit_with_name_impl" => _os_signpost_emit_with_name_impl,
+        "_os_log_pack_size" => _os_log_pack_size,
+        "_os_log_pack_fill" => _os_log_pack_fill,
+        "os_log_shim_enabled" => os_log_shim_enabled,
     }
     functions in crate::library::DISPATCH {
         "os_retain" => os_retain,
@@ -619,6 +688,18 @@ mod tests {
                 os_log_type_enabled(std::ptr::null(), log_type::DEBUG),
                 debug_enabled()
             );
+            let disabled = crate::data::disabled_log_address() as *const c_void;
+            assert!(!os_log_type_enabled(disabled, log_type::DEFAULT));
+            assert!(!os_log_type_enabled(disabled, log_type::ERROR));
+            assert!(!os_signpost_enabled(std::ptr::null()));
+            let id1 = os_signpost_id_generate(std::ptr::null());
+            let id2 = os_signpost_id_generate(std::ptr::null());
+            assert!(id1 > 0 && id2 > id1);
+            assert_eq!(
+                os_signpost_id_make_with_pointer(std::ptr::null(), 0x1234 as *const c_void),
+                0x1234
+            );
+            assert!(_os_log_pack_size(16) >= 16);
         }
     }
 }

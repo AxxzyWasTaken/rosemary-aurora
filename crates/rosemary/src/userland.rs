@@ -6,6 +6,48 @@ use prefix::layout::Prefix;
 
 use crate::cxxlib::Flavor;
 
+/// System libraries that MUST be served by Rosemary's built-in Rust providers
+/// rather than loaded as guest Mach-O images from `<prefix>/root/` or
+/// `<prefix>/overlay/`.
+///
+/// PureDarwin's `libdispatch.dylib` reads `TPIDR_EL0` assuming Darwin's
+/// per-CPU/TSD slot; on Linux ARM64 `TPIDR_EL0` holds glibc pthread TLS,
+/// causing an immediate segfault (`+0x1cdc4`) in GUI apps such as IINA.
+const HOST_OWNED_SYSTEM_LIBS: &[&str] = &["/usr/lib/system/libdispatch.dylib"];
+
+/// Opt-in debugging override that lets listed host-owned system libraries load
+/// from `<prefix>/root/` or `<prefix>/overlay/`.
+///
+/// Accepts `"1"`, `"true"`, `"all"`, or a comma-separated list of install names
+/// or basenames (e.g. `ROSEMARY_ALLOW_ROOT_SYSTEM_LIBS=libdispatch.dylib`).
+pub const ALLOW_ROOT_SYSTEM_LIBS_ENV: &str = "ROSEMARY_ALLOW_ROOT_SYSTEM_LIBS";
+
+fn root_override_allows(value: &str, install_name: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+        return false;
+    }
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("all")
+    {
+        return true;
+    }
+    let basename = install_name.rsplit('/').next().unwrap_or(install_name);
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .any(|entry| !entry.is_empty() && (entry == install_name || entry == basename))
+}
+
+/// Whether `ALLOW_ROOT_SYSTEM_LIBS_ENV` explicitly permits loading
+/// `install_name` from `<prefix>/root/` or `<prefix>/overlay/`.
+pub(crate) fn root_system_lib_allowed(install_name: &str) -> bool {
+    std::env::var(ALLOW_ROOT_SYSTEM_LIBS_ENV)
+        .ok()
+        .is_some_and(|value| root_override_allows(&value, install_name))
+}
+
 /// A [`DylibSource`] that answers system userland libraries out of the current
 /// prefix — checking an optional `<prefix>/overlay/` directory ahead of
 /// `<prefix>/root/` so Swift/OpenSwiftUI Mach-O overlays layer cleanly on top
@@ -16,6 +58,8 @@ pub struct BaseLibraries<S> {
     /// Optional explicit prefix override (used by unit tests to avoid mutating
     /// process-global `ROSEMARY_PREFIX` state).
     prefix: Option<Prefix>,
+    /// Optional explicit `ROSEMARY_ALLOW_ROOT_SYSTEM_LIBS` override for tests.
+    allow_root_override: Option<String>,
 }
 
 impl<S> BaseLibraries<S> {
@@ -24,6 +68,7 @@ impl<S> BaseLibraries<S> {
             inner,
             flavor,
             prefix: None,
+            allow_root_override: None,
         }
     }
 
@@ -33,7 +78,34 @@ impl<S> BaseLibraries<S> {
             inner,
             flavor,
             prefix: Some(prefix),
+            allow_root_override: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_prefix_and_override(
+        inner: S,
+        flavor: Flavor,
+        prefix: Prefix,
+        allow_root_override: Option<&str>,
+    ) -> Self {
+        Self {
+            inner,
+            flavor,
+            prefix: Some(prefix),
+            allow_root_override: allow_root_override.map(str::to_owned),
+        }
+    }
+
+    fn is_host_owned_system_lib(&self, install_name: &str) -> bool {
+        if !HOST_OWNED_SYSTEM_LIBS.contains(&install_name) {
+            return false;
+        }
+        let overridden = match &self.allow_root_override {
+            Some(value) => root_override_allows(value, install_name),
+            None => root_system_lib_allowed(install_name),
+        };
+        !overridden
     }
 
     fn overlay_candidate(&self, install_name: &str) -> Option<PathBuf> {
@@ -75,12 +147,27 @@ fn trace_overlay_hit(install_name: &str, path: &std::path::Path) {
     }
 }
 
+fn trace_host_owned_skip(install_name: &str) {
+    let enabled = |var: &str| {
+        std::env::var_os(var).is_some_and(|value| value != "0" && !value.is_empty())
+    };
+    if enabled("ROSEMARY_TRACE_PREFIX") || enabled("ROSEMARY_TRACE_VM") {
+        eprintln!(
+            "prefix: skipping host-owned {install_name} (falling through to built-in provider)"
+        );
+    }
+}
+
 impl<S: DylibSource> DylibSource for BaseLibraries<S> {
     fn fetch(&mut self, request: &DylibRequest<'_>) -> Result<Option<FetchedDylib>> {
         if let Ok(lib) = self.inner.fetch(request)
             && lib.is_some()
         {
             return Ok(lib);
+        }
+        if self.is_host_owned_system_lib(request.install_name) {
+            trace_host_owned_skip(request.install_name);
+            return Ok(None);
         }
         if let Some(overlay) = self.overlay_candidate(request.install_name)
             && let Some(fetched) = self.try_load(&overlay)
@@ -204,6 +291,97 @@ mod tests {
                 .expect("fetch succeeds")
                 .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn host_owned_libdispatch_skips_root_and_overlay_by_default() {
+        let scratch = std::env::temp_dir().join(format!(
+            "rosemary-userland-libdispatch-skip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let prefix = Prefix::at(&scratch);
+
+        let dispatch = "/usr/lib/system/libdispatch.dylib";
+        let other = "/usr/lib/libBaseHelper.dylib";
+
+        let root_dispatch = prefix.drive().join("usr/lib/system/libdispatch.dylib");
+        let overlay_dispatch = prefix.overlay().join("usr/lib/system/libdispatch.dylib");
+        let root_other = prefix.drive().join("usr/lib/libBaseHelper.dylib");
+
+        std::fs::create_dir_all(root_dispatch.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(overlay_dispatch.parent().unwrap()).unwrap();
+        std::fs::write(&root_dispatch, fake_dylib(Flavor::Arm, b"PUREDARWIN")).unwrap();
+        std::fs::write(&overlay_dispatch, fake_dylib(Flavor::Arm, b"OVERLAYDISP")).unwrap();
+        std::fs::write(&root_other, fake_dylib(Flavor::Arm, b"OTHER")).unwrap();
+
+        let mut source =
+            BaseLibraries::with_prefix_and_override(EmptySource, Flavor::Arm, prefix, Some(""));
+
+        // Host-owned libdispatch.dylib must NOT be fetched from root/ or overlay/,
+        // so linking falls through to Rosemary's Rust darwin::dispatch provider.
+        assert!(
+            source
+                .fetch(&request(dispatch))
+                .expect("fetch succeeds")
+                .is_none()
+        );
+
+        // Non-host-owned libraries in root/ continue to load normally.
+        let hit = source
+            .fetch(&request(other))
+            .expect("fetch succeeds")
+            .expect("other dylib loaded");
+        assert!(hit.bytes.ends_with(b"OTHER"));
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn host_owned_system_lib_can_be_overridden_for_debugging() {
+        let scratch = std::env::temp_dir().join(format!(
+            "rosemary-userland-libdispatch-override-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let prefix = Prefix::at(&scratch);
+
+        let dispatch = "/usr/lib/system/libdispatch.dylib";
+        let root_dispatch = prefix.drive().join("usr/lib/system/libdispatch.dylib");
+        std::fs::create_dir_all(root_dispatch.parent().unwrap()).unwrap();
+        std::fs::write(&root_dispatch, fake_dylib(Flavor::Arm, b"PUREDARWIN")).unwrap();
+
+        for allow in ["1", "all", "libdispatch.dylib", dispatch] {
+            let mut source = BaseLibraries::with_prefix_and_override(
+                EmptySource,
+                Flavor::Arm,
+                Prefix::at(&scratch),
+                Some(allow),
+            );
+            let hit = source
+                .fetch(&request(dispatch))
+                .expect("fetch succeeds")
+                .unwrap_or_else(|| panic!("override {allow:?} should permit root libdispatch"));
+            assert!(hit.bytes.ends_with(b"PUREDARWIN"));
+        }
+
+        for deny in ["0", "false", "libother.dylib"] {
+            let mut source = BaseLibraries::with_prefix_and_override(
+                EmptySource,
+                Flavor::Arm,
+                Prefix::at(&scratch),
+                Some(deny),
+            );
+            assert!(
+                source
+                    .fetch(&request(dispatch))
+                    .expect("fetch succeeds")
+                    .is_none(),
+                "override {deny:?} should still skip libdispatch"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&scratch);
     }

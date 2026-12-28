@@ -67,6 +67,11 @@ exports::exports! {
         "xpc_string_get_length" => xpc_string_get_length,
         "xpc_uuid_create" => xpc_uuid_create,
         "xpc_uuid_get_bytes" => xpc_uuid_get_bytes,
+        "xpc_fd_create" => xpc_fd_create,
+        "xpc_fd_dup" => xpc_fd_dup,
+        "xpc_shmem_create" => xpc_shmem_create,
+        "xpc_shmem_map" => xpc_shmem_map,
+        "xpc_data_create_with_dispatch_data" => xpc_data_create_with_dispatch_data,
 
         "xpc_dictionary_create" => xpc_dictionary_create,
         "xpc_dictionary_create_empty" => xpc_dictionary_create_empty,
@@ -94,6 +99,13 @@ exports::exports! {
         "xpc_dictionary_get_uuid" => xpc_dictionary_get_uuid,
         "xpc_dictionary_get_dictionary" => xpc_dictionary_get_dictionary,
         "xpc_dictionary_get_array" => xpc_dictionary_get_array,
+        "xpc_dictionary_set_fd" => xpc_dictionary_set_fd,
+        "xpc_dictionary_dup_fd" => xpc_dictionary_dup_fd,
+        "xpc_dictionary_get_audit_token" => xpc_dictionary_get_audit_token,
+        "xpc_dictionary_create_connection" => xpc_dictionary_create_connection,
+        "xpc_dictionary_set_connection" => xpc_dictionary_set_connection,
+        "xpc_dictionary_set_mach_send" => xpc_dictionary_set_mach_send,
+        "xpc_dictionary_copy_mach_send" => xpc_dictionary_copy_mach_send,
 
         "xpc_array_create" => xpc_array_create,
         "xpc_array_create_empty" => xpc_array_create_empty,
@@ -118,6 +130,8 @@ exports::exports! {
         "xpc_array_get_data" => xpc_array_get_data,
         "xpc_array_get_dictionary" => xpc_array_get_dictionary,
         "xpc_array_get_array" => xpc_array_get_array,
+        "xpc_array_set_uuid" => xpc_array_set_uuid,
+        "xpc_array_get_uuid" => xpc_array_get_uuid,
 
         "xpc_connection_create" => xpc_connection_create,
         "xpc_connection_create_mach_service" => xpc_connection_create_mach_service,
@@ -142,6 +156,29 @@ exports::exports! {
         "xpc_connection_get_context" => xpc_connection_get_context,
         "xpc_connection_set_finalizer_f" => xpc_connection_set_finalizer_f,
         "xpc_connection_copy_entitlement_value" => xpc_connection_copy_entitlement_value,
+        "xpc_connection_get_audit_token" => xpc_connection_get_audit_token,
+        "xpc_connection_set_legacy" => xpc_connection_set_legacy,
+        "xpc_connection_set_privileged" => xpc_connection_set_privileged,
+        "xpc_connection_get_bs_type" => xpc_connection_get_bs_type,
+
+        "xpc_transaction_begin" => xpc_transaction_begin,
+        "xpc_transaction_end" => xpc_transaction_end,
+        "os_transaction_create" => os_transaction_create,
+        "os_transaction_copy_description" => os_transaction_copy_description,
+        "xpc_copy_entitlements_for_self" => xpc_copy_entitlements_for_self,
+        "xpc_copy_entitlements_for_pid" => xpc_copy_entitlements_for_pid,
+        "xpc_copy_entitlement_for_self" => xpc_copy_entitlement_for_self,
+        "_xpc_runtime_is_app_sandboxed" => _xpc_runtime_is_app_sandboxed,
+        "xpc_copy_bootstrap" => xpc_copy_bootstrap,
+        "xpc_copy_event" => xpc_copy_event,
+        "xpc_set_event" => xpc_set_event,
+        "xpc_set_event_stream_handler" => xpc_set_event_stream_handler,
+        "xpc_create_from_plist" => xpc_create_from_plist,
+        "xpc_pipe_create" => xpc_pipe_create,
+        "xpc_pipe_create_from_port" => xpc_pipe_create_from_port,
+        "xpc_pipe_routine" => xpc_pipe_routine,
+        "xpc_pipe_routine_with_flags" => xpc_pipe_routine_with_flags,
+        "xpc_pipe_invalidate" => xpc_pipe_invalidate,
     }
     // `XPC_TYPE_*`, `XPC_BOOL_*` and `XPC_ERROR_*` are the addresses of these
     // symbols, compared by the guest without a call.
@@ -169,5 +206,76 @@ exports::exports! {
         "__xpc_error_termination_imminent" => error_termination_imminent(),
         "__xpc_error_key_description" => ERROR_KEY_DESCRIPTION.address(),
         "__xpc_event_key_name" => EVENT_KEY_NAME.address(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xpc_fd_shmem_transactions_and_audit_tokens_work() {
+        // SAFETY: self-contained local handles and valid C strings.
+        unsafe {
+            // File descriptor duplication & dictionary storage
+            let mut fds = [-1i32; 2];
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let dict = xpc_dictionary_create_empty();
+            xpc_dictionary_set_fd(dict, c"read_end".as_ptr(), fds[0]);
+            let duped = xpc_dictionary_dup_fd(dict, c"read_end".as_ptr());
+            assert!(duped >= 0 && duped != fds[0]);
+            assert_eq!(xpc_dictionary_dup_fd(dict, c"missing".as_ptr()), -1);
+            libc::close(duped);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+
+            // Audit token populated with current process PID
+            let mut token = [0u32; 8];
+            xpc_dictionary_get_audit_token(dict, token.as_mut_ptr());
+            assert_eq!(token[5], libc::getpid() as u32);
+            xpc_release(dict);
+
+            // Shared memory create + map
+            let payload = [0x11u8, 0x22, 0x33, 0x44];
+            let shmem = xpc_shmem_create(payload.as_ptr().cast(), payload.len());
+            assert_eq!(xpc_get_type(shmem), Type::Shmem.token());
+            let mut mapped = std::ptr::null_mut();
+            let size = xpc_shmem_map(shmem, &mut mapped);
+            assert_eq!(size, payload.len());
+            assert!(!mapped.is_null());
+            assert_eq!(std::slice::from_raw_parts(mapped.cast::<u8>(), size), payload);
+            libc::munmap(mapped, size);
+            xpc_release(shmem);
+
+            // Transactions & entitlements & sandbox & pipe fallback
+            xpc_transaction_begin();
+            xpc_transaction_end();
+            let tx = os_transaction_create(c"com.example.work".as_ptr());
+            assert_ne!(tx, 0);
+            let desc = os_transaction_copy_description(tx);
+            assert!(!desc.is_null());
+            assert_eq!(CStr::from_ptr(desc), c"com.example.work");
+            crate::heap::free(desc.cast());
+            xpc_release(tx);
+
+            let ent = xpc_copy_entitlements_for_self();
+            assert_eq!(xpc_get_type(ent), Type::Dictionary.token());
+            assert_eq!(xpc_dictionary_get_count(ent), 0);
+            xpc_release(ent);
+            assert!(!_xpc_runtime_is_app_sandboxed());
+
+            let mut reply = 99u64;
+            assert_eq!(xpc_pipe_routine(0, 0, &mut reply), libc::EPIPE);
+            assert_eq!(reply, 0);
+
+            // Array UUID
+            let arr = xpc_array_create_empty();
+            let uuid = [7u8; 16];
+            xpc_array_set_uuid(arr, usize::MAX, uuid.as_ptr());
+            let got = xpc_array_get_uuid(arr, 0);
+            assert!(!got.is_null());
+            assert_eq!(std::slice::from_raw_parts(got, 16), uuid);
+            xpc_release(arr);
+        }
     }
 }

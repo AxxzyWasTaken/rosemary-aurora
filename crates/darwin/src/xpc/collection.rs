@@ -538,6 +538,85 @@ pub unsafe extern "C" fn xpc_dictionary_get_array(
     }
 }
 
+pub unsafe extern "C" fn xpc_dictionary_set_fd(
+    dictionary_handle: Handle,
+    key: *const c_char,
+    fd: i32,
+) {
+    if let (Some(d), Some(key)) = unsafe { (dictionary(dictionary_handle), c_string(key)) } {
+        let obj = object::xpc_fd_create(fd);
+        if obj != 0 {
+            d.set_owned(key, obj);
+        }
+    }
+}
+
+pub unsafe extern "C" fn xpc_dictionary_dup_fd(
+    dictionary_handle: Handle,
+    key: *const c_char,
+) -> i32 {
+    match unsafe { (dictionary(dictionary_handle), c_string(key)) } {
+        (Some(d), Some(key)) => unsafe { object::xpc_fd_dup(d.get(key)) },
+        _ => -1,
+    }
+}
+
+/// `void xpc_dictionary_get_audit_token(xpc_object_t xdict, audit_token_t *token)`.
+pub unsafe extern "C" fn xpc_dictionary_get_audit_token(
+    dictionary_handle: Handle,
+    token: *mut u32,
+) {
+    if token.is_null() {
+        return;
+    }
+    let words = match unsafe { dictionary(dictionary_handle) }.and_then(Dictionary::origin) {
+        Some(origin) => super::connection::audit_token_of(origin.connection),
+        None => super::connection::current_audit_token(),
+    };
+    // SAFETY: `audit_token_t` is `unsigned int val[8]`.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), token, 8) };
+}
+
+/// `xpc_connection_t xpc_dictionary_create_connection(xpc_object_t xdict, const char *key)`.
+pub unsafe extern "C" fn xpc_dictionary_create_connection(
+    dictionary_handle: Handle,
+    key: *const c_char,
+) -> Handle {
+    let endpoint = unsafe { xpc_dictionary_get_value(dictionary_handle, key) };
+    unsafe { super::connection::xpc_connection_create_from_endpoint(endpoint) }
+}
+
+/// `void xpc_dictionary_set_connection(xpc_object_t xdict, const char *key, xpc_connection_t conn)`.
+pub unsafe extern "C" fn xpc_dictionary_set_connection(
+    dictionary_handle: Handle,
+    key: *const c_char,
+    conn: Handle,
+) {
+    if let (Some(d), Some(key)) = unsafe { (dictionary(dictionary_handle), c_string(key)) } {
+        let endpoint = unsafe { super::connection::xpc_endpoint_create(conn) };
+        if endpoint != 0 {
+            d.set_owned(key, endpoint);
+        }
+    }
+}
+
+/// `void xpc_dictionary_set_mach_send(xpc_object_t xdict, const char *key, mach_port_t port)`.
+pub unsafe extern "C" fn xpc_dictionary_set_mach_send(
+    dictionary_handle: Handle,
+    key: *const c_char,
+    port: u32,
+) {
+    unsafe { xpc_dictionary_set_uint64(dictionary_handle, key, u64::from(port)) };
+}
+
+/// `mach_port_t xpc_dictionary_copy_mach_send(xpc_object_t xdict, const char *key)`.
+pub unsafe extern "C" fn xpc_dictionary_copy_mach_send(
+    dictionary_handle: Handle,
+    key: *const c_char,
+) -> u32 {
+    unsafe { xpc_dictionary_get_uint64(dictionary_handle, key) as u32 }
+}
+
 /// # Safety
 ///
 /// `objects` addresses `count` elements, or `count` is zero.
@@ -698,5 +777,24 @@ pub unsafe extern "C" fn xpc_array_get_array(array_handle: Handle, index: usize)
     match unsafe { object::value(value) } {
         Some(Value::Array(_)) => value,
         _ => 0,
+    }
+}
+
+/// # Safety
+///
+/// `uuid` addresses 16 readable bytes.
+pub unsafe extern "C" fn xpc_array_set_uuid(array_handle: Handle, index: usize, uuid: *const u8) {
+    if let Some(a) = unsafe { array(array_handle) } {
+        let value = unsafe { object::xpc_uuid_create(uuid) };
+        if value != 0 {
+            a.set_owned(index, value);
+        }
+    }
+}
+
+pub unsafe extern "C" fn xpc_array_get_uuid(array_handle: Handle, index: usize) -> *const u8 {
+    match unsafe { array(array_handle) } {
+        Some(a) => unsafe { object::xpc_uuid_get_bytes(a.get(index)) },
+        None => std::ptr::null(),
     }
 }

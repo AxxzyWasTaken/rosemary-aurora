@@ -809,6 +809,26 @@ pub unsafe extern "C" fn cpu_number_np(out: u64) -> i32 {
     0
 }
 
+/// `int pthread_is_threaded_np(void)`: non-zero if the process is or may be
+/// multithreaded. Reporting `1` is always safe and matches Foundation /
+/// CoreFoundation locking assumptions once worker threads (dispatch/XPC) exist.
+pub extern "C" fn is_threaded_np() -> i32 {
+    1
+}
+
+/// `int pthread_self_is_exiting_np(void)`: zero for live threads.
+pub extern "C" fn self_is_exiting_np() -> i32 {
+    0
+}
+
+/// `pthread_introspection_hook_t pthread_introspection_hook_install(pthread_introspection_hook_t)`:
+/// atomically swaps the installed hook and returns the previous one (`libobjc`
+/// calls this in `_objc_init`).
+pub extern "C" fn introspection_hook_install(hook: u64) -> u64 {
+    static HOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    HOOK.swap(hook, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// A null thread means the calling one. macOS supplies its kernel thread id;
 /// other hosts use the id published with the thread's handle.
 ///
@@ -1481,6 +1501,9 @@ exports::exports! {
         "pthread_setname_np" => setname_np,
         "pthread_getname_np" => getname_np,
         "pthread_main_np" => main_np,
+        "pthread_is_threaded_np" => is_threaded_np,
+        "pthread_self_is_exiting_np" => self_is_exiting_np,
+        "pthread_introspection_hook_install" => introspection_hook_install,
         "pthread_jit_write_protect_np" => jit_write_protect_np,
         "pthread_threadid_np" => threadid_np,
         #[cfg(not(target_os = "macos"))]
@@ -2227,5 +2250,13 @@ mod tests {
             assert_eq!(join(thread, (&raw mut result) as u64), 0);
         }
         assert_eq!(result, u64::MAX);
+    }
+
+    #[test]
+    fn pthread_stock_introspection_and_state_queries() {
+        assert_eq!(is_threaded_np(), 1);
+        assert_eq!(self_is_exiting_np(), 0);
+        let prev = introspection_hook_install(0xdead_beef);
+        assert_eq!(introspection_hook_install(prev), 0xdead_beef);
     }
 }

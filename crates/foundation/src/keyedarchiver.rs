@@ -16,7 +16,7 @@ use corefoundation::plist::Value;
 use objc::object::Id;
 use objc::sel::Sel;
 
-use crate::define::class_methods;
+use crate::define::{class_methods, methods};
 use crate::unarchiver::{Archive, Uid};
 
 /// `NSKeyedArchiver`'s archive format version.
@@ -535,11 +535,395 @@ unsafe extern "C" fn unarchived_object_of_classes(
     unsafe { unarchived(data, &allowed, error) }
 }
 
+/// `NSPropertyListBinaryFormat_v1_0`, from `<Foundation/NSPropertyList.h>`.
+const BINARY_PLIST_FORMAT: u64 = 200;
+
+/// Instance layout for `NSKeyedArchiver`.
+#[repr(C)]
+struct ArchiverBody {
+    isa: *const objc::class::Class,
+    state: *mut ArchiverState,
+}
+
+struct ArchiverState {
+    requires_secure_coding: bool,
+    output_format: u64,
+    encoder: Encoder,
+    top: BTreeMap<String, Value>,
+    finished: bool,
+    encoded_data: Vec<u8>,
+    mutable_data: Id,
+    error: Id,
+}
+
+impl ArchiverState {
+    fn new(requires_secure_coding: bool, mutable_data: Id) -> Self {
+        Self {
+            requires_secure_coding,
+            output_format: BINARY_PLIST_FORMAT,
+            encoder: Encoder::new(),
+            top: BTreeMap::new(),
+            finished: false,
+            encoded_data: Vec::new(),
+            mutable_data,
+            error: std::ptr::null_mut(),
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut document = BTreeMap::new();
+        document.insert(
+            "$archiver".to_owned(),
+            Value::String("NSKeyedArchiver".to_owned()),
+        );
+        document.insert("$version".to_owned(), Value::Integer(ARCHIVE_VERSION));
+        document.insert("$top".to_owned(), Value::Dictionary(self.top.clone()));
+        document.insert(
+            "$objects".to_owned(),
+            Value::Array(self.encoder.objects.clone()),
+        );
+        self.encoded_data = corefoundation::plist::write_binary(&Value::Dictionary(document));
+        self.finished = true;
+        if !self.mutable_data.is_null() && !self.encoded_data.is_empty() {
+            // SAFETY: `mutable_data` is an `NSMutableData` retained at init time,
+            // and `-appendBytes:length:` is `void (id, SEL, const void *, NSUInteger)`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, *const u8, usize) =
+                    std::mem::transmute(objc::msg::entry());
+                f(
+                    self.mutable_data,
+                    objc::sel::get("appendBytes:length:"),
+                    self.encoded_data.as_ptr(),
+                    self.encoded_data.len(),
+                );
+            }
+        }
+    }
+
+    fn record_error(&mut self, error: Id) {
+        let old = std::mem::replace(&mut self.error, objc::arc::retain(error));
+        objc::arc::release(old);
+    }
+}
+
+unsafe fn archiver_state<'a>(receiver: Id) -> Option<&'a mut ArchiverState> {
+    if receiver.is_null() {
+        return None;
+    }
+    let body = receiver as *mut ArchiverBody;
+    // SAFETY: `receiver` is an `NSKeyedArchiver` allocated with `size_of::<ArchiverBody>()`.
+    unsafe {
+        if (*body).state.is_null() {
+            (*body).state = Box::into_raw(Box::new(ArchiverState::new(false, std::ptr::null_mut())));
+        }
+        Some(&mut *(*body).state)
+    }
+}
+
+unsafe fn key_string(key: Id) -> Option<String> {
+    if key.is_null() {
+        return None;
+    }
+    // SAFETY: `key` is a live `NSString`.
+    unsafe { corefoundation::string::as_string(key as CFTypeRef) }
+        .map(|s| String::from_utf8_lossy(&s.utf8()).into_owned())
+}
+
+/// `-[NSKeyedArchiver initRequiringSecureCoding:]`.
+unsafe extern "C" fn archiver_init_requiring_secure_coding(
+    receiver: Id,
+    _sel: Sel,
+    requires_secure_coding: bool,
+) -> Id {
+    if receiver.is_null() {
+        return std::ptr::null_mut();
+    }
+    let body = receiver as *mut ArchiverBody;
+    // SAFETY: `receiver` is an `NSKeyedArchiver` with `ArchiverBody` layout.
+    unsafe {
+        if !(*body).state.is_null() {
+            let old = Box::from_raw((*body).state);
+            objc::arc::release(old.mutable_data);
+            objc::arc::release(old.error);
+        }
+        (*body).state = Box::into_raw(Box::new(ArchiverState::new(
+            requires_secure_coding,
+            std::ptr::null_mut(),
+        )));
+    }
+    receiver
+}
+
+/// `-[NSKeyedArchiver init]`.
+unsafe extern "C" fn archiver_init(receiver: Id, sel: Sel) -> Id {
+    // SAFETY: delegates to `initRequiringSecureCoding:NO`.
+    unsafe { archiver_init_requiring_secure_coding(receiver, sel, false) }
+}
+
+/// `-[NSKeyedArchiver initForWritingWithMutableData:]`.
+unsafe extern "C" fn archiver_init_for_writing_with_mutable_data(
+    receiver: Id,
+    _sel: Sel,
+    data: Id,
+) -> Id {
+    if receiver.is_null() {
+        return std::ptr::null_mut();
+    }
+    let body = receiver as *mut ArchiverBody;
+    // SAFETY: `receiver` is an `NSKeyedArchiver` with `ArchiverBody` layout.
+    unsafe {
+        if !(*body).state.is_null() {
+            let old = Box::from_raw((*body).state);
+            objc::arc::release(old.mutable_data);
+            objc::arc::release(old.error);
+        }
+        (*body).state = Box::into_raw(Box::new(ArchiverState::new(false, objc::arc::retain(data))));
+    }
+    receiver
+}
+
+unsafe extern "C" fn archiver_dealloc(receiver: Id, _sel: Sel) {
+    if !receiver.is_null() {
+        let body = receiver as *mut ArchiverBody;
+        // SAFETY: last reference gone; `state` came from `Box::into_raw`.
+        unsafe {
+            if !(*body).state.is_null() {
+                let state = Box::from_raw((*body).state);
+                objc::arc::release(state.mutable_data);
+                objc::arc::release(state.error);
+                (*body).state = std::ptr::null_mut();
+            }
+        }
+    }
+    objc::arc::finalize(receiver);
+}
+
+unsafe extern "C" fn archiver_requires_secure_coding(receiver: Id, _sel: Sel) -> bool {
+    // SAFETY: `receiver` is an `NSKeyedArchiver`.
+    unsafe { archiver_state(receiver) }.is_some_and(|s| s.requires_secure_coding)
+}
+
+unsafe extern "C" fn archiver_set_requires_secure_coding(
+    receiver: Id,
+    _sel: Sel,
+    requires_secure_coding: bool,
+) {
+    // SAFETY: `receiver` is an `NSKeyedArchiver`.
+    if let Some(state) = unsafe { archiver_state(receiver) } {
+        state.requires_secure_coding = requires_secure_coding;
+    }
+}
+
+unsafe extern "C" fn archiver_allows_keyed_coding(_receiver: Id, _sel: Sel) -> bool {
+    true
+}
+
+unsafe extern "C" fn archiver_output_format(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: `receiver` is an `NSKeyedArchiver`.
+    unsafe { archiver_state(receiver) }.map_or(BINARY_PLIST_FORMAT, |s| s.output_format)
+}
+
+unsafe extern "C" fn archiver_set_output_format(receiver: Id, _sel: Sel, format: u64) {
+    // SAFETY: `receiver` is an `NSKeyedArchiver`.
+    if let Some(state) = unsafe { archiver_state(receiver) } {
+        state.output_format = format;
+    }
+}
+
+unsafe extern "C" fn archiver_encode_object_for_key(
+    receiver: Id,
+    _sel: Sel,
+    object: Id,
+    key: Id,
+) {
+    let (Some(state), Some(key)) = (unsafe { archiver_state(receiver) }, unsafe {
+        key_string(key)
+    }) else {
+        return;
+    };
+    if state.finished {
+        return;
+    }
+    match state.encoder.encode(object as CFTypeRef, 0) {
+        Ok(uid) => {
+            state.top.insert(key, Value::Uid(uid));
+        }
+        Err(why) => {
+            let err = crate::error::make(COCOA_ERROR_DOMAIN, CODER_INVALID_VALUE_ERROR, &why);
+            state.record_error(err);
+            state.top.insert(key, Value::Uid(0));
+        }
+    }
+}
+
+unsafe extern "C" fn archiver_encode_conditional_object_for_key(
+    receiver: Id,
+    _sel: Sel,
+    object: Id,
+    key: Id,
+) {
+    let (Some(state), Some(key)) = (unsafe { archiver_state(receiver) }, unsafe {
+        key_string(key)
+    }) else {
+        return;
+    };
+    if state.finished {
+        return;
+    }
+    let uid = state
+        .encoder
+        .written
+        .get(&(object as usize))
+        .copied()
+        .unwrap_or(0);
+    state.top.insert(key, Value::Uid(uid));
+}
+
+unsafe extern "C" fn archiver_encode_bool_for_key(receiver: Id, _sel: Sel, value: bool, key: Id) {
+    let (Some(state), Some(key)) = (unsafe { archiver_state(receiver) }, unsafe {
+        key_string(key)
+    }) else {
+        return;
+    };
+    if !state.finished {
+        state.top.insert(key, Value::Bool(value));
+    }
+}
+
+unsafe extern "C" fn archiver_encode_int32_for_key(receiver: Id, _sel: Sel, value: i32, key: Id) {
+    let (Some(state), Some(key)) = (unsafe { archiver_state(receiver) }, unsafe {
+        key_string(key)
+    }) else {
+        return;
+    };
+    if !state.finished {
+        state.top.insert(key, Value::Integer(i64::from(value)));
+    }
+}
+
+unsafe extern "C" fn archiver_encode_int64_for_key(receiver: Id, _sel: Sel, value: i64, key: Id) {
+    let (Some(state), Some(key)) = (unsafe { archiver_state(receiver) }, unsafe {
+        key_string(key)
+    }) else {
+        return;
+    };
+    if !state.finished {
+        state.top.insert(key, Value::Integer(value));
+    }
+}
+
+unsafe extern "C" fn archiver_encode_float_for_key(receiver: Id, _sel: Sel, value: f32, key: Id) {
+    let (Some(state), Some(key)) = (unsafe { archiver_state(receiver) }, unsafe {
+        key_string(key)
+    }) else {
+        return;
+    };
+    if !state.finished {
+        state.top.insert(key, Value::Real(f64::from(value)));
+    }
+}
+
+unsafe extern "C" fn archiver_encode_double_for_key(receiver: Id, _sel: Sel, value: f64, key: Id) {
+    let (Some(state), Some(key)) = (unsafe { archiver_state(receiver) }, unsafe {
+        key_string(key)
+    }) else {
+        return;
+    };
+    if !state.finished {
+        state.top.insert(key, Value::Real(value));
+    }
+}
+
+unsafe extern "C" fn archiver_encode_bytes_for_key(
+    receiver: Id,
+    _sel: Sel,
+    bytes: *const u8,
+    length: usize,
+    key: Id,
+) {
+    let (Some(state), Some(key)) = (unsafe { archiver_state(receiver) }, unsafe {
+        key_string(key)
+    }) else {
+        return;
+    };
+    if state.finished {
+        return;
+    }
+    let slice = match bytes.is_null() || length == 0 {
+        true => Vec::new(),
+        // SAFETY: caller provides `length` readable bytes.
+        false => unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec(),
+    };
+    state.top.insert(key, Value::Data(slice));
+}
+
+unsafe extern "C" fn archiver_finish_encoding(receiver: Id, _sel: Sel) {
+    // SAFETY: `receiver` is an `NSKeyedArchiver`.
+    if let Some(state) = unsafe { archiver_state(receiver) } {
+        state.finish();
+    }
+}
+
+unsafe extern "C" fn archiver_encoded_data(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: `receiver` is an `NSKeyedArchiver`.
+    let Some(state) = (unsafe { archiver_state(receiver) }) else {
+        return objc::arc::autorelease(collections::new_data(Vec::new()) as Id);
+    };
+    state.finish();
+    objc::arc::autorelease(collections::new_data(state.encoded_data.clone()) as Id)
+}
+
+unsafe extern "C" fn archiver_error(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: `receiver` is an `NSKeyedArchiver`.
+    let Some(state) = (unsafe { archiver_state(receiver) }) else {
+        return std::ptr::null_mut();
+    };
+    if state.error.is_null() {
+        return std::ptr::null_mut();
+    }
+    objc::arc::autorelease(objc::arc::retain(state.error))
+}
+
+unsafe extern "C" fn archiver_fail_with_error(receiver: Id, _sel: Sel, error: Id) {
+    // SAFETY: `receiver` is an `NSKeyedArchiver`.
+    if let Some(state) = unsafe { archiver_state(receiver) } {
+        state.record_error(error);
+    }
+}
+
 pub(crate) fn install() {
     let archiver =
-        corefoundation::base::register(c"NSKeyedArchiver", None, size_of::<usize>(), false);
+        corefoundation::base::register(c"NSKeyedArchiver", None, size_of::<ArchiverBody>(), false);
     class_methods!(archiver, {
         "archivedDataWithRootObject:requiringSecureCoding:error:" => archived_data, c"@36@0:8@16c24^@28";
+    });
+    methods!(archiver, {
+        "init" => archiver_init, c"@16@0:8";
+        "initRequiringSecureCoding:" => archiver_init_requiring_secure_coding, c"@20@0:8c16";
+        "initForWritingWithMutableData:" => archiver_init_for_writing_with_mutable_data, c"@24@0:8@16";
+        "dealloc" => archiver_dealloc, c"v16@0:8";
+        "requiresSecureCoding" => archiver_requires_secure_coding, c"c16@0:8";
+        "setRequiresSecureCoding:" => archiver_set_requires_secure_coding, c"v20@0:8c16";
+        "allowsKeyedCoding" => archiver_allows_keyed_coding, c"c16@0:8";
+        "outputFormat" => archiver_output_format, c"Q16@0:8";
+        "setOutputFormat:" => archiver_set_output_format, c"v24@0:8Q16";
+        "encodeObject:forKey:" => archiver_encode_object_for_key, c"v32@0:8@16@24";
+        "encodeConditionalObject:forKey:" => archiver_encode_conditional_object_for_key, c"v32@0:8@16@24";
+        "encodeBool:forKey:" => archiver_encode_bool_for_key, c"v28@0:8c16@20";
+        "encodeInt:forKey:" => archiver_encode_int32_for_key, c"v28@0:8i16@20";
+        "encodeInt32:forKey:" => archiver_encode_int32_for_key, c"v28@0:8i16@20";
+        "encodeInt64:forKey:" => archiver_encode_int64_for_key, c"v32@0:8q16@24";
+        "encodeInteger:forKey:" => archiver_encode_int64_for_key, c"v32@0:8q16@24";
+        "encodeFloat:forKey:" => archiver_encode_float_for_key, c"v28@0:8f16@20";
+        "encodeDouble:forKey:" => archiver_encode_double_for_key, c"v32@0:8d16@24";
+        "encodeBytes:length:forKey:" => archiver_encode_bytes_for_key, c"v40@0:8r*16Q24@32";
+        "finishEncoding" => archiver_finish_encoding, c"v16@0:8";
+        "encodedData" => archiver_encoded_data, c"@16@0:8";
+        "error" => archiver_error, c"@16@0:8";
+        "failWithError:" => archiver_fail_with_error, c"v24@0:8@16";
     });
     let unarchiver =
         corefoundation::base::register(c"NSKeyedUnarchiver", None, size_of::<usize>(), false);
@@ -680,5 +1064,108 @@ mod tests {
         let object = send_id(objc::class::ptr(class) as Id, "UUID");
         let refused = archive(object).expect_err("no NSCoding");
         assert!(refused.contains("NSCoding"), "{refused}");
+    }
+
+    #[test]
+    fn init_requiring_secure_coding_encodes_and_round_trips() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSKeyedArchiver").expect("NSKeyedArchiver");
+        let allocated = send_id(objc::class::ptr(class) as Id, "alloc");
+        // SAFETY: `-initRequiringSecureCoding:` is `id (id, SEL, BOOL)`.
+        let archiver: Id = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, bool) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            f(allocated, objc::sel::get("initRequiringSecureCoding:"), true)
+        };
+        assert!(!archiver.is_null());
+        // SAFETY: boolean property getters `BOOL (id, SEL)`.
+        unsafe {
+            assert!(objc::msg_send!(
+                archiver,
+                objc::sel::get("requiresSecureCoding");
+                bool
+            ));
+            assert!(objc::msg_send!(
+                archiver,
+                objc::sel::get("allowsKeyedCoding");
+                bool
+            ));
+        }
+
+        let payload = dictionary(
+            &[
+                (string("editor"), string("zed")),
+                (string("tabSize"), collections::new_number(Number::Integer(4))),
+            ],
+            false,
+        );
+        // SAFETY: `-encodeObject:forKey:` is `void (id, SEL, id, id)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc::msg::entry());
+            f(
+                archiver,
+                objc::sel::get("encodeObject:forKey:"),
+                payload,
+                string("root") as Id,
+            );
+            objc::msg_send!(archiver, objc::sel::get("finishEncoding"); ());
+        }
+        let encoded = send_id(archiver, "encodedData");
+        assert!(!encoded.is_null());
+        // SAFETY: `encoded` is an `NSData` returned by `-encodedData`.
+        let bytes = unsafe { collections::data(encoded as CFTypeRef) }
+            .expect("NSData from encodedData")
+            .clone();
+        let decoded = unarchive(&bytes, &allowed(&["NSDictionary"])).expect("round-trip decode");
+        assert_eq!(value_of(decoded), value_of(payload));
+
+        objc::arc::release(archiver);
+    }
+
+    #[test]
+    fn init_requiring_secure_coding_false_and_scalar_encoding() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSKeyedArchiver").expect("NSKeyedArchiver");
+        let allocated = send_id(objc::class::ptr(class) as Id, "alloc");
+        // SAFETY: `-initRequiringSecureCoding:` is `id (id, SEL, BOOL)`.
+        let archiver: Id = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, bool) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            f(allocated, objc::sel::get("initRequiringSecureCoding:"), false)
+        };
+        assert!(!archiver.is_null());
+        // SAFETY: ObjC property/encoder calls matching installed signatures.
+        unsafe {
+            assert!(!objc::msg_send!(
+                archiver,
+                objc::sel::get("requiresSecureCoding");
+                bool
+            ));
+            let encode_bool: unsafe extern "C" fn(Id, Sel, bool, Id) =
+                std::mem::transmute(objc::msg::entry());
+            encode_bool(
+                archiver,
+                objc::sel::get("encodeBool:forKey:"),
+                true,
+                string("enabled") as Id,
+            );
+            let encode_i64: unsafe extern "C" fn(Id, Sel, i64, Id) =
+                std::mem::transmute(objc::msg::entry());
+            encode_i64(
+                archiver,
+                objc::sel::get("encodeInt64:forKey:"),
+                42,
+                string("count") as Id,
+            );
+        }
+        // Calling `-encodedData` without explicit `-finishEncoding` finishes automatically.
+        let encoded = send_id(archiver, "encodedData");
+        // SAFETY: `encoded` is an `NSData`.
+        let bytes = unsafe { collections::data(encoded as CFTypeRef) }
+            .expect("NSData")
+            .clone();
+        let archive = Archive::parse(&bytes).expect("valid binary keyed archive");
+        assert!(archive.top("enabled").is_none()); // scalar sits directly in $top
+        objc::arc::release(archiver);
     }
 }

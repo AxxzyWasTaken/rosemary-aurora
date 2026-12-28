@@ -214,6 +214,7 @@ static FRAMEWORKS: &[Framework] = &[
                 framework!("Security"),
                 framework!("UniformTypeIdentifiers"),
                 framework!("OpenGL"),
+                "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
                 LIBOBJC,
                 LIBSYSTEM,
             ],
@@ -662,6 +663,24 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "SkyLight",
+        version: 'A',
+        umbrellas: &[],
+        provide: Some(appkit::skylight::provide),
+        data: None,
+        symbol: Some(appkit::skylight::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("CoreFoundation"),
+                framework!("CoreGraphics"),
+                framework!("IOSurface"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
         leaf: "PIP",
         version: 'A',
         umbrellas: &[],
@@ -716,7 +735,7 @@ static FRAMEWORKS: &[Framework] = &[
 ];
 
 /// Frameworks that macOS keeps in `/System/Library/PrivateFrameworks`.
-const PRIVATE_FRAMEWORKS: &[&str] = &["CoreAnalytics", "CoreDisplay", "PIP"];
+const PRIVATE_FRAMEWORKS: &[&str] = &["CoreAnalytics", "CoreDisplay", "PIP", "SkyLight"];
 
 /// The directory `leaf`'s framework is installed in.
 fn framework_dir(leaf: &str) -> &'static str {
@@ -805,7 +824,16 @@ fn register_system_libraries() {
     // FIXME (ACCURACY): a search without `RTLD_FIRST` follows a sublibrary's
     // links only into those `darwin::LIBRARY_NAMES` stands in for, so names it
     // records under another (`libsystem_m`, `libsystem_info`) are not found.
-    for library in sublibraries {
+    let mut extra_sublibraries: Vec<&'static str> = vec![
+        darwin::library::SYSTEM_DARWIN,
+        darwin::library::SYSTEM_FEATUREFLAGS,
+        darwin::library::SYSTEM_SANDBOX,
+        darwin::library::SYSTEM_TRACE,
+    ];
+    if !crate::userland::root_system_lib_allowed(darwin::library::DISPATCH) {
+        extra_sublibraries.push(darwin::library::DISPATCH);
+    }
+    for library in sublibraries.into_iter().chain(extra_sublibraries) {
         crate::dyld::register_synthetic(
             &[library],
             move |name| {
