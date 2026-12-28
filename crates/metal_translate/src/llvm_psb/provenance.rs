@@ -139,8 +139,14 @@ pub fn analyze_module(module: &PsbModule) -> ProvenanceResult {
     let mut worklist: VecDeque<FuncContext> = VecDeque::new();
     let mut queued: HashSet<FuncContext> = HashSet::new();
     let mut states: BTreeMap<FuncContext, FuncState> = BTreeMap::new();
+    // Top-down stored-pointer provenances passed into each callee's
+    // `PrivateScratch` parameters across all discovered call sites:
+    // `(param_idx, Some(byte_offset))` for exact offsets, `(param_idx, None)`
+    // for dynamic/wildcard offsets.
+    let mut incoming_param_mem: HashMap<FuncContext, ParamMemMap> = HashMap::new();
     // Reverse dependency graph: callee_ctx -> set of caller_ctxs to re-analyze
-    // when callee's `return_prov` changes.
+    // when callee's return provenance, return origin, or stored-in-param
+    // summary changes.
     let mut callers_of: HashMap<FuncContext, BTreeSet<FuncContext>> = HashMap::new();
 
     for fid in seeds {
@@ -155,6 +161,7 @@ pub fn analyze_module(module: &PsbModule) -> ProvenanceResult {
         }
     }
 
+    let empty_mem = ParamMemMap::new();
     while let Some(ctx) = worklist.pop_front() {
         queued.remove(&ctx);
         let func = module.func(ctx.func);
@@ -165,31 +172,56 @@ pub fn analyze_module(module: &PsbModule) -> ProvenanceResult {
         let prev_ret = states
             .get(&ctx)
             .map_or(Provenance::Unknown, |s| s.return_prov);
-        let (new_state, discovered_callees) = analyze_function_ctx(module, func, &ctx, &states);
-        let new_ret = new_state.return_prov;
-        let changed = states
+        let prev_ret_orig = states
             .get(&ctx)
-            .is_none_or(|old| old.value_prov != new_state.value_prov || old.return_prov != new_ret);
+            .map_or(ReturnOrigin::Unknown, |s| s.return_origin);
+        let prev_stored = states
+            .get(&ctx)
+            .map(|s| s.stored_in_param.clone())
+            .unwrap_or_default();
+        let in_mem = incoming_param_mem.get(&ctx).unwrap_or(&empty_mem);
+        let (new_state, discovered_callees) =
+            analyze_function_ctx(module, func, &ctx, &states, in_mem);
+        let new_ret = new_state.return_prov;
+        let new_ret_orig = new_state.return_origin;
+        let summary_changed = new_ret != prev_ret
+            || new_ret_orig != prev_ret_orig
+            || new_state.stored_in_param != prev_stored;
         states.insert(ctx.clone(), new_state);
 
-        for callee_ctx in discovered_callees {
+        for (callee_ctx, call_mem) in discovered_callees {
             callers_of
                 .entry(callee_ctx.clone())
                 .or_default()
                 .insert(ctx.clone());
-            if !states.contains_key(&callee_ctx) && queued.insert(callee_ctx.clone()) {
+            let mut mem_changed = false;
+            if !call_mem.is_empty() {
+                let entry = incoming_param_mem.entry(callee_ctx.clone()).or_default();
+                for (k, v) in call_mem {
+                    let prev = entry.get(&k).copied().unwrap_or(Provenance::Unknown);
+                    let joined = prev.join(v);
+                    if joined != prev {
+                        entry.insert(k, joined);
+                        mem_changed = true;
+                    }
+                }
+            }
+            if (!states.contains_key(&callee_ctx) || mem_changed)
+                && queued.insert(callee_ctx.clone())
+            {
                 worklist.push_back(callee_ctx);
             }
         }
 
-        if changed && new_ret != prev_ret
-            && let Some(callers) = callers_of.get(&ctx) {
-                for caller_ctx in callers {
-                    if queued.insert(caller_ctx.clone()) {
-                        worklist.push_back(caller_ctx.clone());
-                    }
+        if summary_changed
+            && let Some(callers) = callers_of.get(&ctx)
+        {
+            for caller_ctx in callers {
+                if queued.insert(caller_ctx.clone()) {
+                    worklist.push_back(caller_ctx.clone());
                 }
             }
+        }
     }
 
     // Collect conflicts across all converged contexts.
@@ -225,15 +257,37 @@ fn initial_kernel_param_provs(module: &PsbModule, func: &PsbFunction) -> Vec<Pro
         .collect()
 }
 
+type ParamMemMap = BTreeMap<(usize, Option<i64>), Provenance>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReturnOrigin {
+    Unknown,
+    Param(usize),
+    Other,
+}
+
+impl ReturnOrigin {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, x) | (x, Self::Unknown) => x,
+            (Self::Param(a), Self::Param(b)) if a == b => Self::Param(a),
+            _ => Self::Other,
+        }
+    }
+}
+
 struct FuncState {
     value_prov: HashMap<ValueId, Provenance>,
     return_prov: Provenance,
+    return_origin: ReturnOrigin,
+    stored_in_param: ParamMemMap,
     alloca_class: HashMap<ValueId, AllocaClass>,
     conflicts: Vec<ProvenanceConflict>,
 }
 
-/// Root origin tracking for alloca escape classification and stored-pointer
-/// provenance propagation through local structs (e.g. `MetalKernelContext`).
+/// Root origin tracking for alloca escape classification and interprocedural
+/// stored-pointer provenance propagation through local structs (e.g.
+/// `MetalKernelContext`, `ShaderData`, `MicrofacetBsdf::fresnel`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PtrOrigin {
     Alloca {
@@ -243,6 +297,12 @@ enum PtrOrigin {
         /// Whether all GEPs along the path stayed strictly typed.
         typed_path: bool,
     },
+    /// Pointer derived from pointer parameter `idx` of the current function.
+    Param {
+        idx: usize,
+        /// Constant byte offset from the parameter base, if statically known.
+        const_offset: Option<i64>,
+    },
     Other,
 }
 
@@ -251,7 +311,8 @@ fn analyze_function_ctx(
     func: &PsbFunction,
     ctx: &FuncContext,
     all_states: &BTreeMap<FuncContext, FuncState>,
-) -> (FuncState, Vec<FuncContext>) {
+    incoming_mem: &ParamMemMap,
+) -> (FuncState, Vec<(FuncContext, ParamMemMap)>) {
     let mut prov: HashMap<ValueId, Provenance> = HashMap::new();
     let mut origin: HashMap<ValueId, PtrOrigin> = HashMap::new();
     let mut alloca_escaped: HashMap<ValueId, bool> = HashMap::new();
@@ -260,14 +321,23 @@ fn analyze_function_ctx(
     // `(alloca_root, Some(offset))` for constant-offset stores,
     // `(alloca_root, None)` for wildcard / dynamic-offset stores.
     let mut stored_in_alloca: HashMap<(ValueId, Option<i64>), Provenance> = HashMap::new();
-    let mut discovered_callees: Vec<FuncContext> = Vec::new();
+    // Track pointer provenances stored into `PrivateScratch` pointer parameters
+    // by this function or its callees (propagated bottom-up to callers).
+    let mut stored_in_param: ParamMemMap = ParamMemMap::new();
+    let mut discovered_callees: Vec<(FuncContext, ParamMemMap)> = Vec::new();
     let mut conflicts: Vec<ProvenanceConflict> = Vec::new();
 
     // Seed parameters.
-    for (p, &pp) in func.params.iter().zip(&ctx.param_provs) {
+    for (pi, (p, &pp)) in func.params.iter().zip(&ctx.param_provs).enumerate() {
         if module.ty(p.ty).is_pointer() {
             prov.insert(p.value, pp);
-            origin.insert(p.value, PtrOrigin::Other);
+            origin.insert(
+                p.value,
+                PtrOrigin::Param {
+                    idx: pi,
+                    const_offset: Some(0),
+                },
+            );
         }
     }
 
@@ -319,6 +389,7 @@ fn analyze_function_ctx(
     // a dispatch loop) would speculatively get `Psb` on iteration 0 and then
     // conflict with the real `PrivateScratch` store on iteration 1.
     let mut return_prov = Provenance::Unknown;
+    let mut return_origin = ReturnOrigin::Unknown;
     let mut fallback_psb = false;
     for _iter in 0..64 {
         let mut changed = false;
@@ -383,6 +454,17 @@ fn analyze_function_ctx(
                                     typed_path: still_typed,
                                 }
                             }
+                            PtrOrigin::Param { idx, const_offset } => {
+                                let step = compute_const_gep_offset(module, *elem_ty, indices);
+                                let new_off = match (const_offset, step) {
+                                    (Some(a), Some(b)) => a.checked_add(b),
+                                    _ => None,
+                                };
+                                PtrOrigin::Param {
+                                    idx,
+                                    const_offset: new_off,
+                                }
+                            }
                             PtrOrigin::Other => PtrOrigin::Other,
                         };
                         let res_p = match &new_orig {
@@ -393,7 +475,7 @@ fn analyze_function_ctx(
                                     Provenance::TypedLocal
                                 }
                             }
-                            PtrOrigin::Other => base_p,
+                            PtrOrigin::Param { .. } | PtrOrigin::Other => base_p,
                         };
                         if update_prov(&mut prov, res, res_p) {
                             changed = true;
@@ -470,25 +552,78 @@ fn analyze_function_ctx(
                                     PtrOrigin::Alloca {
                                         root, const_offset, ..
                                     } => {
-                                        let exact = const_offset
-                                            .and_then(|o| stored_in_alloca.get(&(root, Some(o))))
-                                            .copied();
-                                        let wild =
-                                            stored_in_alloca.get(&(root, None)).copied();
-                                        match (exact, wild) {
-                                            (Some(a), Some(b)) => a.join(b),
-                                            (Some(a), None) => a,
-                                            (None, Some(b)) => b,
-                                            // If nothing local was stored into this slot (e.g.
-                                            // populated by memcpy from a device buffer), default
-                                            // to Psb only after all stores have been discovered.
-                                            (None, None) => {
-                                                if fallback_psb {
-                                                    Provenance::Psb
-                                                } else {
-                                                    Provenance::Unknown
+                                        let mut acc = Provenance::Unknown;
+                                        if let Some(o) = const_offset {
+                                            if let Some(&p) =
+                                                stored_in_alloca.get(&(root, Some(o)))
+                                            {
+                                                acc = acc.join(p);
+                                            }
+                                            if let Some(&p) = stored_in_alloca.get(&(root, None)) {
+                                                acc = acc.join(p);
+                                            }
+                                        } else {
+                                            for (&(r, _), &p) in &stored_in_alloca {
+                                                if r == root {
+                                                    acc = acc.join(p);
                                                 }
                                             }
+                                        }
+                                        if acc != Provenance::Unknown {
+                                            acc
+                                        } else if fallback_psb {
+                                            Provenance::Psb
+                                        } else {
+                                            Provenance::Unknown
+                                        }
+                                    }
+                                    PtrOrigin::Param { idx, const_offset } => {
+                                        let param_p = ctx
+                                            .param_provs
+                                            .get(idx)
+                                            .copied()
+                                            .unwrap_or(Provenance::Unknown);
+                                        if param_p.is_private() {
+                                            let mut acc = Provenance::Unknown;
+                                            if let Some(o) = const_offset {
+                                                if let Some(&p) =
+                                                    incoming_mem.get(&(idx, Some(o)))
+                                                {
+                                                    acc = acc.join(p);
+                                                }
+                                                if let Some(&p) =
+                                                    stored_in_param.get(&(idx, Some(o)))
+                                                {
+                                                    acc = acc.join(p);
+                                                }
+                                                if let Some(&p) = incoming_mem.get(&(idx, None)) {
+                                                    acc = acc.join(p);
+                                                }
+                                                if let Some(&p) = stored_in_param.get(&(idx, None))
+                                                {
+                                                    acc = acc.join(p);
+                                                }
+                                            } else {
+                                                for (&(pi, _), &p) in incoming_mem {
+                                                    if pi == idx {
+                                                        acc = acc.join(p);
+                                                    }
+                                                }
+                                                for (&(pi, _), &p) in &stored_in_param {
+                                                    if pi == idx {
+                                                        acc = acc.join(p);
+                                                    }
+                                                }
+                                            }
+                                            if acc != Provenance::Unknown {
+                                                acc
+                                            } else if fallback_psb {
+                                                Provenance::Psb
+                                            } else {
+                                                Provenance::Unknown
+                                            }
+                                        } else {
+                                            Provenance::Psb
                                         }
                                     }
                                     PtrOrigin::Other => Provenance::Psb,
@@ -518,6 +653,8 @@ fn analyze_function_ctx(
                         }
                         if module.ty(*ty).is_pointer() {
                             let val_p = operand_prov(module, val, &prov);
+                            let is_workgroup_ptr =
+                                matches!(module.ty(*ty), LlvmType::Pointer { addrspace: 3 });
                             if let PtrOrigin::Alloca { root: val_root, .. } =
                                 operand_origin(val, &origin)
                             {
@@ -527,19 +664,50 @@ fn analyze_function_ctx(
                                     changed = true;
                                 }
                             }
-                            if let PtrOrigin::Alloca {
-                                root, const_offset, ..
-                            } = ptr_orig
-                            {
-                                let key = (root, const_offset);
-                                let prev = stored_in_alloca
-                                    .get(&key)
-                                    .copied()
-                                    .unwrap_or(Provenance::Unknown);
-                                let joined = prev.join(val_p);
-                                if joined != prev {
-                                    stored_in_alloca.insert(key, joined);
-                                    changed = true;
+                            // Only record non-addrspace(3) pointer values; `ptr addrspace(3)`
+                            // loads are statically `Workgroup` and should not collide with
+                            // `addrspace(0)` fields under wildcard offsets.
+                            if !is_workgroup_ptr && val_p != Provenance::Unknown {
+                                let stored_p = if val_p == Provenance::TypedLocal {
+                                    Provenance::PrivateScratch
+                                } else {
+                                    val_p
+                                };
+                                match ptr_orig {
+                                    PtrOrigin::Alloca {
+                                        root, const_offset, ..
+                                    } => {
+                                        let key = (root, const_offset);
+                                        let prev = stored_in_alloca
+                                            .get(&key)
+                                            .copied()
+                                            .unwrap_or(Provenance::Unknown);
+                                        let joined = prev.join(stored_p);
+                                        if joined != prev {
+                                            stored_in_alloca.insert(key, joined);
+                                            changed = true;
+                                        }
+                                    }
+                                    PtrOrigin::Param { idx, const_offset }
+                                        if ctx
+                                            .param_provs
+                                            .get(idx)
+                                            .copied()
+                                            .unwrap_or(Provenance::Unknown)
+                                            .is_private() =>
+                                    {
+                                        let key = (idx, const_offset);
+                                        let prev = stored_in_param
+                                            .get(&key)
+                                            .copied()
+                                            .unwrap_or(Provenance::Unknown);
+                                        let joined = prev.join(stored_p);
+                                        if joined != prev {
+                                            stored_in_param.insert(key, joined);
+                                            changed = true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -689,40 +857,72 @@ fn analyze_function_ctx(
                                     }
                             }
                         }
-                        // If memcpy copies from a local alloca into another local alloca, propagate stored ptrs conservatively.
+                        // If memcpy copies between local allocas/private params, propagate stored ptrs conservatively.
                         if callee_name.is_some_and(|n| {
                             n.starts_with("llvm.memcpy.") || n.starts_with("llvm.memmove.")
                         }) && args.len() >= 2
-                            && let (
-                                PtrOrigin::Alloca { root: dst_r, .. },
-                                PtrOrigin::Alloca { root: src_r, .. },
-                            ) = (
-                                operand_origin(&args[0], &origin),
-                                operand_origin(&args[1], &origin),
-                            ) {
-                                let src_provs: Vec<Provenance> = stored_in_alloca
+                        {
+                            let src_provs: Vec<Provenance> = match operand_origin(&args[1], &origin)
+                            {
+                                PtrOrigin::Alloca { root: src_r, .. } => stored_in_alloca
                                     .iter()
                                     .filter(|((r, _), _)| *r == src_r)
                                     .map(|(_, &p)| p)
-                                    .collect();
-                                for sp in src_provs {
-                                    let prev = stored_in_alloca
-                                        .get(&(dst_r, None))
-                                        .copied()
-                                        .unwrap_or(Provenance::Unknown);
-                                    let joined = prev.join(sp);
-                                    if joined != prev {
-                                        stored_in_alloca.insert((dst_r, None), joined);
-                                        changed = true;
+                                    .collect(),
+                                PtrOrigin::Param { idx: src_pi, .. } => incoming_mem
+                                    .iter()
+                                    .chain(stored_in_param.iter())
+                                    .filter(|((pi, _), _)| *pi == src_pi)
+                                    .map(|(_, &p)| p)
+                                    .collect(),
+                                PtrOrigin::Other => Vec::new(),
+                            };
+                            if !src_provs.is_empty() {
+                                match operand_origin(&args[0], &origin) {
+                                    PtrOrigin::Alloca { root: dst_r, .. } => {
+                                        for sp in src_provs {
+                                            let prev = stored_in_alloca
+                                                .get(&(dst_r, None))
+                                                .copied()
+                                                .unwrap_or(Provenance::Unknown);
+                                            let joined = prev.join(sp);
+                                            if joined != prev {
+                                                stored_in_alloca.insert((dst_r, None), joined);
+                                                changed = true;
+                                            }
+                                        }
                                     }
+                                    PtrOrigin::Param { idx: dst_pi, .. }
+                                        if ctx
+                                            .param_provs
+                                            .get(dst_pi)
+                                            .copied()
+                                            .unwrap_or(Provenance::Unknown)
+                                            .is_private() =>
+                                    {
+                                        for sp in src_provs {
+                                            let prev = stored_in_param
+                                                .get(&(dst_pi, None))
+                                                .copied()
+                                                .unwrap_or(Provenance::Unknown);
+                                            let joined = prev.join(sp);
+                                            if joined != prev {
+                                                stored_in_param.insert((dst_pi, None), joined);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
+                        }
 
                         if let Callee::Direct(target_fid) = callee {
                             let target_fn = module.func(*target_fid);
                             if !target_fn.is_declaration {
                                 let mut callee_param_provs =
                                     Vec::with_capacity(target_fn.params.len());
+                                let mut call_mem = ParamMemMap::new();
                                 for (pi, p) in target_fn.params.iter().enumerate() {
                                     if module.ty(p.ty).is_pointer() {
                                         let arg_p = args
@@ -737,6 +937,74 @@ fn analyze_function_ctx(
                                                 }
                                             });
                                         callee_param_provs.push(arg_p);
+                                        // Top-down: pass caller's stored-pointer provenances for
+                                        // PrivateScratch arguments into the callee's frame.
+                                        if arg_p.is_private()
+                                            && let Some(arg) = args.get(pi)
+                                        {
+                                            match operand_origin(arg, &origin) {
+                                                PtrOrigin::Alloca {
+                                                    root,
+                                                    const_offset: arg_off,
+                                                    ..
+                                                } => {
+                                                    for (&(r, store_off), &sp) in &stored_in_alloca
+                                                    {
+                                                        if r != root || sp == Provenance::Unknown {
+                                                            continue;
+                                                        }
+                                                        let shifted = match (arg_off, store_off) {
+                                                            (Some(base), Some(so)) => {
+                                                                if so >= base {
+                                                                    Some(so - base)
+                                                                } else {
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                        let key = (pi, shifted);
+                                                        let prev = call_mem
+                                                            .get(&key)
+                                                            .copied()
+                                                            .unwrap_or(Provenance::Unknown);
+                                                        call_mem.insert(key, prev.join(sp));
+                                                    }
+                                                }
+                                                PtrOrigin::Param {
+                                                    idx: caller_pi,
+                                                    const_offset: arg_off,
+                                                } => {
+                                                    for (&(cpi, store_off), &sp) in incoming_mem
+                                                        .iter()
+                                                        .chain(stored_in_param.iter())
+                                                    {
+                                                        if cpi != caller_pi
+                                                            || sp == Provenance::Unknown
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let shifted = match (arg_off, store_off) {
+                                                            (Some(base), Some(so)) => {
+                                                                if so >= base {
+                                                                    Some(so - base)
+                                                                } else {
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                        let key = (pi, shifted);
+                                                        let prev = call_mem
+                                                            .get(&key)
+                                                            .copied()
+                                                            .unwrap_or(Provenance::Unknown);
+                                                        call_mem.insert(key, prev.join(sp));
+                                                    }
+                                                }
+                                                PtrOrigin::Other => {}
+                                            }
+                                        }
                                     } else {
                                         callee_param_provs.push(Provenance::Unknown);
                                     }
@@ -745,6 +1013,68 @@ fn analyze_function_ctx(
                                     func: *target_fid,
                                     param_provs: callee_param_provs,
                                 };
+                                // Bottom-up: propagate pointers stored by the callee into its
+                                // parameters back into the caller's allocas/parameters.
+                                if let Some(callee_state) = all_states.get(&callee_ctx) {
+                                    for (&(callee_pi, callee_off), &sp) in
+                                        &callee_state.stored_in_param
+                                    {
+                                        if sp == Provenance::Unknown {
+                                            continue;
+                                        }
+                                        let Some(arg) = args.get(callee_pi) else {
+                                            continue;
+                                        };
+                                        match operand_origin(arg, &origin) {
+                                            PtrOrigin::Alloca {
+                                                root,
+                                                const_offset: arg_off,
+                                                ..
+                                            } => {
+                                                let combined = match (arg_off, callee_off) {
+                                                    (Some(a), Some(b)) => a.checked_add(b),
+                                                    _ => None,
+                                                };
+                                                let key = (root, combined);
+                                                let prev = stored_in_alloca
+                                                    .get(&key)
+                                                    .copied()
+                                                    .unwrap_or(Provenance::Unknown);
+                                                let joined = prev.join(sp);
+                                                if joined != prev {
+                                                    stored_in_alloca.insert(key, joined);
+                                                    changed = true;
+                                                }
+                                            }
+                                            PtrOrigin::Param {
+                                                idx: caller_pi,
+                                                const_offset: arg_off,
+                                            } if ctx
+                                                .param_provs
+                                                .get(caller_pi)
+                                                .copied()
+                                                .unwrap_or(Provenance::Unknown)
+                                                .is_private() =>
+                                            {
+                                                let combined = match (arg_off, callee_off) {
+                                                    (Some(a), Some(b)) => a.checked_add(b),
+                                                    _ => None,
+                                                };
+                                                let key = (caller_pi, combined);
+                                                let prev = stored_in_param
+                                                    .get(&key)
+                                                    .copied()
+                                                    .unwrap_or(Provenance::Unknown);
+                                                let joined = prev.join(sp);
+                                                if joined != prev {
+                                                    stored_in_param.insert(key, joined);
+                                                    changed = true;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 if let Some(res) = inst.result
                                     && module.ty(*ret_ty).is_pointer()
                                 {
@@ -754,9 +1084,36 @@ fn analyze_function_ctx(
                                     if update_prov(&mut prov, res, ret_p) {
                                         changed = true;
                                     }
-                                    origin.entry(res).or_insert(PtrOrigin::Other);
+                                    let ret_orig = match all_states
+                                        .get(&callee_ctx)
+                                        .map(|s| s.return_origin)
+                                    {
+                                        Some(ReturnOrigin::Param(pi)) => {
+                                            match args.get(pi).map(|a| operand_origin(a, &origin)) {
+                                                Some(PtrOrigin::Alloca { root, .. }) => {
+                                                    PtrOrigin::Alloca {
+                                                        root,
+                                                        const_offset: None,
+                                                        typed_path: false,
+                                                    }
+                                                }
+                                                Some(PtrOrigin::Param { idx, .. }) => {
+                                                    PtrOrigin::Param {
+                                                        idx,
+                                                        const_offset: None,
+                                                    }
+                                                }
+                                                _ => PtrOrigin::Other,
+                                            }
+                                        }
+                                        _ => PtrOrigin::Other,
+                                    };
+                                    if origin.get(&res) != Some(&ret_orig) {
+                                        origin.insert(res, ret_orig);
+                                        changed = true;
+                                    }
                                 }
-                                discovered_callees.push(callee_ctx);
+                                discovered_callees.push((callee_ctx, call_mem));
                             } else if let Some(res) = inst.result
                                 && module.ty(*ret_ty).is_pointer()
                             {
@@ -783,6 +1140,17 @@ fn analyze_function_ctx(
                 if next != return_prov {
                     return_prov = next;
                     changed = true;
+                }
+                if !is_trivial_null_or_undef_ptr(op) {
+                    let ro = match operand_origin(op, &origin) {
+                        PtrOrigin::Param { idx, .. } => ReturnOrigin::Param(idx),
+                        _ => ReturnOrigin::Other,
+                    };
+                    let next_ro = return_origin.join(ro);
+                    if next_ro != return_origin {
+                        return_origin = next_ro;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -814,6 +1182,8 @@ fn analyze_function_ctx(
         FuncState {
             value_prov: prov,
             return_prov,
+            return_origin,
+            stored_in_param,
             alloca_class,
             conflicts,
         },
@@ -890,37 +1260,58 @@ fn merge_ptr_origins(origins: &[PtrOrigin]) -> PtrOrigin {
     let Some(first) = iter.next() else {
         return PtrOrigin::Other;
     };
-    let PtrOrigin::Alloca {
-        root,
-        const_offset,
-        typed_path,
-    } = *first
-    else {
-        return PtrOrigin::Other;
-    };
-    let mut merged_off = const_offset;
-    let mut merged_typed = typed_path;
-    for o in iter {
-        match *o {
-            PtrOrigin::Alloca {
-                root: r2,
-                const_offset: off2,
-                typed_path: tp2,
-            } if r2 == root => {
-                if merged_off != off2 {
-                    merged_off = None;
-                    merged_typed = false;
-                } else {
-                    merged_typed &= tp2;
+    match *first {
+        PtrOrigin::Alloca {
+            root,
+            const_offset,
+            typed_path,
+        } => {
+            let mut merged_off = const_offset;
+            let mut merged_typed = typed_path;
+            for o in iter {
+                match *o {
+                    PtrOrigin::Alloca {
+                        root: r2,
+                        const_offset: off2,
+                        typed_path: tp2,
+                    } if r2 == root => {
+                        if merged_off != off2 {
+                            merged_off = None;
+                            merged_typed = false;
+                        } else {
+                            merged_typed &= tp2;
+                        }
+                    }
+                    _ => return PtrOrigin::Other,
                 }
             }
-            _ => return PtrOrigin::Other,
+            PtrOrigin::Alloca {
+                root,
+                const_offset: merged_off,
+                typed_path: merged_typed,
+            }
         }
-    }
-    PtrOrigin::Alloca {
-        root,
-        const_offset: merged_off,
-        typed_path: merged_typed,
+        PtrOrigin::Param { idx, const_offset } => {
+            let mut merged_off = const_offset;
+            for o in iter {
+                match *o {
+                    PtrOrigin::Param {
+                        idx: i2,
+                        const_offset: off2,
+                    } if i2 == idx => {
+                        if merged_off != off2 {
+                            merged_off = None;
+                        }
+                    }
+                    _ => return PtrOrigin::Other,
+                }
+            }
+            PtrOrigin::Param {
+                idx,
+                const_offset: merged_off,
+            }
+        }
+        PtrOrigin::Other => PtrOrigin::Other,
     }
 }
 

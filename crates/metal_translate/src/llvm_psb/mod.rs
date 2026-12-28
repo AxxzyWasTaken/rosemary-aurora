@@ -1395,4 +1395,173 @@ kernel void fc_specialize_test(
             "expected pass_combined (4+ OpAtomicFAddEXT) to survive when light_pass_flag=2 (got {atomic_fadd_count} vs {zero_atomics} when flag=0)"
         );
     }
+
+    #[test]
+    fn interprocedural_private_scratch_nested_pointer_stays_private_scratch() {
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct FresnelData {
+    float f0;
+    float f82;
+};
+
+struct MicrofacetBsdf {
+    float weight;
+    int fresnel_type;
+    thread void *fresnel;
+};
+
+struct ShaderData {
+    alignas(16) uint8_t closure_pool[256];
+    int used_bytes;
+};
+
+struct KernelCtx {
+    device float *out;
+};
+
+__attribute__((noinline))
+static thread void *alloc_extra(thread ShaderData *sd, int bytes) {
+    int off = sd->used_bytes;
+    sd->used_bytes = off + bytes;
+    return sd->closure_pool + off;
+}
+
+__attribute__((noinline))
+static void setup_fresnel(thread MicrofacetBsdf *bsdf, thread FresnelData *f) {
+    bsdf->fresnel_type = 1;
+    bsdf->fresnel = (thread void *)f;
+}
+
+__attribute__((noinline))
+static float eval_bsdf(thread KernelCtx *ctx, thread const MicrofacetBsdf *bsdf, uint gid) {
+    thread const FresnelData *f = (thread const FresnelData *)bsdf->fresnel;
+    float base = ctx->out[gid];
+    return base + f->f0 * bsdf->weight + f->f82;
+}
+
+kernel void test_nested_private_ptr(device float *out [[buffer(0)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    KernelCtx ctx;
+    ctx.out = out;
+    ShaderData sd;
+    sd.used_bytes = 0;
+
+    thread MicrofacetBsdf *bsdf = (thread MicrofacetBsdf *)alloc_extra(&sd, 32);
+    bsdf->weight = 0.5f;
+    thread FresnelData *f = (thread FresnelData *)alloc_extra(&sd, 16);
+    f->f0 = 0.95f;
+    f->f82 = 0.32f;
+    setup_fresnel(bsdf, f);
+
+    out[gid] = eval_bsdf(&ctx, bsdf, gid);
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src, &[]).expect("clang compile");
+        let mut module = decode_bitcode(&bc).expect("decode bc");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink");
+        let prov = analyze_module(&module);
+        assert!(
+            prov.is_conflict_free(),
+            "unexpected provenance conflicts: {:?}",
+            prov.conflicts
+        );
+        // Verify `eval_bsdf` classifies the loaded `bsdf->fresnel` pointer as
+        // `PrivateScratch` while keeping `ctx->out` as `Psb`.
+        let mut saw_eval = false;
+        let mut saw_private_ptr_load = false;
+        let mut saw_psb_ptr_load = false;
+        for (ctx, fp) in &prov.contexts {
+            let func = module.func(ctx.func);
+            if !func.name.contains("eval_bsdf") {
+                continue;
+            }
+            saw_eval = true;
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let (Some(res), ir::InstKind::Load { ty, .. }) = (inst.result, &inst.kind)
+                        && module.ty(*ty).is_pointer()
+                    {
+                        match fp.value_prov.get(&res).copied() {
+                            Some(Provenance::PrivateScratch) => saw_private_ptr_load = true,
+                            Some(Provenance::Psb) => saw_psb_ptr_load = true,
+                            other => panic!("unexpected pointer load provenance in eval_bsdf: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_eval, "expected eval_bsdf in provenance contexts");
+        assert!(
+            saw_private_ptr_load,
+            "expected bsdf->fresnel load in eval_bsdf to have Provenance::PrivateScratch"
+        );
+        assert!(
+            saw_psb_ptr_load,
+            "expected ctx->out load in eval_bsdf to remain Provenance::Psb"
+        );
+
+        let art = translate_llvm_psb_kernel(&module, "test_nested_private_ptr")
+            .expect("translate test_nested_private_ptr");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val");
+    }
+
+    #[test]
+    fn cycles_clang23_bsdf_microfacet_fresnel_loads_are_private_scratch() {
+        let path = std::path::Path::new(
+            "/home/gast/.cache/agent-tmp/cycles-clang23/2111d961ab857e497993bf61259083ef67d2a0713fb1f3feec194e90d8929196.bc",
+        );
+        if !path.is_file() {
+            return;
+        }
+        let bc = std::fs::read(path).expect("read 2111 bc");
+        let mut module = decode_bitcode(&bc).expect("decode 2111 bc");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink");
+        let prov = analyze_module(&module);
+        assert!(
+            prov.is_conflict_free(),
+            "unexpected provenance conflicts in Cycles Clang 23 bc: {:?}",
+            &prov.conflicts[..prov.conflicts.len().min(5)]
+        );
+        let mut checked = 0usize;
+        for (ctx, fp) in &prov.contexts {
+            let func = module.func(ctx.func);
+            if !func.name.contains("bsdf_microfacet_sample")
+                && !func.name.contains("bsdf_hair_huang_sample")
+            {
+                continue;
+            }
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let (Some(res), ir::InstKind::Load { ty, ptr, .. }) =
+                        (inst.result, &inst.kind)
+                        && module.ty(*ty).is_pointer()
+                    {
+                        // Non-`this` pointer load in bsdf_microfacet_sample / bsdf_hair_huang_sample
+                        // is `bsdf->fresnel` / `hair->extra` (stored inside ShaderData::closure[]).
+                        let is_this_load = matches!(
+                            ptr,
+                            ir::Operand::Value(v) if func.params.first().is_some_and(|p| p.value == *v)
+                        );
+                        if !is_this_load {
+                            let p = fp.value_prov.get(&res).copied();
+                            assert_eq!(
+                                p,
+                                Some(Provenance::PrivateScratch),
+                                "expected PrivateScratch for nested closure pointer load in {}, got {p:?}",
+                                func.name
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked >= 10,
+            "expected >= 10 bsdf->fresnel / hair->extra PrivateScratch loads verified, got {checked}"
+        );
+    }
 }

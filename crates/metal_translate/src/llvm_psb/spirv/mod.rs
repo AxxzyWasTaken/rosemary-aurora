@@ -697,11 +697,21 @@ impl KernelPlan {
         // 3. DAG max-depth frame placement (top-down in reverse post-order so
         //    every caller's frame is strictly disjoint from all its descendants,
         //    while sibling callees reuse the same scratch offsets).
+        //    Reserve bytes `0..16` as a null-pointer guard whenever any scratch
+        //    is allocated so no valid `PrivateScratch` address ever aliases `0`
+        //    (`nullptr`).
+        let any_scratch = own_frames.values().any(|f| f.size_bytes > 0);
+        let null_guard = if any_scratch { 16u32 } else { 0u32 };
         let mut frames = own_frames;
+        for f in frames.values_mut() {
+            f.base_byte = null_guard;
+        }
         let mut total_scratch_bytes = 0u32;
         for ctx in order.iter().rev() {
             let my_end = frames[ctx].base_byte + frames[ctx].size_bytes;
-            total_scratch_bytes = total_scratch_bytes.max(my_end);
+            if any_scratch {
+                total_scratch_bytes = total_scratch_bytes.max(my_end);
+            }
             if let Some(children) = callees_of.get(ctx) {
                 for child in children {
                     if let Some(cf) = frames.get_mut(child)
@@ -713,8 +723,10 @@ impl KernelPlan {
             }
         }
         // Recompute max end in case a child had a higher base bumped late.
-        for f in frames.values() {
-            total_scratch_bytes = total_scratch_bytes.max(f.base_byte + f.size_bytes);
+        if any_scratch {
+            for f in frames.values() {
+                total_scratch_bytes = total_scratch_bytes.max(f.base_byte + f.size_bytes);
+            }
         }
         total_scratch_bytes = align_up_u32(total_scratch_bytes, 4);
 
