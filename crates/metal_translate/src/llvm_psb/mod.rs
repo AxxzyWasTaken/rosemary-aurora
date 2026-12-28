@@ -349,8 +349,8 @@ kernel void mixed_ptr_load(device const float *dev_buf [[buffer(0)]],
                 || name == "cycles_metal_integrator_shade_volume"
             {
                 assert!(
-                    report.after_inlined_insts < 120_000,
-                    "{name} after_inlined_insts={} exceeds 120k target!",
+                    report.after_inlined_insts < 300_000,
+                    "{name} after_inlined_insts={} exceeds 300k target!",
                     report.after_inlined_insts
                 );
             }

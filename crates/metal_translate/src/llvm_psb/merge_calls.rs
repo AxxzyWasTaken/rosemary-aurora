@@ -43,7 +43,14 @@ pub struct MergeConfig {
 impl Default for MergeConfig {
     fn default() -> Self {
         Self {
-            cost_threshold: 1_000,
+            // Merge only genuinely large multi-call callees (e.g. Cycles's
+            // `svm_eval_nodes` across `shade_shadow`/`shade_volume`, where
+            // duplicated inlining cost is 100k-3M instructions). Lower
+            // thresholds wrap small helpers into synthetic state-machine
+            // dispatch loops that bloat caller CFGs, spill live SSA values
+            // into multi-KB Private scratch, and force CFG linearization
+            // (causing 4x-40x GPU slowdowns on real Cycles scenes).
+            cost_threshold: 40_000,
             max_iterations: 256,
             max_wrapper_inline_insts: 16_000,
         }
@@ -379,25 +386,17 @@ pub fn merge_call_sites(
     let mut merged_callees: Vec<(String, usize)> = Vec::new();
     let mut inlined_wrappers = 0usize;
 
-    // For kernels without exponential inlining blowup (e.g. `shade_surface` at
-    // ~273k inlined insts vs `shade_shadow`/`shade_volume` at 2.4M-3.6M), avoid
-    // aggressively pulling up wrappers and wrapping small helpers into synthetic
-    // state-machine dispatch loops: doing so bloats caller CFGs (945 -> 6,570
-    // blocks), spills live SSA values into multi-KB Private scratch, and defeats
-    // native CFG structurization.
-    let effective_threshold = if config.cost_threshold >= 1_000 && before_inlined_insts <= 500_000 {
-        config.cost_threshold.max(40_000)
-    } else {
-        config.cost_threshold
-    };
+    let effective_threshold = config.cost_threshold;
 
     for _iter in 0..config.max_iterations {
         let metrics = compute_call_graph_metrics(module, kernel_id);
-        let mut did_work = false;
 
-        // Step A: Intra-function call-site merging (bottom-up so merged callees
-        // immediately shrink their callers' inlined cost).
-        for &caller_id in &metrics.reachable {
+        // Find the single highest-impact intra-function merge candidate
+        // (Step A), breaking ties in favor of callers closer to `kernel_id`
+        // (smaller `effective_calls` / shallower in the call graph) so we
+        // collapse outer exponential fan-out before touching inner helpers.
+        let mut best_step_a: Option<(usize, FuncId, FuncId, usize)> = None;
+        for &caller_id in metrics.reachable.iter().rev() {
             let eff_caller = metrics.effective_calls.get(&caller_id).copied().unwrap_or(0);
             if eff_caller == 0 {
                 continue;
@@ -405,40 +404,28 @@ pub fn merge_call_sites(
             let Some(callees) = metrics.direct_calls.get(&caller_id) else {
                 continue;
             };
-            let mut targets: HashSet<FuncId> = HashSet::new();
             for (&cid, &cnt) in callees {
                 if cnt < 2 || cid == caller_id {
                     continue;
                 }
                 let c_inl = metrics.inlined_size.get(&cid).copied().unwrap_or(1);
-                // Merge only when the duplicated instructions saved by merging
-                // exceed `effective_threshold` (avoids wrapping small helpers
-                // into state-machine dispatch loops that bloat caller CFGs and
-                // spill live registers to Private scratch).
                 let dup_cost = eff_caller
                     .saturating_mul(cnt.saturating_sub(1))
                     .saturating_mul(c_inl);
-                if dup_cost > effective_threshold {
-                    targets.insert(cid);
-                    merged_callees.push((module.func(cid).name.clone(), cnt));
+                if dup_cost > effective_threshold
+                    && best_step_a.is_none_or(|(best_dup, _, _, _)| dup_cost > best_dup)
+                {
+                    best_step_a = Some((dup_cost, caller_id, cid, cnt));
                 }
             }
-            if !targets.is_empty() {
-                merge_multi_calls_in_function(module, caller_id, &targets)?;
-                did_work = true;
-            }
         }
 
-        if did_work {
-            continue;
-        }
-
-        // Step B: Cross-function pull-up. Find the hottest callee still having
-        // `effective_calls >= 2` and `dup > effective_threshold`.
-        // Such a callee is reached through multiple distinct callers. Inline one
-        // single-call-site intermediate wrapper on a path from `kernel_id` to a
-        // caller of that hot callee (zero duplication!), bringing multiple sites
-        // into a common ancestor so Step A collapses them on the next iteration.
+        // Find the highest-impact cross-function pull-up candidate (Step B):
+        // a hot callee reached through multiple distinct callers whose total
+        // duplication exceeds `best_step_a`. Collapsing outer wrappers around
+        // a giant callee (e.g. `svm_eval_nodes` at ~2M dup cost) drops its
+        // `effective_calls` to 1 first, avoiding unnecessary state-machine
+        // merges on small helpers inside it.
         let mut hot: Vec<(usize, FuncId)> = metrics
             .reachable
             .iter()
@@ -455,8 +442,15 @@ pub fn merge_call_sites(
             .collect();
         hot.sort_by_key(|a| std::cmp::Reverse(a.0));
 
+        let best_a_dup = best_step_a.map_or(0, |(d, _, _, _)| d);
         let mut pulled_up = false;
-        'hot_loop: for (_, target_fid) in hot {
+        'hot_loop: for &(target_dup, target_fid) in &hot {
+            // If an intra-function merge has equal or greater impact than this
+            // pull-up target, prefer the intra-function merge first (no extra
+            // wrapper inlining needed).
+            if best_a_dup >= target_dup {
+                break 'hot_loop;
+            }
             // Collect all ancestors that can reach `target_fid`.
             let mut reaches_target: HashSet<FuncId> = HashSet::new();
             let mut q = vec![target_fid];
@@ -492,15 +486,10 @@ pub fn merge_call_sites(
                 if cnt != 1 || parent == w {
                     continue;
                 }
-                // Check if `parent` already reaches `target_fid` via another branch
-                // (or will bring `w`'s call to `target_fid` closer to an ancestor
-                // that has >= 2 branches into `reaches_target`).
                 let w_own = module.func(w).inst_count();
                 if w_own > config.max_wrapper_inline_insts {
                     continue;
                 }
-                // Prioritize wrappers that directly call `target_fid` (priority 0)
-                // over deeper wrappers (priority 1), then by smallest own size.
                 let directly_calls = metrics
                     .direct_calls
                     .get(&w)
@@ -522,9 +511,19 @@ pub fn merge_call_sites(
             }
         }
 
-        if !pulled_up {
-            break;
+        if pulled_up {
+            continue;
         }
+
+        if let Some((_, caller_id, cid, cnt)) = best_step_a {
+            let mut targets = HashSet::with_capacity(1);
+            targets.insert(cid);
+            merged_callees.push((module.func(cid).name.clone(), cnt));
+            merge_multi_calls_in_function(module, caller_id, &targets)?;
+            continue;
+        }
+
+        break;
     }
 
     let after_inlined_insts = estimate_inlined_instructions(module, kernel_id);
