@@ -4405,6 +4405,11 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_DestroyWindow) else {
             return;
         };
+        if host_is_wayland()
+            && let Some((_, surface)) = wayland_surface(window)
+        {
+            crate::wayland::forget_surface(surface);
+        }
         release_transients(window);
         forget_native_window_family(window);
         // SAFETY: the SDL owner thread has finished using this window.
@@ -4494,6 +4499,23 @@ pub mod video {
         wayland_surface(window).is_some_and(|(display, surface)| {
             crate::wayland::watch(display);
             crate::wayland::set_opaque_region(surface, rect)
+        })
+    }
+
+    /// Apply Wayland compositor background blur to `regions` (each `(x, y, w, h)`
+    /// in surface-local window coordinates), or clear blur when `regions` is
+    /// empty. Prefers `ext_background_effect_v1` and falls back to
+    /// `org_kde_kwin_blur_manager`.
+    ///
+    /// Graceful no-op returning `false` on non-Wayland or dummy backends, or
+    /// when the compositor lacks both protocols.
+    pub fn set_window_blur_regions(window: Window, regions: &[(i32, i32, i32, i32)]) -> bool {
+        if window.is_null() || !host_is_wayland() {
+            return false;
+        }
+        wayland_surface(window).is_some_and(|(display, surface)| {
+            crate::wayland::watch(display);
+            crate::wayland::set_blur_regions(surface, regions)
         })
     }
 

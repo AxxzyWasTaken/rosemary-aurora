@@ -57,6 +57,19 @@ struct MetalLayer {
 
 pub const METAL_INSTANCE_SIZE: usize = size_of::<MetalLayer>();
 
+#[repr(C)]
+struct BackdropLayer {
+    layer: Layer,
+    /// Sampling scale (`0.0..=1.0`); defaults to `1.0` until written.
+    scale: f64,
+    scale_set: u8,
+    allows_in_place_filtering: u8,
+    /// Inverse of `-isEnabled`, so `alloc`/`init` starts enabled (`YES`).
+    disabled: u8,
+}
+
+pub const BACKDROP_INSTANCE_SIZE: usize = size_of::<BackdropLayer>();
+
 /// `-drawableSize` as bit patterns. A capture racing a write may pair an old
 /// width with a new height, which the write's scene invalidation repairs on
 /// the next capture.
@@ -99,6 +112,11 @@ fn metal_layer_of<'a>(receiver: Id) -> &'a mut MetalLayer {
     unsafe { &mut *(receiver as *mut MetalLayer) }
 }
 
+fn backdrop_layer_of<'a>(receiver: Id) -> &'a mut BackdropLayer {
+    // SAFETY: a CABackdropLayer, whose registered layout is BackdropLayer.
+    unsafe { &mut *(receiver as *mut BackdropLayer) }
+}
+
 /// `+[CALayer layer]`, autoreleased as a `+`-less constructor is.
 unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
     // SAFETY: `class` is `CALayer` or one of its declared subclasses.
@@ -134,6 +152,19 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
         metal.pixel_format = 80; // MTLPixelFormatBGRA8Unorm
         metal.framebuffer_only = 1;
         metal.display_sync_enabled = 1;
+    } else if objc::class::lookup(c"CABackdropLayer").is_some_and(|backdrop| {
+        // SAFETY: the receiver of a class method is a class object.
+        unsafe { objc::class::from_ptr(class as *const objc::class::Class) }.is_some_and(|actual| {
+            actual
+                .chain()
+                .any(|candidate| std::ptr::eq(candidate, backdrop))
+        })
+    }) {
+        let backdrop = backdrop_layer_of(object);
+        backdrop.scale = 1.0;
+        backdrop.scale_set = 0;
+        backdrop.allows_in_place_filtering = 0;
+        backdrop.disabled = 0;
     }
     // SAFETY: a fresh object this call owns.
     unsafe { corefoundation::api::CFAutorelease(object as corefoundation::base::CFTypeRef) as Id }
@@ -281,6 +312,36 @@ pub(crate) fn is_metal(layer: Id) -> bool {
                 .any(|candidate| std::ptr::eq(candidate, metal))
         })
     })
+}
+
+/// Whether `layer` is a `CABackdropLayer`.
+pub(crate) fn is_backdrop(layer: Id) -> bool {
+    objc::class::lookup(c"CABackdropLayer").is_some_and(|backdrop| {
+        // SAFETY: null or an object the runtime allocated.
+        unsafe { objc::object::class_of(layer) }.is_some_and(|class| {
+            class
+                .chain()
+                .any(|candidate| std::ptr::eq(candidate, backdrop))
+        })
+    })
+}
+
+/// Whether `layer` is an enabled `CABackdropLayer`.
+pub(crate) fn backdrop_enabled(layer: Id) -> bool {
+    is_backdrop(layer) && backdrop_layer_of(layer).disabled == 0
+}
+
+/// The backdrop sampling scale for a `CABackdropLayer`, defaulting to `1.0`.
+pub(crate) fn backdrop_scale(layer: Id) -> f64 {
+    if !is_backdrop(layer) {
+        return 1.0;
+    }
+    let backdrop = backdrop_layer_of(layer);
+    if backdrop.scale_set != 0 {
+        backdrop.scale
+    } else {
+        1.0
+    }
 }
 
 /// A layer's `-delegate`, or null for something that is not a layer.
@@ -702,6 +763,50 @@ unsafe extern "C" fn allows_next_drawable_timeout(receiver: Id, _sel: Sel) -> u8
     u8::from(metal_layer_of(receiver).no_next_drawable_timeout == 0)
 }
 
+unsafe extern "C" fn backdrop_get_scale(receiver: Id, _sel: Sel) -> f64 {
+    let backdrop = backdrop_layer_of(receiver);
+    if backdrop.scale_set != 0 {
+        backdrop.scale
+    } else {
+        1.0
+    }
+}
+
+unsafe extern "C" fn backdrop_set_scale(receiver: Id, _sel: Sel, scale: f64) {
+    if scale.is_finite() && scale >= 0.0 {
+        let backdrop = backdrop_layer_of(receiver);
+        backdrop.scale = scale;
+        backdrop.scale_set = 1;
+        crate::coreanimation::changed(receiver);
+    }
+}
+
+unsafe extern "C" fn backdrop_allows_in_place_filtering(receiver: Id, _sel: Sel) -> u8 {
+    backdrop_layer_of(receiver).allows_in_place_filtering
+}
+
+unsafe extern "C" fn backdrop_set_allows_in_place_filtering(
+    receiver: Id,
+    _sel: Sel,
+    value: u8,
+) {
+    backdrop_layer_of(receiver).allows_in_place_filtering = u8::from(value != 0);
+    crate::coreanimation::changed(receiver);
+}
+
+unsafe extern "C" fn backdrop_is_enabled(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(backdrop_layer_of(receiver).disabled == 0)
+}
+
+unsafe extern "C" fn backdrop_set_enabled(receiver: Id, _sel: Sel, value: u8) {
+    let disabled = u8::from(value == 0);
+    let backdrop = backdrop_layer_of(receiver);
+    if backdrop.disabled != disabled {
+        backdrop.disabled = disabled;
+        crate::coreanimation::changed(receiver);
+    }
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"CALayer").expect("declared before its methods");
     class_methods!(class, {
@@ -767,6 +872,19 @@ pub(crate) fn install() {
         // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
         // swapchain, and to YES only for an HDR composition it asked for.
         "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
+    });
+    let backdrop = objc::class::lookup(c"CABackdropLayer").expect("declared before its methods");
+    crate::props::properties!(backdrop, {
+        copied "groupName", "setGroupName:";
+    });
+    methods!(backdrop, {
+        "scale" => backdrop_get_scale, c"d16@0:8";
+        "setScale:" => backdrop_set_scale, c"v24@0:8d16";
+        "allowsInPlaceFiltering" => backdrop_allows_in_place_filtering, c"c16@0:8";
+        "setAllowsInPlaceFiltering:" => backdrop_set_allows_in_place_filtering, c"v20@0:8c16";
+        "enabled" => backdrop_is_enabled, c"c16@0:8";
+        "isEnabled" => backdrop_is_enabled, c"c16@0:8";
+        "setEnabled:" => backdrop_set_enabled, c"v20@0:8c16";
     });
 }
 
@@ -1079,5 +1197,56 @@ mod tests {
     unsafe fn delegate_of(layer: Id) -> Id {
         // SAFETY: as the caller's.
         unsafe { delegate(layer, objc::sel::get("delegate")) }
+    }
+
+    #[test]
+    fn backdrop_layer_defaults_and_properties_round_trip() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"CABackdropLayer").expect("CABackdropLayer");
+        // SAFETY: `+[CABackdropLayer layer]` returns an autoreleased CABackdropLayer.
+        let layer = unsafe { new_layer(objc::class::ptr(class) as Id, objc::sel::get("layer")) };
+        assert!(is_backdrop(layer));
+        assert!(backdrop_enabled(layer));
+        assert_eq!(backdrop_scale(layer), 1.0);
+
+        unsafe {
+            let get_f64: unsafe extern "C" fn(Id, Sel) -> f64 =
+                std::mem::transmute(objc::msg::entry());
+            let set_f64: unsafe extern "C" fn(Id, Sel, f64) =
+                std::mem::transmute(objc::msg::entry());
+            let get_bool: unsafe extern "C" fn(Id, Sel) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            let set_bool: unsafe extern "C" fn(Id, Sel, u8) =
+                std::mem::transmute(objc::msg::entry());
+            let get_id: unsafe extern "C" fn(Id, Sel) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let set_id: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc::msg::entry());
+
+            assert_eq!(get_f64(layer, objc::sel::get("scale")), 1.0);
+            assert_eq!(get_bool(layer, objc::sel::get("enabled")), 1);
+            assert_eq!(get_bool(layer, objc::sel::get("isEnabled")), 1);
+            assert_eq!(get_bool(layer, objc::sel::get("allowsInPlaceFiltering")), 0);
+            assert!(get_id(layer, objc::sel::get("groupName")).is_null());
+
+            set_f64(layer, objc::sel::get("setScale:"), 0.5);
+            assert_eq!(get_f64(layer, objc::sel::get("scale")), 0.5);
+            assert_eq!(backdrop_scale(layer), 0.5);
+
+            set_bool(layer, objc::sel::get("setAllowsInPlaceFiltering:"), 1);
+            assert_eq!(get_bool(layer, objc::sel::get("allowsInPlaceFiltering")), 1);
+
+            set_bool(layer, objc::sel::get("setEnabled:"), 0);
+            assert_eq!(get_bool(layer, objc::sel::get("enabled")), 0);
+            assert_eq!(get_bool(layer, objc::sel::get("isEnabled")), 0);
+            assert!(!backdrop_enabled(layer));
+
+            let group = foundation::string::from_str("liquid-glass-group");
+            set_id(layer, objc::sel::get("setGroupName:"), group);
+            let stored = get_id(layer, objc::sel::get("groupName"));
+            assert!(!stored.is_null());
+            assert_eq!(foundation::string::bytes(stored), b"liquid-glass-group");
+            objc::arc::release(group);
+        }
     }
 }

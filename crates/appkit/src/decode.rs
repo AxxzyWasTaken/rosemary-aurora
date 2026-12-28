@@ -102,6 +102,16 @@ unsafe fn send_flag(receiver: Id, selector: &str, value: bool) {
     }
 }
 
+/// # Safety
+///
+/// The selector must name a method taking one `CGFloat` and returning nothing.
+unsafe fn send_double(receiver: Id, selector: &str, value: f64) {
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, f64) = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get(selector), value);
+    }
+}
+
 /// What a decoder needs from its caller: the archive, and a way to build the
 /// objects an entry refers to.
 pub(crate) trait Builder {
@@ -147,6 +157,8 @@ pub(crate) fn build(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Op
         "NSSplitView" => split_view(builder, uid),
         "NSStackView" => stack_view(builder, uid),
         "NSVisualEffectView" => visual_effect_view(builder, uid),
+        "NSGlassEffectView" => glass_effect_view(builder, uid),
+        "NSGlassEffectContainerView" => glass_effect_container_view(builder, uid),
         "NSCollectionViewGridLayout" => grid_layout(builder, uid),
         "NSLayoutConstraint" => constraint(builder, uid),
         "NSNib" => builder
@@ -252,6 +264,8 @@ pub(crate) const DECODED: &[&str] = &[
     "NSSplitView",
     "NSStackView",
     "NSVisualEffectView",
+    "NSGlassEffectView",
+    "NSGlassEffectContainerView",
     "NSLayoutConstraint",
     "NSNib",
 ];
@@ -677,6 +691,64 @@ fn visual_effect_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
         if let Some(value) = integer(builder, uid, key) {
             // SAFETY: each setter takes one `NSInteger`.
             unsafe { send_integer(view, selector, value as usize) };
+        }
+    }
+    Some(view)
+}
+
+/// `NSGlassEffectView`: macOS 26 glass surface view, its corner radius, style,
+/// tint colour, and content view.
+fn glass_effect_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let view = view(builder, uid, "NSGlassEffectView")?;
+    if let Some(radius) = real(builder, uid, "NSGlassEffectViewCornerRadius")
+        .or_else(|| real(builder, uid, "cornerRadius"))
+    {
+        // SAFETY: `-setCornerRadius:` takes one `CGFloat`.
+        unsafe { send_double(view, "setCornerRadius:", radius) };
+    }
+    if let Some(style) = integer(builder, uid, "NSGlassEffectViewStyle")
+        .or_else(|| integer(builder, uid, "style"))
+    {
+        // SAFETY: `-setStyle:` takes one `NSInteger`.
+        unsafe { send_integer(view, "setStyle:", style as usize) };
+    }
+    for key in ["NSGlassEffectViewTintColor", "tintColor"] {
+        if let Some(color_uid) = builder.archive().field_object(uid, key)
+            && let Some(color) = builder.object_at(color_uid)
+        {
+            // SAFETY: `-setTintColor:` takes one `NSColor *`.
+            unsafe { send_object(view, "setTintColor:", color) };
+            break;
+        }
+    }
+    for key in ["NSGlassEffectViewContentView", "contentView"] {
+        if let Some(content_uid) = builder.archive().field_object(uid, key)
+            && let Some(content) = builder.object_at(content_uid)
+        {
+            // SAFETY: `-setContentView:` takes one `NSView *`.
+            unsafe { send_object(view, "setContentView:", content) };
+            break;
+        }
+    }
+    Some(view)
+}
+
+/// `NSGlassEffectContainerView`: groups child glass surfaces with spacing.
+fn glass_effect_container_view(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
+    let view = view(builder, uid, "NSGlassEffectContainerView")?;
+    if let Some(spacing) = real(builder, uid, "NSGlassEffectContainerViewSpacing")
+        .or_else(|| real(builder, uid, "spacing"))
+    {
+        // SAFETY: `-setSpacing:` takes one `CGFloat`.
+        unsafe { send_double(view, "setSpacing:", spacing) };
+    }
+    for key in ["NSGlassEffectContainerViewContentView", "contentView"] {
+        if let Some(content_uid) = builder.archive().field_object(uid, key)
+            && let Some(content) = builder.object_at(content_uid)
+        {
+            // SAFETY: `-setContentView:` takes one `NSView *`.
+            unsafe { send_object(view, "setContentView:", content) };
+            break;
         }
     }
     Some(view)

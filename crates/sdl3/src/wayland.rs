@@ -231,6 +231,112 @@ static APPMENU_REQUESTS: [Message; 2] = [
     },
 ];
 
+static UNTYPED_SINGLE: Types<1> = Types([std::ptr::null()]);
+
+/// `ext_background_effect_manager_v1` (Wayland staging background blur).
+static EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE: Interface = Interface {
+    name: c"ext_background_effect_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: (&raw const EXT_BACKGROUND_EFFECT_MANAGER_V1_REQUESTS).cast(),
+    event_count: 1,
+    events: (&raw const EXT_BACKGROUND_EFFECT_MANAGER_V1_EVENTS).cast(),
+};
+static EXT_BACKGROUND_EFFECT_MANAGER_V1_REQUESTS: [Message; 2] = [
+    Message {
+        name: c"destroy".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES,
+    },
+    Message {
+        name: c"get_background_effect".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: (&raw const EXT_BACKGROUND_EFFECT_GET_TYPES).cast(),
+    },
+];
+static EXT_BACKGROUND_EFFECT_MANAGER_V1_EVENTS: [Message; 1] = [Message {
+    name: c"capabilities".as_ptr(),
+    signature: c"u".as_ptr(),
+    types: (&raw const UNTYPED_SINGLE).cast(),
+}];
+static EXT_BACKGROUND_EFFECT_GET_TYPES: Types<2> = Types([
+    &raw const EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE,
+    std::ptr::null(),
+]);
+
+/// `ext_background_effect_surface_v1`.
+static EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE: Interface = Interface {
+    name: c"ext_background_effect_surface_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: (&raw const EXT_BACKGROUND_EFFECT_SURFACE_V1_REQUESTS).cast(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+static EXT_BACKGROUND_EFFECT_SURFACE_V1_REQUESTS: [Message; 2] = [
+    Message {
+        name: c"destroy".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES,
+    },
+    Message {
+        name: c"set_blur_region".as_ptr(),
+        signature: c"?o".as_ptr(),
+        types: (&raw const UNTYPED_SINGLE).cast(),
+    },
+];
+
+/// `org_kde_kwin_blur_manager`, KWin / Hyprland background blur fallback.
+static KWIN_BLUR_MANAGER_INTERFACE: Interface = Interface {
+    name: c"org_kde_kwin_blur_manager".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: (&raw const KWIN_BLUR_MANAGER_REQUESTS).cast(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+static KWIN_BLUR_MANAGER_REQUESTS: [Message; 2] = [
+    Message {
+        name: c"create".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: (&raw const KWIN_BLUR_CREATE_TYPES).cast(),
+    },
+    Message {
+        name: c"unset".as_ptr(),
+        signature: c"o".as_ptr(),
+        types: (&raw const UNTYPED_SINGLE).cast(),
+    },
+];
+static KWIN_BLUR_CREATE_TYPES: Types<2> =
+    Types([&raw const KWIN_BLUR_INTERFACE, std::ptr::null()]);
+
+/// `org_kde_kwin_blur`.
+static KWIN_BLUR_INTERFACE: Interface = Interface {
+    name: c"org_kde_kwin_blur".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: (&raw const KWIN_BLUR_REQUESTS).cast(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+static KWIN_BLUR_REQUESTS: [Message; 3] = [
+    Message {
+        name: c"commit".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES,
+    },
+    Message {
+        name: c"set_region".as_ptr(),
+        signature: c"?o".as_ptr(),
+        types: (&raw const UNTYPED_SINGLE).cast(),
+    },
+    Message {
+        name: c"release".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES,
+    },
+];
+
 // SAFETY: function pointers and pointers to libwayland's static interface
 // descriptions.
 unsafe impl Send for Client {}
@@ -337,6 +443,15 @@ const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
 const ORG_KDE_KWIN_APPMENU_MANAGER_CREATE: u32 = 0;
 const ORG_KDE_KWIN_APPMENU_SET_ADDRESS: u32 = 0;
 const ORG_KDE_KWIN_APPMENU_RELEASE: u32 = 1;
+const EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT: u32 = 1;
+const EXT_BACKGROUND_EFFECT_CAPABILITY_BLUR: u32 = 1 << 0;
+const EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY: u32 = 0;
+const EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION: u32 = 1;
+const ORG_KDE_KWIN_BLUR_MANAGER_CREATE: u32 = 0;
+const ORG_KDE_KWIN_BLUR_MANAGER_UNSET: u32 = 1;
+const ORG_KDE_KWIN_BLUR_COMMIT: u32 = 0;
+const ORG_KDE_KWIN_BLUR_SET_REGION: u32 = 1;
+const ORG_KDE_KWIN_BLUR_RELEASE: u32 = 2;
 const ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER: u32 = 1;
 const ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT: u32 = 1;
 const ZWP_LOCKED_POINTER_V1_DESTROY: u32 = 0;
@@ -435,6 +550,18 @@ struct Pointer {
     active_axes: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlurBackend {
+    ExtBackgroundEffect,
+    KwinBlur,
+}
+
+#[derive(Clone, Copy)]
+struct BlurSurface {
+    backend: BlurBackend,
+    proxy: usize,
+}
+
 #[derive(Default)]
 struct State {
     /// The surface each of this crate's pointers is over, by pointer.
@@ -451,6 +578,16 @@ struct State {
     constraints: usize,
     /// The display's `wl_compositor`, once bound.
     compositor: usize,
+    /// The display's `ext_background_effect_manager_v1`, once bound.
+    background_effect_manager: usize,
+    /// Capability bitmask advertised by `ext_background_effect_manager_v1`.
+    background_effect_caps: u32,
+    /// Whether `ext_background_effect_manager_v1.capabilities` has arrived.
+    background_effect_caps_known: bool,
+    /// The display's `org_kde_kwin_blur_manager`, once bound.
+    kwin_blur_manager: usize,
+    /// Active blur proxy per `wl_surface` address.
+    blur_surfaces: std::collections::HashMap<usize, BlurSurface>,
     /// Surfaces a pointer came onto since [`take_entered`] last asked.
     entered: Vec<usize>,
     events: Vec<PointerEvent>,
@@ -535,6 +672,314 @@ pub fn pointer_at(surface: *mut c_void) -> Option<(f32, f32)> {
 /// Whether the compositor offers `zwp_pointer_constraints_v1`.
 pub fn has_pointer_constraints() -> bool {
     with_state(|state| state.constraints != 0)
+}
+
+/// Whether the compositor offers a background blur protocol
+/// (`ext_background_effect_v1` with blur capability, or `org_kde_kwin_blur_manager`).
+pub fn has_background_blur() -> bool {
+    with_state(|state| {
+        let ext_ok = state.background_effect_manager != 0
+            && (!state.background_effect_caps_known
+                || state.background_effect_caps & EXT_BACKGROUND_EFFECT_CAPABILITY_BLUR != 0);
+        ext_ok || state.kwin_blur_manager != 0
+    })
+}
+
+/// Apply Wayland compositor background blur to `regions` (each `(x, y, w, h)`
+/// in surface-local coordinates) on `surface`, or clear blur when `regions` has
+/// no non-empty rectangles.
+///
+/// Prefers `ext_background_effect_v1` and falls back to `org_kde_kwin_blur_manager`.
+/// Returns `false` if libwayland is unavailable, `surface` is null, or neither
+/// blur protocol (nor `wl_compositor` when setting non-empty regions) is bound.
+pub(crate) fn set_blur_regions(surface: *mut c_void, regions: &[(i32, i32, i32, i32)]) -> bool {
+    if surface.is_null() {
+        return false;
+    }
+    let Some(client) = client() else {
+        return false;
+    };
+    let valid: Vec<(i32, i32, i32, i32)> = regions
+        .iter()
+        .copied()
+        .filter(|&(_, _, w, h)| w > 0 && h > 0)
+        .collect();
+    let key = surface as usize;
+    let (compositor, ext_mgr, kwin_mgr, existing) = with_state(|state| {
+        let ext_mgr = if state.background_effect_manager != 0
+            && (!state.background_effect_caps_known
+                || state.background_effect_caps & EXT_BACKGROUND_EFFECT_CAPABILITY_BLUR != 0)
+        {
+            state.background_effect_manager
+        } else {
+            0
+        };
+        (
+            state.compositor,
+            ext_mgr,
+            state.kwin_blur_manager,
+            state.blur_surfaces.get(&key).copied(),
+        )
+    });
+
+    if valid.is_empty() {
+        let Some(existing) = existing else {
+            return ext_mgr != 0 || kwin_mgr != 0;
+        };
+        with_state(|state| {
+            state.blur_surfaces.remove(&key);
+        });
+        let _commits = crate::compositor::guard();
+        // SAFETY: live blur proxy and surface on SDL's display.
+        unsafe {
+            destroy_blur_proxy(client, existing, surface, kwin_mgr, true);
+        }
+        commit(surface);
+        return true;
+    }
+
+    let backend = if ext_mgr != 0 {
+        BlurBackend::ExtBackgroundEffect
+    } else if kwin_mgr != 0 {
+        BlurBackend::KwinBlur
+    } else {
+        return false;
+    };
+    if compositor == 0 {
+        return false;
+    }
+
+    let _commits = crate::compositor::guard();
+    // SAFETY: live compositor, blur manager, and surface on SDL's display.
+    unsafe {
+        let proxy = match existing {
+            Some(old) if old.backend == backend => old.proxy as Proxy,
+            Some(old) => {
+                destroy_blur_proxy(client, old, surface, kwin_mgr, true);
+                with_state(|state| {
+                    state.blur_surfaces.remove(&key);
+                });
+                let created = create_blur_proxy(client, backend, ext_mgr, kwin_mgr, surface);
+                if created.is_null() {
+                    return false;
+                }
+                with_state(|state| {
+                    state.blur_surfaces.insert(
+                        key,
+                        BlurSurface {
+                            backend,
+                            proxy: created as usize,
+                        },
+                    );
+                });
+                created
+            }
+            None => {
+                let created = create_blur_proxy(client, backend, ext_mgr, kwin_mgr, surface);
+                if created.is_null() {
+                    return false;
+                }
+                with_state(|state| {
+                    state.blur_surfaces.insert(
+                        key,
+                        BlurSurface {
+                            backend,
+                            proxy: created as usize,
+                        },
+                    );
+                });
+                created
+            }
+        };
+
+        let compositor = compositor as Proxy;
+        let region = (client.wl_proxy_marshal_flags)(
+            compositor,
+            WL_COMPOSITOR_CREATE_REGION,
+            client.wl_region_interface,
+            (client.wl_proxy_get_version)(compositor),
+            0,
+            std::ptr::null_mut::<c_void>(),
+        );
+        if region.is_null() {
+            return false;
+        }
+        let region_version = (client.wl_proxy_get_version)(region);
+        for (x, y, w, h) in valid {
+            (client.wl_proxy_marshal_flags)(
+                region,
+                WL_REGION_ADD,
+                std::ptr::null(),
+                region_version,
+                0,
+                x,
+                y,
+                w,
+                h,
+            );
+        }
+
+        let proxy_version = (client.wl_proxy_get_version)(proxy);
+        match backend {
+            BlurBackend::ExtBackgroundEffect => {
+                (client.wl_proxy_marshal_flags)(
+                    proxy,
+                    EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION,
+                    std::ptr::null(),
+                    proxy_version,
+                    0,
+                    region,
+                );
+            }
+            BlurBackend::KwinBlur => {
+                (client.wl_proxy_marshal_flags)(
+                    proxy,
+                    ORG_KDE_KWIN_BLUR_SET_REGION,
+                    std::ptr::null(),
+                    proxy_version,
+                    0,
+                    region,
+                );
+            }
+        }
+        // Both protocols copy the wl_region immediately.
+        (client.wl_proxy_marshal_flags)(
+            region,
+            WL_REGION_DESTROY,
+            std::ptr::null(),
+            region_version,
+            WL_MARSHAL_FLAG_DESTROY,
+        );
+        if backend == BlurBackend::KwinBlur {
+            (client.wl_proxy_marshal_flags)(
+                proxy,
+                ORG_KDE_KWIN_BLUR_COMMIT,
+                std::ptr::null(),
+                proxy_version,
+                0,
+            );
+        }
+    }
+    commit(surface);
+    true
+}
+
+/// Destroy any cached per-surface Wayland extension proxies before SDL destroys
+/// `surface`.
+pub(crate) fn forget_surface(surface: *mut c_void) {
+    if surface.is_null() {
+        return;
+    }
+    let Some(client) = client() else {
+        return;
+    };
+    let (existing, kwin_mgr) = with_state(|state| {
+        (
+            state.blur_surfaces.remove(&(surface as usize)),
+            state.kwin_blur_manager,
+        )
+    });
+    let Some(existing) = existing else {
+        return;
+    };
+    let _commits = crate::compositor::guard();
+    // SAFETY: called before SDL destroys `surface`.
+    unsafe {
+        destroy_blur_proxy(client, existing, surface, kwin_mgr, false);
+    }
+}
+
+unsafe fn create_blur_proxy(
+    client: &Client,
+    backend: BlurBackend,
+    ext_mgr: usize,
+    kwin_mgr: usize,
+    surface: Proxy,
+) -> Proxy {
+    match backend {
+        BlurBackend::ExtBackgroundEffect => {
+            let manager = ext_mgr as Proxy;
+            unsafe {
+                (client.wl_proxy_marshal_flags)(
+                    manager,
+                    EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT,
+                    (&raw const EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE).cast(),
+                    (client.wl_proxy_get_version)(manager),
+                    0,
+                    std::ptr::null_mut::<c_void>(),
+                    surface,
+                )
+            }
+        }
+        BlurBackend::KwinBlur => {
+            let manager = kwin_mgr as Proxy;
+            unsafe {
+                (client.wl_proxy_marshal_flags)(
+                    manager,
+                    ORG_KDE_KWIN_BLUR_MANAGER_CREATE,
+                    (&raw const KWIN_BLUR_INTERFACE).cast(),
+                    (client.wl_proxy_get_version)(manager),
+                    0,
+                    std::ptr::null_mut::<c_void>(),
+                    surface,
+                )
+            }
+        }
+    }
+}
+
+unsafe fn destroy_blur_proxy(
+    client: &Client,
+    existing: BlurSurface,
+    surface: Proxy,
+    kwin_mgr: usize,
+    clear_surface: bool,
+) {
+    let proxy = existing.proxy as Proxy;
+    unsafe {
+        let version = (client.wl_proxy_get_version)(proxy);
+        match existing.backend {
+            BlurBackend::ExtBackgroundEffect => {
+                if clear_surface {
+                    (client.wl_proxy_marshal_flags)(
+                        proxy,
+                        EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION,
+                        std::ptr::null(),
+                        version,
+                        0,
+                        std::ptr::null_mut::<c_void>(),
+                    );
+                }
+                (client.wl_proxy_marshal_flags)(
+                    proxy,
+                    EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY,
+                    std::ptr::null(),
+                    version,
+                    WL_MARSHAL_FLAG_DESTROY,
+                );
+            }
+            BlurBackend::KwinBlur => {
+                (client.wl_proxy_marshal_flags)(
+                    proxy,
+                    ORG_KDE_KWIN_BLUR_RELEASE,
+                    std::ptr::null(),
+                    version,
+                    WL_MARSHAL_FLAG_DESTROY,
+                );
+                if clear_surface && kwin_mgr != 0 {
+                    let manager = kwin_mgr as Proxy;
+                    (client.wl_proxy_marshal_flags)(
+                        manager,
+                        ORG_KDE_KWIN_BLUR_MANAGER_UNSET,
+                        std::ptr::null(),
+                        (client.wl_proxy_get_version)(manager),
+                        0,
+                        surface,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Commit pending state on a live SDL surface, ordered against presentation.
@@ -819,6 +1264,28 @@ struct PointerListener {
     axis_discrete: unsafe extern "C" fn(*mut c_void, Proxy, u32, i32),
 }
 
+/// `ext_background_effect_manager_v1_listener`.
+#[repr(C)]
+struct BackgroundEffectManagerListener {
+    capabilities: unsafe extern "C" fn(*mut c_void, Proxy, u32),
+}
+
+static BACKGROUND_EFFECT_MANAGER_LISTENER: BackgroundEffectManagerListener =
+    BackgroundEffectManagerListener {
+        capabilities: background_effect_capabilities,
+    };
+
+unsafe extern "C" fn background_effect_capabilities(
+    _data: *mut c_void,
+    _manager: Proxy,
+    flags: u32,
+) {
+    with_state(|state| {
+        state.background_effect_caps = flags;
+        state.background_effect_caps_known = true;
+    });
+}
+
 static REGISTRY_LISTENER: RegistryListener = RegistryListener {
     global,
     global_remove,
@@ -860,6 +1327,14 @@ unsafe extern "C" fn global(
     }
     if interface == c"wl_compositor" {
         bind_compositor(client, registry, name);
+        return;
+    }
+    if interface == c"ext_background_effect_manager_v1" {
+        bind_background_effect_manager(client, registry, name, version);
+        return;
+    }
+    if interface == c"org_kde_kwin_blur_manager" {
+        bind_kwin_blur_manager(client, registry, name, version);
         return;
     }
     if interface != c"wl_seat" {
@@ -932,6 +1407,56 @@ fn bind_compositor(client: &Client, registry: Proxy, name: u32) {
     };
     if !compositor.is_null() {
         with_state(|state| state.compositor = compositor as usize);
+    }
+}
+
+fn bind_background_effect_manager(client: &Client, registry: Proxy, name: u32, advertised: u32) {
+    let version = advertised.min(EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE.version as u32);
+    // SAFETY: `wl_registry_bind` as the header's inline wrapper spells it.
+    let manager = unsafe {
+        (client.wl_proxy_marshal_flags)(
+            registry,
+            WL_REGISTRY_BIND,
+            (&raw const EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE).cast(),
+            version,
+            0,
+            name,
+            EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE.name,
+            version,
+            std::ptr::null_mut::<c_void>(),
+        )
+    };
+    if !manager.is_null() {
+        // SAFETY: live proxy implementing `ext_background_effect_manager_v1`.
+        unsafe {
+            (client.wl_proxy_add_listener)(
+                manager,
+                (&raw const BACKGROUND_EFFECT_MANAGER_LISTENER).cast(),
+                std::ptr::null_mut(),
+            );
+        }
+        with_state(|state| state.background_effect_manager = manager as usize);
+    }
+}
+
+fn bind_kwin_blur_manager(client: &Client, registry: Proxy, name: u32, advertised: u32) {
+    let version = advertised.min(KWIN_BLUR_MANAGER_INTERFACE.version as u32);
+    // SAFETY: `wl_registry_bind` as the header's inline wrapper spells it.
+    let manager = unsafe {
+        (client.wl_proxy_marshal_flags)(
+            registry,
+            WL_REGISTRY_BIND,
+            (&raw const KWIN_BLUR_MANAGER_INTERFACE).cast(),
+            version,
+            0,
+            name,
+            KWIN_BLUR_MANAGER_INTERFACE.name,
+            version,
+            std::ptr::null_mut::<c_void>(),
+        )
+    };
+    if !manager.is_null() {
+        with_state(|state| state.kwin_blur_manager = manager as usize);
     }
 }
 
@@ -1527,6 +2052,133 @@ mod tests {
             "expected clearing wl_surface opaque region to succeed"
         );
         crate::pump();
+        crate::video::destroy_window(window);
+    }
+
+    #[test]
+    fn wayland_blur_interface_descriptors_match_protocol_wire_layouts() {
+        // SAFETY: static protocol interface tables populated with NUL-terminated C strings.
+        unsafe {
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE.name),
+                c"ext_background_effect_manager_v1"
+            );
+            assert_eq!(EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE.version, 1);
+            assert_eq!(EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE.method_count, 2);
+            assert_eq!(EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE.event_count, 1);
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_MANAGER_V1_REQUESTS[0].name),
+                c"destroy"
+            );
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_MANAGER_V1_REQUESTS[0].signature),
+                c""
+            );
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_MANAGER_V1_REQUESTS[1].name),
+                c"get_background_effect"
+            );
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_MANAGER_V1_REQUESTS[1].signature),
+                c"no"
+            );
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_MANAGER_V1_EVENTS[0].name),
+                c"capabilities"
+            );
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_MANAGER_V1_EVENTS[0].signature),
+                c"u"
+            );
+
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE.name),
+                c"ext_background_effect_surface_v1"
+            );
+            assert_eq!(EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE.version, 1);
+            assert_eq!(EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE.method_count, 2);
+            assert_eq!(EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE.event_count, 0);
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_SURFACE_V1_REQUESTS[0].name),
+                c"destroy"
+            );
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_SURFACE_V1_REQUESTS[1].name),
+                c"set_blur_region"
+            );
+            assert_eq!(
+                CStr::from_ptr(EXT_BACKGROUND_EFFECT_SURFACE_V1_REQUESTS[1].signature),
+                c"?o"
+            );
+
+            assert_eq!(
+                CStr::from_ptr(KWIN_BLUR_MANAGER_INTERFACE.name),
+                c"org_kde_kwin_blur_manager"
+            );
+            assert_eq!(KWIN_BLUR_MANAGER_INTERFACE.version, 1);
+            assert_eq!(KWIN_BLUR_MANAGER_INTERFACE.method_count, 2);
+            assert_eq!(KWIN_BLUR_MANAGER_INTERFACE.event_count, 0);
+            assert_eq!(
+                CStr::from_ptr(KWIN_BLUR_MANAGER_REQUESTS[0].name),
+                c"create"
+            );
+            assert_eq!(
+                CStr::from_ptr(KWIN_BLUR_MANAGER_REQUESTS[0].signature),
+                c"no"
+            );
+            assert_eq!(
+                CStr::from_ptr(KWIN_BLUR_MANAGER_REQUESTS[1].name),
+                c"unset"
+            );
+            assert_eq!(
+                CStr::from_ptr(KWIN_BLUR_MANAGER_REQUESTS[1].signature),
+                c"o"
+            );
+
+            assert_eq!(
+                CStr::from_ptr(KWIN_BLUR_INTERFACE.name),
+                c"org_kde_kwin_blur"
+            );
+            assert_eq!(KWIN_BLUR_INTERFACE.version, 1);
+            assert_eq!(KWIN_BLUR_INTERFACE.method_count, 3);
+            assert_eq!(KWIN_BLUR_INTERFACE.event_count, 0);
+            assert_eq!(CStr::from_ptr(KWIN_BLUR_REQUESTS[0].name), c"commit");
+            assert_eq!(CStr::from_ptr(KWIN_BLUR_REQUESTS[1].name), c"set_region");
+            assert_eq!(CStr::from_ptr(KWIN_BLUR_REQUESTS[1].signature), c"?o");
+            assert_eq!(CStr::from_ptr(KWIN_BLUR_REQUESTS[2].name), c"release");
+        }
+    }
+
+    #[test]
+    fn set_blur_regions_is_a_safe_noop_for_null_and_non_wayland_windows() {
+        assert!(!set_blur_regions(std::ptr::null_mut(), &[(0, 0, 100, 100)]));
+        assert!(!set_blur_regions(std::ptr::null_mut(), &[]));
+        assert!(!crate::video::set_window_blur_regions(
+            std::ptr::null_mut(),
+            &[(0, 0, 100, 100)],
+        ));
+        assert!(!crate::video::set_window_blur_regions(
+            std::ptr::null_mut(),
+            &[],
+        ));
+        if !crate::isolated::run_here() {
+            return;
+        }
+        let Some(window) = crate::video::create_window(
+            c"rosemary blur noop",
+            160,
+            120,
+            crate::video::flags::TRANSPARENT,
+        ) else {
+            return;
+        };
+        if !crate::video::is_wayland() {
+            assert!(!crate::video::set_window_blur_regions(
+                window,
+                &[(10, 10, 80, 60)],
+            ));
+            assert!(!crate::video::set_window_blur_regions(window, &[]));
+        }
         crate::video::destroy_window(window);
     }
 }
