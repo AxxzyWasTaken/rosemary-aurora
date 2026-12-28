@@ -1,0 +1,316 @@
+#pragma once
+
+typedef _Float16 half;
+
+#define kernel extern "C" __attribute__((used))
+#define device
+#define constant const
+#define threadgroup __attribute__((address_space(3)))
+#define thread
+
+#ifndef __METAL_VERSION__
+#define __METAL_VERSION__ 310
+#endif
+
+#define FLT_MAX __FLT_MAX__
+#define FLT_MIN __FLT_MIN__
+#define FLT_EPSILON __FLT_EPSILON__
+#define INT_MAX __INT_MAX__
+#define INT_MIN (-__INT_MAX__ - 1)
+#define UINT_MAX 0xffffffffu
+#define SHRT_MAX __SHRT_MAX__
+#define SHRT_MIN (-__SHRT_MAX__ - 1)
+#define USHRT_MAX 0xffffu
+#define CHAR_BIT __CHAR_BIT__
+
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long int64_t;
+typedef unsigned long uint64_t;
+typedef unsigned long size_t;
+typedef long ptrdiff_t;
+typedef unsigned long uintptr_t;
+typedef long intptr_t;
+
+typedef unsigned char uchar;
+typedef unsigned short ushort;
+typedef unsigned int uint;
+typedef unsigned long ulong;
+
+typedef float float2 __attribute__((ext_vector_type(2)));
+typedef float float3 __attribute__((ext_vector_type(3)));
+typedef float float4 __attribute__((ext_vector_type(4)));
+typedef int int2 __attribute__((ext_vector_type(2)));
+typedef int int3 __attribute__((ext_vector_type(3)));
+typedef int int4 __attribute__((ext_vector_type(4)));
+typedef uint uint2 __attribute__((ext_vector_type(2)));
+typedef uint uint3 __attribute__((ext_vector_type(3)));
+typedef uint uint4 __attribute__((ext_vector_type(4)));
+typedef uchar uchar2 __attribute__((ext_vector_type(2)));
+typedef uchar uchar3 __attribute__((ext_vector_type(3)));
+typedef uchar uchar4 __attribute__((ext_vector_type(4)));
+typedef ushort ushort2 __attribute__((ext_vector_type(2)));
+typedef ushort ushort3 __attribute__((ext_vector_type(3)));
+typedef ushort ushort4 __attribute__((ext_vector_type(4)));
+typedef half half2 __attribute__((ext_vector_type(2)));
+typedef half half3 __attribute__((ext_vector_type(3)));
+typedef half half4 __attribute__((ext_vector_type(4)));
+
+typedef int2 bool2;
+typedef int3 bool3;
+typedef int4 bool4;
+
+struct packed_float3 {
+  float x, y, z;
+  packed_float3() = default;
+  packed_float3(const packed_float3 &) = default;
+  packed_float3 &operator=(const packed_float3 &) = default;
+  packed_float3(float a, float b, float c) : x(a), y(b), z(c) {}
+  packed_float3(float3 v) : x(v.x), y(v.y), z(v.z) {}
+  packed_float3 &operator=(float3 v) { x = v.x; y = v.y; z = v.z; return *this; }
+  operator float3() const { return float3{x, y, z}; }
+  float &operator[](int i) { return (&x)[i]; }
+  const float &operator[](int i) const { return (&x)[i]; }
+};
+inline float3 operator-(const packed_float3 &a) { return -(float3)a; }
+inline float3 operator+(const packed_float3 &a, const packed_float3 &b) { return (float3)a + (float3)b; }
+inline float3 operator-(const packed_float3 &a, const packed_float3 &b) { return (float3)a - (float3)b; }
+inline float3 operator*(const packed_float3 &a, const packed_float3 &b) { return (float3)a * (float3)b; }
+inline float3 operator/(const packed_float3 &a, const packed_float3 &b) { return (float3)a / (float3)b; }
+inline float3 operator+(const packed_float3 &a, float3 b) { return (float3)a + b; }
+inline float3 operator-(const packed_float3 &a, float3 b) { return (float3)a - b; }
+inline float3 operator*(const packed_float3 &a, float3 b) { return (float3)a * b; }
+inline float3 operator/(const packed_float3 &a, float3 b) { return (float3)a / b; }
+inline float3 operator+(float3 a, const packed_float3 &b) { return a + (float3)b; }
+inline float3 operator-(float3 a, const packed_float3 &b) { return a - (float3)b; }
+inline float3 operator*(float3 a, const packed_float3 &b) { return a * (float3)b; }
+inline float3 operator/(float3 a, const packed_float3 &b) { return a / (float3)b; }
+inline float3 operator*(const packed_float3 &a, float s) { return (float3)a * s; }
+inline float3 operator*(float s, const packed_float3 &a) { return s * (float3)a; }
+inline float3 operator/(const packed_float3 &a, float s) { return (float3)a / s; }
+inline float3 operator/(float s, const packed_float3 &a) { return s / (float3)a; }
+inline float3 operator+(const packed_float3 &a, float s) { return (float3)a + s; }
+inline float3 operator-(const packed_float3 &a, float s) { return (float3)a - s; }
+inline int3 operator>(const packed_float3 &a, float s) { return (float3)a > s; }
+inline int3 operator<(const packed_float3 &a, float s) { return (float3)a < s; }
+inline int3 operator>=(const packed_float3 &a, float s) { return (float3)a >= s; }
+inline int3 operator<=(const packed_float3 &a, float s) { return (float3)a <= s; }
+inline packed_float3 &operator+=(packed_float3 &a, float3 b) { a = (float3)a + b; return a; }
+inline packed_float3 &operator-=(packed_float3 &a, float3 b) { a = (float3)a - b; return a; }
+inline packed_float3 &operator*=(packed_float3 &a, float3 b) { a = (float3)a * b; return a; }
+inline packed_float3 &operator/=(packed_float3 &a, float3 b) { a = (float3)a / b; return a; }
+inline packed_float3 &operator*=(packed_float3 &a, float s) { a = (float3)a * s; return a; }
+inline packed_float3 &operator/=(packed_float3 &a, float s) { a = (float3)a / s; return a; }
+
+struct packed_float4 {
+  float x, y, z, w;
+  packed_float4() = default;
+  packed_float4(const packed_float4 &) = default;
+  packed_float4 &operator=(const packed_float4 &) = default;
+  packed_float4(float4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
+  packed_float4 &operator=(float4 v) { x = v.x; y = v.y; z = v.z; w = v.w; return *this; }
+  operator float4() const { return float4{x, y, z, w}; }
+  float &operator[](int i) { return (&x)[i]; }
+  const float &operator[](int i) const { return (&x)[i]; }
+};
+
+struct packed_int3 {
+  int x, y, z;
+  packed_int3() = default;
+  packed_int3(const packed_int3 &) = default;
+  packed_int3 &operator=(const packed_int3 &) = default;
+  packed_int3(int a, int b, int c) : x(a), y(b), z(c) {}
+  packed_int3(int3 v) : x(v.x), y(v.y), z(v.z) {}
+  packed_int3 &operator=(int3 v) { x = v.x; y = v.y; z = v.z; return *this; }
+  operator int3() const { return int3{x, y, z}; }
+  int &operator[](int i) { return (&x)[i]; }
+  const int &operator[](int i) const { return (&x)[i]; }
+};
+
+struct packed_uint3 {
+  uint x, y, z;
+  packed_uint3() = default;
+  packed_uint3(const packed_uint3 &) = default;
+  packed_uint3 &operator=(const packed_uint3 &) = default;
+  packed_uint3(uint a, uint b, uint c) : x(a), y(b), z(c) {}
+  packed_uint3(uint3 v) : x(v.x), y(v.y), z(v.z) {}
+  packed_uint3 &operator=(uint3 v) { x = v.x; y = v.y; z = v.z; return *this; }
+  operator uint3() const { return uint3{x, y, z}; }
+  uint &operator[](int i) { return (&x)[i]; }
+  const uint &operator[](int i) const { return (&x)[i]; }
+};
+
+struct packed_half3 {
+  half x, y, z;
+  packed_half3() = default;
+  packed_half3(const packed_half3 &) = default;
+  packed_half3 &operator=(const packed_half3 &) = default;
+  packed_half3(half a, half b, half c) : x(a), y(b), z(c) {}
+  packed_half3(float3 v) : x((half)v.x), y((half)v.y), z((half)v.z) {}
+  operator float3() const { return float3{(float)x, (float)y, (float)z}; }
+};
+
+template<typename To, typename From>
+inline To as_type(From x) { return __builtin_bit_cast(To, x); }
+
+#define _MSL_DECL_UNARY_F(fn) \
+  float fn(float); float2 fn(float2); float3 fn(float3); float4 fn(float4); \
+  half fn(half); half2 fn(half2); half3 fn(half3); half4 fn(half4);
+#define _MSL_DECL_BINARY_F(fn) \
+  float fn(float, float); float2 fn(float2, float2); float3 fn(float3, float3); float4 fn(float4, float4); \
+  half fn(half, half); half2 fn(half2, half2); half3 fn(half3, half3); half4 fn(half4, half4);
+#define _MSL_DECL_BINARY_I(fn) \
+  int fn(int, int); int2 fn(int2, int2); int3 fn(int3, int3); int4 fn(int4, int4); \
+  uint fn(uint, uint); uint2 fn(uint2, uint2); uint3 fn(uint3, uint3); uint4 fn(uint4, uint4); \
+  int64_t fn(int64_t, int64_t); uint64_t fn(uint64_t, uint64_t);
+
+namespace metal {
+  template<typename T, typename U> struct is_same { static constexpr bool value = false; };
+  template<typename T> struct is_same<T, T> { static constexpr bool value = true; };
+
+  template<typename T, size_t N> struct array {
+    T elems[N];
+    constexpr const T &operator[](size_t i) const { return elems[i]; }
+    T &operator[](size_t i) { return elems[i]; }
+  };
+
+  enum class memory_order { memory_order_relaxed };
+  constexpr memory_order memory_order_relaxed = memory_order::memory_order_relaxed;
+
+  enum class mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_texture = 4 };
+  void threadgroup_barrier(mem_flags f);
+
+  struct atomic_int { int v; };
+  struct atomic_uint { uint v; };
+  struct atomic_float { float v; };
+
+  enum class access { sample, read, write };
+  enum class address { repeat, clamp_to_edge, clamp_to_zero, mirrored_repeat };
+  enum class filter { nearest, linear };
+
+  struct sampler {
+    uint32_t state;
+    constexpr sampler() : state(0) {}
+    constexpr sampler(const sampler &) = default;
+    constexpr sampler(address a, filter f) : state((uint32_t)a | ((uint32_t)f << 8)) {}
+  };
+
+  template<typename T, access A = access::sample>
+  struct texture2d {
+    uint64_t handle;
+    float4 sample(sampler s, float2 uv) const;
+  };
+
+  struct float3x3 {
+    float3 cols[3];
+  };
+  inline float3 operator*(float3 v, const float3x3 &m) {
+    return float3{v.x * m.cols[0].x + v.y * m.cols[0].y + v.z * m.cols[0].z,
+                  v.x * m.cols[1].x + v.y * m.cols[1].y + v.z * m.cols[1].z,
+                  v.x * m.cols[2].x + v.y * m.cols[2].y + v.z * m.cols[2].z};
+  }
+
+  struct simd_vote {
+    using vote_t = uint64_t;
+    vote_t bits;
+    operator vote_t() const { return bits; }
+  };
+  simd_vote simd_ballot(bool pred);
+
+  _MSL_DECL_BINARY_F(pow)
+  _MSL_DECL_UNARY_F(fabs)
+  _MSL_DECL_BINARY_F(copysign)
+  _MSL_DECL_UNARY_F(asin)
+  _MSL_DECL_UNARY_F(acos)
+  _MSL_DECL_UNARY_F(atan)
+  _MSL_DECL_BINARY_F(atan2)
+  _MSL_DECL_UNARY_F(floor)
+  _MSL_DECL_UNARY_F(ceil)
+  _MSL_DECL_UNARY_F(round)
+  _MSL_DECL_BINARY_F(hypot)
+  _MSL_DECL_BINARY_F(fmax)
+  _MSL_DECL_BINARY_F(fmin)
+  _MSL_DECL_BINARY_F(fmod)
+  _MSL_DECL_UNARY_F(sinh)
+  _MSL_DECL_UNARY_F(cosh)
+  _MSL_DECL_UNARY_F(tanh)
+  _MSL_DECL_UNARY_F(saturate)
+  float ldexp(float, int); float2 ldexp(float2, int2); float3 ldexp(float3, int3); float4 ldexp(float4, int4);
+  _MSL_DECL_UNARY_F(sin)
+  _MSL_DECL_UNARY_F(cos)
+  _MSL_DECL_UNARY_F(tan)
+  _MSL_DECL_UNARY_F(exp)
+  _MSL_DECL_UNARY_F(log)
+  _MSL_DECL_UNARY_F(log2)
+  _MSL_DECL_UNARY_F(sqrt)
+  _MSL_DECL_UNARY_F(rsqrt)
+  float sincos(float, float &);
+  float2 sincos(float2, float2 &);
+  float3 sincos(float3, float3 &);
+  float4 sincos(float4, float4 &);
+  bool isfinite(float);
+  bool isnan(float);
+  bool all(bool); bool all(int2); bool all(int3); bool all(int4);
+  float3 cross(float3, float3);
+  float dot(float2, float2); float dot(float3, float3); float dot(float4, float4);
+  float distance(float2, float2); float distance(float3, float3); float distance(float4, float4);
+  float2 normalize(float2); float3 normalize(float3); float4 normalize(float4);
+  float3 faceforward(float3, float3, float3);
+  float3 reflect(float3, float3);
+  float3 refract(float3, float3, float);
+  _MSL_DECL_UNARY_F(abs)
+  int abs(int); int2 abs(int2); int3 abs(int3); int4 abs(int4); int64_t abs(int64_t);
+  _MSL_DECL_BINARY_F(min)
+  _MSL_DECL_BINARY_I(min)
+  _MSL_DECL_BINARY_F(max)
+  _MSL_DECL_BINARY_I(max)
+  float clamp(float, float, float);
+  float2 clamp(float2, float2, float2); float2 clamp(float2, float, float);
+  float3 clamp(float3, float3, float3); float3 clamp(float3, float, float);
+  float4 clamp(float4, float4, float4); float4 clamp(float4, float, float);
+  int clamp(int, int, int); uint clamp(uint, uint, uint);
+  float mix(float, float, float);
+  float2 mix(float2, float2, float2); float2 mix(float2, float2, float);
+  float3 mix(float3, float3, float3); float3 mix(float3, float3, float);
+  float4 mix(float4, float4, float4); float4 mix(float4, float4, float);
+  float smoothstep(float, float, float);
+  float select(float, float, bool);
+  float2 select(float2, float2, int2); float3 select(float3, float3, int3); float4 select(float4, float4, int4);
+  int select(int, int, bool); int2 select(int2, int2, int2); int3 select(int3, int3, int3); int4 select(int4, int4, int4);
+  uint select(uint, uint, bool); uint2 select(uint2, uint2, int2); uint3 select(uint3, uint3, int3); uint4 select(uint4, uint4, int4);
+  uint popcount(uint); uint64_t popcount(uint64_t);
+  uint clz(uint); uint ctz(uint); uint reverse_bits(uint);
+  float catmull_rom(float, float, float, float, float);
+  float4 catmull_rom(float, float4, float4, float4, float4);
+  float4 catmull_rom_derivative(float, float4, float4, float4, float4);
+
+  namespace fast {
+    _MSL_DECL_UNARY_F(sin)
+    _MSL_DECL_UNARY_F(cos)
+    _MSL_DECL_UNARY_F(tan)
+    _MSL_DECL_UNARY_F(exp)
+    _MSL_DECL_UNARY_F(sqrt)
+    _MSL_DECL_UNARY_F(log)
+  }
+}
+
+#undef _MSL_DECL_UNARY_F
+#undef _MSL_DECL_BINARY_F
+#undef _MSL_DECL_BINARY_I
+
+using metal::threadgroup_barrier;
+uint atomic_fetch_add_explicit(metal::atomic_uint *, uint, metal::memory_order);
+uint atomic_fetch_sub_explicit(metal::atomic_uint *, uint, metal::memory_order);
+uint atomic_fetch_or_explicit(metal::atomic_uint *, uint, metal::memory_order);
+uint atomic_fetch_add_explicit(__attribute__((address_space(3))) metal::atomic_uint *, uint, metal::memory_order);
+uint atomic_fetch_sub_explicit(__attribute__((address_space(3))) metal::atomic_uint *, uint, metal::memory_order);
+uint atomic_fetch_or_explicit(__attribute__((address_space(3))) metal::atomic_uint *, uint, metal::memory_order);
+float atomic_fetch_add_explicit(metal::atomic_float *, float, metal::memory_order);
+bool atomic_compare_exchange_weak_explicit(metal::atomic_float *, float *, float, metal::memory_order, metal::memory_order);
+bool atomic_compare_exchange_weak_explicit(metal::atomic_int *, int *, int, metal::memory_order, metal::memory_order);
+void atomic_store_explicit(__attribute__((address_space(3))) metal::atomic_int *, int, metal::memory_order);
+int atomic_load_explicit(__attribute__((address_space(3))) metal::atomic_int *, metal::memory_order);

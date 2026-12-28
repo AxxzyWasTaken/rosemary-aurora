@@ -1,0 +1,3441 @@
+//! Reducible CFG structurizer for [`PsbFunction`], producing valid SPIR-V
+//! `OpLoopMerge` / `OpSelectionMerge` annotations (including `OpSwitch`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::ir::{
+    BasicBlock, BlockId, Constant, ICmpPred, Inst, InstKind, LlvmType, Operand, PsbFunction,
+    PsbModule, Terminator, TypeId, ValueId, compute_idom, compute_reachable,
+};
+use crate::{Diagnostic, Phase, TranslateError};
+
+/// Structured control-flow merge annotation attached to a SPIR-V block header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StructuredMerge {
+    Selection {
+        merge: BlockId,
+    },
+    Loop {
+        merge: BlockId,
+        continue_target: BlockId,
+    },
+}
+
+/// Result of structurizing a [`PsbFunction`].
+#[derive(Clone, Debug)]
+pub struct StructurizedCfg {
+    pub merges: HashMap<BlockId, StructuredMerge>,
+    /// Blocks in SPIR-V emission order (dominators strictly precede dominated blocks).
+    pub order: Vec<BlockId>,
+}
+
+fn struct_err(msg: impl Into<String>) -> TranslateError {
+    TranslateError::one(Diagnostic::new(Phase::SpirvEmission, msg))
+}
+
+/// Structurize `func` in place and compute valid SPIR-V structured merge
+/// annotations and a valid block emission order.
+///
+/// Assumes `func` is a reducible SSA CFG (as guaranteed by [`super::ir::verify_function`]).
+/// Tries the fast native CFG structurizer first; if a tangled multi-tail CFG
+/// exceeds the tight native budget, falls back to the guaranteed O(N)
+/// zero-cloning topological linearizer.
+pub fn structurize_function(
+    module: &PsbModule,
+    func: &mut PsbFunction,
+    i32_ty: TypeId,
+    i1_ty: TypeId,
+) -> Result<StructurizedCfg, TranslateError> {
+    if func.blocks.is_empty() {
+        return Ok(StructurizedCfg {
+            merges: HashMap::new(),
+            order: Vec::new(),
+        });
+    }
+
+    // 1. Prune unreachable blocks and simplify degenerate branches/switches.
+    prune_and_simplify(module, func);
+
+    // 2. Ensure at most one `Ret` block so post-dominance is well-defined.
+    single_exit(func);
+
+    // Save clean baseline before native structurization in case a tangled CFG
+    // needs the zero-cloning topological linearizer fallback.
+    let baseline = func.clone();
+
+    if let Ok(cfg) = try_native_structurize(module, func, i32_ty) {
+        return Ok(cfg);
+    }
+
+    let (linearized, cfg) = linearize_reducible_cfg(&baseline, i32_ty, i1_ty);
+    *func = linearized;
+    Ok(cfg)
+}
+
+fn try_native_structurize(
+    module: &PsbModule,
+    func: &mut PsbFunction,
+    i32_ty: TypeId,
+) -> Result<StructurizedCfg, TranslateError> {
+    // 3. Give every natural loop a dedicated empty latch (`continue_target`)
+    //    and a pre-latch block so no construct inside the loop body can ever
+    //    merge at `continue_target`.
+    normalize_loop_latches(func);
+
+    // 4. Ensure every natural loop has at most one exit target (dominated by
+    //    the loop header). Multi-exit loops get a single exit demux block.
+    normalize_loop_exits(func, i32_ty)?;
+
+    // 5. Ensure no loop header also acts as a selection/switch header.
+    normalize_loop_headers(func);
+
+    // 6. Ensure every `Switch` target is dominated by the switch header (or is
+    //    its merge block) by inserting trampoline blocks where needed, and
+    //    iteratively resolve shared merges / overlapping selection paths.
+    let initial_blocks = func.blocks.len();
+    let max_blocks = (initial_blocks * 2).max(initial_blocks + 128);
+    let max_rounds = 48usize;
+    let mut trace: Vec<&'static str> = Vec::new();
+    for _round in 0..max_rounds {
+        if func.blocks.len() > max_blocks {
+            let tail = &trace[trace.len().saturating_sub(16)..];
+            return Err(struct_err(format!(
+                "control-flow structurization block blowup for {} ({} -> {}, last={:?})",
+                func.name,
+                initial_blocks,
+                func.blocks.len(),
+                tail
+            )));
+        }
+        prune_and_simplify(module, func);
+        hoist_phis(func);
+
+        if ensure_switch_targets_dominated(func) {
+            trace.push("sw_dom");
+            continue;
+        }
+        if normalize_loop_exits_step(func, i32_ty) {
+            trace.push("loop_exit");
+            continue;
+        }
+        if separate_loop_latches(func)? {
+            trace.push("sep_latch");
+            continue;
+        }
+        if isolate_loop_merges(func)? {
+            trace.push("iso_loop_merge");
+            continue;
+        }
+        if normalize_loop_headers(func) {
+            trace.push("loop_hdr");
+            continue;
+        }
+        let cfg = CfgInfo::build(func);
+        let mut probe = func.clone();
+        let merges = compute_merges(&mut probe)?;
+        if isolate_shared_selection_paths(func, &cfg, &merges) {
+            trace.push("iso_sel");
+            continue;
+        }
+        if split_shared_merges(func, &cfg, &merges)? {
+            trace.push("split_merge");
+            continue;
+        }
+        // Commit any unreachable merge blocks added by `compute_merges`.
+        *func = probe;
+        if ensure_switch_merges_valid(func, &merges) {
+            trace.push("sw_merge_val");
+            continue;
+        }
+        if isolate_switch_case_constructs(func, &merges) {
+            trace.push("iso_sw_case");
+            continue;
+        }
+        validate_switch_constructs(func, &merges)?;
+        let order = compute_rpo_order(func, &merges);
+        return Ok(StructurizedCfg { merges, order });
+    }
+
+    let tail = &trace[trace.len().saturating_sub(16)..];
+    Err(struct_err(format!(
+        "control-flow structurization did not converge for function {} (blocks={}, last={:?})",
+        func.name,
+        func.blocks.len(),
+        tail
+    )))
+}
+
+struct CfgInfo {
+    n: usize,
+    preds: Vec<Vec<usize>>,
+    succs: Vec<Vec<usize>>,
+    reachable: Vec<bool>,
+    idom: Vec<Option<usize>>,
+    ipdom: Vec<Option<usize>>,
+    dom_tin: Vec<u32>,
+    dom_tout: Vec<u32>,
+}
+
+impl CfgInfo {
+    fn build(func: &PsbFunction) -> Self {
+        let n = func.blocks.len();
+        let mut preds = vec![Vec::new(); n];
+        let mut succs = vec![Vec::new(); n];
+        for (b, bb) in func.blocks.iter().enumerate() {
+            for s in bb.term.successors() {
+                let si = s.0 as usize;
+                if si < n {
+                    if !succs[b].contains(&si) {
+                        succs[b].push(si);
+                    }
+                    if !preds[si].contains(&b) {
+                        preds[si].push(b);
+                    }
+                }
+            }
+        }
+        let reachable = compute_reachable(n, &succs);
+        let idom = compute_idom(n, &preds, &succs, &reachable);
+        let ipdom = compute_ipdom(n, &preds, &succs, &reachable, func);
+
+        // Compute O(1) Euler tour intervals for dominator tree queries.
+        let mut children = vec![Vec::new(); n];
+        for (b, &p) in idom.iter().enumerate() {
+            if let Some(p) = p
+                && p != b
+            {
+                children[p].push(b);
+            }
+        }
+        let mut dom_tin = vec![u32::MAX; n];
+        let mut dom_tout = vec![0u32; n];
+        if n > 0 && reachable[0] {
+            let mut timer = 0u32;
+            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            dom_tin[0] = timer;
+            timer += 1;
+            while let Some((u, idx)) = stack.last_mut() {
+                let u_val = *u;
+                if *idx < children[u_val].len() {
+                    let c = children[u_val][*idx];
+                    *idx += 1;
+                    dom_tin[c] = timer;
+                    timer += 1;
+                    stack.push((c, 0));
+                } else {
+                    dom_tout[u_val] = timer - 1;
+                    stack.pop();
+                }
+            }
+        }
+
+        Self {
+            n,
+            preds,
+            succs,
+            reachable,
+            idom,
+            ipdom,
+            dom_tin,
+            dom_tout,
+        }
+    }
+
+    #[inline]
+    fn dom(&self, a: usize, b: usize) -> bool {
+        if a >= self.n || b >= self.n {
+            return false;
+        }
+        let ta = self.dom_tin[a];
+        let tb = self.dom_tin[b];
+        ta != u32::MAX && tb != u32::MAX && ta <= tb && self.dom_tout[b] <= self.dom_tout[a]
+    }
+}
+
+/// Compute immediate post-dominators on reachable blocks.
+///
+/// Treats `Ret` blocks as primary exits; if a function has no `Ret` blocks
+/// (only `Unreachable` or infinite loops), falls back to all sink blocks.
+fn compute_ipdom(
+    n: usize,
+    preds: &[Vec<usize>],
+    succs: &[Vec<usize>],
+    reachable: &[bool],
+    func: &PsbFunction,
+) -> Vec<Option<usize>> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut exits: Vec<usize> = (0..n)
+        .filter(|&b| reachable[b] && matches!(func.blocks[b].term, Terminator::Ret(_)))
+        .collect();
+    if exits.is_empty() {
+        exits = (0..n)
+            .filter(|&b| reachable[b] && succs[b].is_empty())
+            .collect();
+    }
+    if exits.is_empty() {
+        return vec![None; n];
+    }
+
+    // Add virtual exit node `v = n` with reverse edges from `v` to every exit.
+    let vn = n + 1;
+    let mut rev_succs: Vec<Vec<usize>> = vec![Vec::new(); vn];
+    let mut rev_preds: Vec<Vec<usize>> = vec![Vec::new(); vn];
+    for b in 0..n {
+        if !reachable[b] {
+            continue;
+        }
+        for &s in &succs[b] {
+            if reachable[s] {
+                rev_succs[s].push(b);
+                rev_preds[b].push(s);
+            }
+        }
+    }
+    for &e in &exits {
+        rev_succs[n].push(e);
+        rev_preds[e].push(n);
+    }
+
+    // Reverse post-order from virtual exit `n`.
+    let mut postorder = Vec::with_capacity(vn);
+    let mut visited = vec![false; vn];
+    let mut stack: Vec<(usize, usize)> = vec![(n, 0)];
+    visited[n] = true;
+    while let Some((u, idx)) = stack.last_mut() {
+        let u_val = *u;
+        if *idx < rev_succs[u_val].len() {
+            let v = rev_succs[u_val][*idx];
+            *idx += 1;
+            if !visited[v] {
+                visited[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            postorder.push(u_val);
+            stack.pop();
+        }
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let mut rpo_num: HashMap<usize, usize> = HashMap::with_capacity(rpo.len());
+    for (idx, &b) in rpo.iter().enumerate() {
+        rpo_num.insert(b, idx);
+    }
+
+    let mut idom: Vec<Option<usize>> = vec![None; vn];
+    idom[n] = Some(n);
+
+    let intersect = |mut b1: usize, mut b2: usize, idom: &[Option<usize>]| -> usize {
+        while b1 != b2 {
+            while rpo_num[&b1] > rpo_num[&b2] {
+                b1 = idom[b1].unwrap();
+            }
+            while rpo_num[&b2] > rpo_num[&b1] {
+                b2 = idom[b2].unwrap();
+            }
+        }
+        b1
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new_idom: Option<usize> = None;
+            for &p in &rev_preds[b] {
+                if idom[p].is_some() {
+                    new_idom = Some(match new_idom {
+                        None => p,
+                        Some(cur) => intersect(p, cur, &idom),
+                    });
+                }
+            }
+            if idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    // Translate virtual exit `n` back to `None` (no concrete post-dominator).
+    let mut out = vec![None; n];
+    for b in 0..n {
+        if let Some(p) = idom[b]
+            && p < n
+        {
+            out[b] = Some(p);
+        }
+    }
+    let _ = preds;
+    out
+}
+
+/// Remove unreachable blocks, compact block IDs, and simplify degenerate
+/// terminators (`CondBr` with identical arms, empty/single-target `Switch`,
+/// `i1` `Switch`).
+fn prune_and_simplify(module: &PsbModule, func: &mut PsbFunction) {
+    // Simplify terminators first.
+    for bi in 0..func.blocks.len() {
+        let cond_is_i1 = match &func.blocks[bi].term {
+            Terminator::Switch { cond, .. } => cond
+                .ty(func)
+                .is_some_and(|t| matches!(module.ty(t), LlvmType::Integer(1))),
+            _ => false,
+        };
+        let bb = &mut func.blocks[bi];
+        match &mut bb.term {
+            Terminator::CondBr {
+                true_bb, false_bb, ..
+            } if *true_bb == *false_bb => {
+                let target = *true_bb;
+                bb.term = Terminator::Br(target);
+            }
+            Terminator::Switch {
+                cond,
+                default_bb,
+                cases,
+            } => {
+                // Deduplicate case values and strip cases pointing to `default_bb`.
+                let def = *default_bb;
+                let mut seen_vals = HashSet::new();
+                cases.retain(|(val, target)| seen_vals.insert(*val) && *target != def);
+                if cases.is_empty() {
+                    bb.term = Terminator::Br(def);
+                } else if cases.len() == 1 && cond_is_i1 {
+                    let (val, target) = cases[0];
+                    let cond_op = cond.clone();
+                    if val == 1 {
+                        bb.term = Terminator::CondBr {
+                            cond: cond_op,
+                            true_bb: target,
+                            false_bb: def,
+                        };
+                    } else {
+                        bb.term = Terminator::CondBr {
+                            cond: cond_op,
+                            true_bb: def,
+                            false_bb: target,
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let n = func.blocks.len();
+    let mut succs = vec![Vec::new(); n];
+    for (b, bb) in func.blocks.iter().enumerate() {
+        for s in bb.term.successors() {
+            let si = s.0 as usize;
+            if si < n {
+                succs[b].push(si);
+            }
+        }
+    }
+    let reachable = compute_reachable(n, &succs);
+    if reachable.iter().all(|&r| r) {
+        // Still sanitize any duplicate/stale Phi incoming blocks.
+        sanitize_phis(func);
+        return;
+    }
+
+    let mut remap: Vec<Option<BlockId>> = vec![None; n];
+    let mut new_blocks = Vec::with_capacity(n);
+    for (old_i, bb) in func.blocks.drain(..).enumerate() {
+        if !reachable[old_i] {
+            continue;
+        }
+        let new_id = BlockId(new_blocks.len() as u32);
+        remap[old_i] = Some(new_id);
+        new_blocks.push(bb);
+    }
+    for (new_i, bb) in new_blocks.iter_mut().enumerate() {
+        bb.id = BlockId(new_i as u32);
+        bb.term.visit_successors_mut(|s| {
+            *s = remap[s.0 as usize].expect("reachable successor must exist");
+        });
+        for inst in &mut bb.insts {
+            if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                incoming.retain_mut(|(_, inc_bb)| {
+                    if let Some(mapped) = remap.get(inc_bb.0 as usize).copied().flatten() {
+                        *inc_bb = mapped;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+    }
+    func.blocks = new_blocks;
+    sanitize_phis(func);
+}
+
+/// Ensure every Phi has exactly one incoming entry per unique CFG predecessor.
+fn sanitize_phis(func: &mut PsbFunction) {
+    let n = func.blocks.len();
+    let mut preds: Vec<HashSet<BlockId>> = vec![HashSet::new(); n];
+    for bb in &func.blocks {
+        for s in bb.term.successors() {
+            if (s.0 as usize) < n {
+                preds[s.0 as usize].insert(bb.id);
+            }
+        }
+    }
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        let valid_preds = &preds[bi];
+        for inst in &mut bb.insts {
+            if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                let mut seen = HashSet::new();
+                incoming.retain(|(_, inc_bb)| valid_preds.contains(inc_bb) && seen.insert(*inc_bb));
+            }
+        }
+    }
+}
+
+/// Route multiple `Ret` blocks through a single shared exit block.
+fn single_exit(func: &mut PsbFunction) {
+    let ret_blocks: Vec<usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, bb)| matches!(bb.term, Terminator::Ret(_)))
+        .map(|(i, _)| i)
+        .collect();
+    if ret_blocks.len() < 2 {
+        return;
+    }
+
+    let exit_id = BlockId(func.blocks.len() as u32);
+    let mut incoming: Vec<(Operand, BlockId)> = Vec::new();
+    for &bi in &ret_blocks {
+        let old = std::mem::replace(&mut func.blocks[bi].term, Terminator::Br(exit_id));
+        if let Terminator::Ret(Some(val)) = old {
+            incoming.push((val, BlockId(bi as u32)));
+        }
+    }
+
+    let (insts, term) = if incoming.is_empty() {
+        (Vec::new(), Terminator::Ret(None))
+    } else {
+        let ret_ty = func.ret_ty;
+        let phi_val = func.alloc_value(ret_ty);
+        (
+            vec![Inst {
+                result: Some(phi_val),
+                kind: InstKind::Phi {
+                    ty: ret_ty,
+                    incoming,
+                },
+            }],
+            Terminator::Ret(Some(Operand::Value(phi_val))),
+        )
+    };
+    func.blocks.push(BasicBlock {
+        id: exit_id,
+        insts,
+        term,
+    });
+}
+
+/// Give every loop a dedicated empty latch block `L_cont` (with only `Phi`s +
+/// `Br(H)`) AND a dedicated `pre_latch` block (`pre_latch -> L_cont -> H`) when
+/// multiple blocks branch to the latch, so `L_cont` has a single predecessor
+/// and can never be claimed as a selection merge inside the loop body.
+fn normalize_loop_latches(func: &mut PsbFunction) {
+    let cfg = CfgInfo::build(func);
+    let mut loop_headers: Vec<(usize, Vec<usize>)> = Vec::new();
+    for h in 0..cfg.n {
+        if !cfg.reachable[h] {
+            continue;
+        }
+        let latches: Vec<usize> = cfg.preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+            .collect();
+        if !latches.is_empty() {
+            loop_headers.push((h, latches));
+        }
+    }
+
+    for (h, latches) in loop_headers {
+        let h_id = BlockId(h as u32);
+        let needs_split = latches.len() > 1
+            || latches[0] == h
+            || !func.blocks[latches[0]].insts.is_empty()
+            || !matches!(func.blocks[latches[0]].term, Terminator::Br(t) if t == h_id);
+        if needs_split {
+            let latch_ids: Vec<BlockId> = latches.iter().map(|&l| BlockId(l as u32)).collect();
+            // Insert `pre_latch` collecting all backedges, then `l_cont -> H`.
+            let pre_latch = split_edges_into(func, h_id, &latch_ids);
+            let _l_cont = split_edges_into(func, h_id, &[pre_latch]);
+        } else {
+            // Single empty latch `l -> H`; ensure it also has a pre-latch if
+            // multiple blocks branch to it.
+            let l = latches[0];
+            let l_id = BlockId(l as u32);
+            let l_preds: Vec<BlockId> = func
+                .blocks
+                .iter()
+                .filter(|bb| bb.term.successors().contains(&l_id))
+                .map(|bb| bb.id)
+                .collect();
+            if l_preds.len() > 1 {
+                let _pre = split_edges_into(func, l_id, &l_preds);
+            }
+        }
+    }
+}
+
+/// Natural loop body for back edge `latch -> header`.
+fn natural_loop(cfg: &CfgInfo, header: usize, latch: usize) -> BTreeSet<usize> {
+    let mut body = BTreeSet::from([header]);
+    let mut work = vec![latch];
+    while let Some(b) = work.pop() {
+        if !body.insert(b) {
+            continue;
+        }
+        for &p in &cfg.preds[b] {
+            if cfg.reachable[p] {
+                work.push(p);
+            }
+        }
+    }
+    body
+}
+
+/// Compute a loop's structured body and its external exit targets.
+///
+/// Expands the natural loop with dominated break-forwarding subgraphs (every
+/// path from `x` stays strictly dominated by `header` and only terminates at
+/// `Unreachable` or reaches other blocks in `body ∪ exits`, e.g., multi-hop
+/// inner-loop merge chains `S_inner -> S_mid -> S_outer` or switch trampolines),
+/// so outer loops never ping-pong against inner-loop merges.
+fn loop_region_and_exits(
+    func: &PsbFunction,
+    cfg: &CfgInfo,
+    header: usize,
+    latches: &[usize],
+) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let mut body = BTreeSet::from([header]);
+    for &l in latches {
+        body.extend(natural_loop(cfg, header, l));
+    }
+    loop {
+        let exits: BTreeSet<usize> = body
+            .iter()
+            .flat_map(|&b| cfg.succs[b].iter().copied())
+            .filter(|s| !body.contains(s))
+            .collect();
+        if exits.len() <= 1 {
+            return (body, exits);
+        }
+        let mut absorbed = false;
+        for &x in &exits {
+            if x == header || !cfg.dom(header, x) {
+                continue;
+            }
+            // Check whether every path starting at `x` (stopping at any other
+            // exit in `exits \ {x}` or re-entry into `body`) stays strictly
+            // dominated by `header` and never hits a `Ret` terminator.
+            let mut visited: BTreeSet<usize> = BTreeSet::new();
+            let mut stack = vec![x];
+            let mut all_contained = true;
+            while let Some(u) = stack.pop() {
+                if body.contains(&u) || (u != x && exits.contains(&u)) {
+                    continue;
+                }
+                if !cfg.dom(header, u) || matches!(func.blocks[u].term, Terminator::Ret(_)) {
+                    all_contained = false;
+                    break;
+                }
+                if !visited.insert(u) {
+                    continue;
+                }
+                for &s in &cfg.succs[u] {
+                    stack.push(s);
+                }
+            }
+            if all_contained && !visited.is_empty() {
+                body.extend(visited);
+                absorbed = true;
+                break;
+            }
+        }
+        if !absorbed {
+            return (body, exits);
+        }
+    }
+}
+
+/// Perform one multi-exit loop normalization step if any loop currently has
+/// `> 1` exit (used inside the Step 6 convergence loop if cloning/splitting
+/// introduces an extra loop exit).
+fn normalize_loop_exits_step(func: &mut PsbFunction, i32_ty: TypeId) -> bool {
+    let cfg = CfgInfo::build(func);
+    let mut loops: Vec<(usize, BTreeSet<usize>, BTreeSet<usize>)> = Vec::new();
+    for h in 0..cfg.n {
+        if !cfg.reachable[h] {
+            continue;
+        }
+        let latches: Vec<usize> = cfg.preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let (body, exits) = loop_region_and_exits(func, &cfg, h, &latches);
+        if exits.len() > 1 {
+            loops.push((h, body, exits));
+        }
+    }
+    if loops.is_empty() {
+        return false;
+    }
+    loops.sort_by_key(|(_, body, _)| body.len());
+    let (_h, body, exit_targets) = loops.into_iter().next().unwrap();
+    let exits: Vec<usize> = exit_targets.into_iter().collect();
+    route_multi_exit_loop(func, &cfg, &body, &exits, i32_ty);
+    true
+}
+
+/// Compute immediate post-dominator within a loop's continuing subgraph
+/// (nodes inside `body` that can reach `latch` without traversing `header`).
+fn loop_continuing_ipdom(
+    cfg: &CfgInfo,
+    header: usize,
+    body: &BTreeSet<usize>,
+    latch: usize,
+) -> HashMap<usize, Option<usize>> {
+    // Find all nodes in `body` that can reach `latch` without going through
+    // `header` (except starting at `header`).
+    let mut rev_reach: BTreeSet<usize> = BTreeSet::from([latch]);
+    let mut work = vec![latch];
+    while let Some(u) = work.pop() {
+        if u == header {
+            continue;
+        }
+        for &p in &cfg.preds[u] {
+            if body.contains(&p) && rev_reach.insert(p) {
+                work.push(p);
+            }
+        }
+    }
+
+    // Build reversed graph with `latch` as the unique root (node index 0).
+    let mut nodes: Vec<usize> = vec![latch];
+    let mut node_to_idx: HashMap<usize, usize> = HashMap::new();
+    node_to_idx.insert(latch, 0);
+    for &b in &rev_reach {
+        if b != latch {
+            let idx = nodes.len();
+            nodes.push(b);
+            node_to_idx.insert(b, idx);
+        }
+    }
+    let m = nodes.len();
+    let mut r_preds: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut r_succs: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for (ui, &u) in nodes.iter().enumerate() {
+        if u == latch {
+            continue;
+        }
+        for &s in &cfg.succs[u] {
+            if s == header {
+                continue;
+            }
+            if let Some(&si) = node_to_idx.get(&s) {
+                // Original edge `u -> s` becomes reversed edge `s -> u`.
+                r_succs[si].push(ui);
+                r_preds[ui].push(si);
+            }
+        }
+    }
+    let reach = compute_reachable(m, &r_succs);
+    let idom = compute_idom(m, &r_preds, &r_succs, &reach);
+    let mut out = HashMap::with_capacity(m);
+    for (ui, &u) in nodes.iter().enumerate() {
+        out.insert(u, idom[ui].map(|p| nodes[p]));
+    }
+    out
+}
+
+/// Ensure every natural loop has at most 1 exit target block, and that exit
+/// target is strictly dominated by the loop header.
+fn normalize_loop_exits(func: &mut PsbFunction, i32_ty: TypeId) -> Result<(), TranslateError> {
+    // Phase A: Demux multi-exit loops (innermost-first).
+    let max_iters = (func.blocks.len() * 4).max(32);
+    let mut converged_a = false;
+    for _ in 0..max_iters {
+        let cfg = CfgInfo::build(func);
+        let mut loops: Vec<(usize, BTreeSet<usize>, BTreeSet<usize>)> = Vec::new();
+        for h in 0..cfg.n {
+            if !cfg.reachable[h] {
+                continue;
+            }
+            let latches: Vec<usize> = cfg.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+                .collect();
+            if latches.is_empty() {
+                continue;
+            }
+            let (body, exits) = loop_region_and_exits(func, &cfg, h, &latches);
+            if exits.len() > 1 {
+                loops.push((h, body, exits));
+            }
+        }
+        if loops.is_empty() {
+            converged_a = true;
+            break;
+        }
+        loops.sort_by_key(|(_, body, _)| body.len());
+        let (_h, body, exit_targets) = loops.into_iter().next().unwrap();
+        let exits: Vec<usize> = exit_targets.into_iter().collect();
+        route_multi_exit_loop(func, &cfg, &body, &exits, i32_ty);
+    }
+    if !converged_a {
+        return Err(struct_err(format!(
+            "loop exit normalization (multi-exit) did not converge in {}",
+            func.name
+        )));
+    }
+
+    // Phase B: Isolate single-exit loops whose exit is not dominated by the
+    // loop header (outermost-first so nested loops break cleanly through
+    // isolated outer merges).
+    for _ in 0..max_iters {
+        let cfg = CfgInfo::build(func);
+        let mut loops: Vec<(usize, BTreeSet<usize>, usize)> = Vec::new();
+        for h in 0..cfg.n {
+            if !cfg.reachable[h] {
+                continue;
+            }
+            let latches: Vec<usize> = cfg.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+                .collect();
+            if latches.is_empty() {
+                continue;
+            }
+            let (body, exits) = loop_region_and_exits(func, &cfg, h, &latches);
+            if exits.len() == 1 {
+                let exit = *exits.iter().next().unwrap();
+                if !cfg.dom(h, exit) {
+                    loops.push((h, body, exit));
+                }
+            }
+        }
+        if loops.is_empty() {
+            return Ok(());
+        }
+        // Largest body first (outermost first).
+        loops.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+        let (_h, body, exit) = loops.into_iter().next().unwrap();
+        let inside_preds: Vec<BlockId> = cfg.preds[exit]
+            .iter()
+            .copied()
+            .filter(|p| body.contains(p))
+            .map(|p| BlockId(p as u32))
+            .collect();
+        split_edges_into(func, BlockId(exit as u32), &inside_preds);
+    }
+    Err(struct_err(format!(
+        "loop exit normalization did not converge in {}",
+        func.name
+    )))
+}
+
+/// Route all edges leaving `body` to `exits[0..m]` through a single new demux
+/// block dominated by the loop header, preserving SSA validity.
+fn route_multi_exit_loop(
+    func: &mut PsbFunction,
+    cfg: &CfgInfo,
+    body: &BTreeSet<usize>,
+    exits: &[usize],
+    i32_ty: TypeId,
+) {
+    let exit_index_of: HashMap<usize, usize> = exits
+        .iter()
+        .enumerate()
+        .map(|(idx, &e)| (e, idx))
+        .collect();
+
+    // First, collect every exiting edge `(u in body, e in exits)`.
+    // If a block `u` exits to >= 2 different `exits` (e.g. CondBr/Switch), split
+    // each exiting edge through a tiny edge block so every predecessor of
+    // `demux` uniquely identifies one `exit_idx`.
+    let mut demux_edges: Vec<(BlockId, usize)> = Vec::new(); // (pred_of_demux, exit_idx)
+    let demux_id = BlockId(func.blocks.len() as u32);
+    // Reserve `demux_id` by pushing a placeholder now.
+    func.blocks.push(BasicBlock {
+        id: demux_id,
+        insts: Vec::new(),
+        term: Terminator::Unreachable,
+    });
+
+    // Track for each original `(u, exit_bb)` edge what the new predecessor
+    // feeding `demux_id` is (either `u` itself or a new split edge block).
+    let mut edge_pred_map: HashMap<(BlockId, BlockId), BlockId> = HashMap::new();
+
+    let body_vec: Vec<usize> = body.iter().copied().collect();
+    for u in body_vec {
+        let u_id = BlockId(u as u32);
+        let exiting_targets: Vec<usize> = cfg.succs[u]
+            .iter()
+            .copied()
+            .filter(|s| exit_index_of.contains_key(s))
+            .collect();
+        if exiting_targets.is_empty() {
+            continue;
+        }
+        if exiting_targets.len() == 1 {
+            let e = exiting_targets[0];
+            let e_id = BlockId(e as u32);
+            redirect_terminator(&mut func.blocks[u].term, e_id, demux_id);
+            edge_pred_map.insert((u_id, e_id), u_id);
+            demux_edges.push((u_id, exit_index_of[&e]));
+        } else {
+            for e in exiting_targets {
+                let e_id = BlockId(e as u32);
+                let split_id = BlockId(func.blocks.len() as u32);
+                func.blocks.push(BasicBlock {
+                    id: split_id,
+                    insts: Vec::new(),
+                    term: Terminator::Br(demux_id),
+                });
+                redirect_terminator(&mut func.blocks[u].term, e_id, split_id);
+                edge_pred_map.insert((u_id, e_id), split_id);
+                demux_edges.push((split_id, exit_index_of[&e]));
+            }
+        }
+    }
+
+    // Map each `pred_of_demux` back to its original block in `body` (for
+    // dominance queries against the pre-edit CFG).
+    let mut orig_block_of_pred: HashMap<BlockId, usize> = HashMap::new();
+    for (&(orig_u, _), &demux_pred) in &edge_pred_map {
+        orig_block_of_pred.insert(demux_pred, orig_u.0 as usize);
+    }
+
+    // Build `exit_id` Phi in `demux`.
+    let exit_id_val = func.alloc_value(i32_ty);
+    let mut demux_phis: Vec<Inst> = vec![Inst {
+        result: Some(exit_id_val),
+        kind: InstKind::Phi {
+            ty: i32_ty,
+            incoming: demux_edges
+                .iter()
+                .map(|&(pred_bb, idx)| {
+                    (
+                        Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: idx as u128,
+                        }),
+                        pred_bb,
+                    )
+                })
+                .collect(),
+        },
+    }];
+
+    // Rewrite every Phi in each `exits[j]` whose incoming predecessor came from `body`.
+    for &e in exits {
+        let e_id = BlockId(e as u32);
+        let old_insts = std::mem::take(&mut func.blocks[e].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for mut inst in old_insts {
+            if let InstKind::Phi { ty, incoming } = &mut inst.kind {
+                let phi_ty = *ty;
+                let mut from_body: HashMap<BlockId, Operand> = HashMap::new();
+                let mut kept: Vec<(Operand, BlockId)> = Vec::new();
+                for (op, inc_bb) in incoming.drain(..) {
+                    if let Some(&demux_pred) = edge_pred_map.get(&(inc_bb, e_id)) {
+                        from_body.insert(demux_pred, op);
+                    } else {
+                        kept.push((op, inc_bb));
+                    }
+                }
+                if !from_body.is_empty() {
+                    let demux_val = func.alloc_value(phi_ty);
+                    let demux_in: Vec<(Operand, BlockId)> = demux_edges
+                        .iter()
+                        .map(|&(pred_bb, _)| {
+                            let op = from_body
+                                .get(&pred_bb)
+                                .cloned()
+                                .unwrap_or(Operand::Const(Constant::Poison(phi_ty)));
+                            (op, pred_bb)
+                        })
+                        .collect();
+                    demux_phis.push(Inst {
+                        result: Some(demux_val),
+                        kind: InstKind::Phi {
+                            ty: phi_ty,
+                            incoming: demux_in,
+                        },
+                    });
+                    kept.push((Operand::Value(demux_val), demux_id));
+                }
+                *incoming = kept;
+            }
+            new_insts.push(inst);
+        }
+        func.blocks[e].insts = new_insts;
+    }
+
+    // Repair any non-Phi SSA value defined inside `body` that is used outside
+    // `body` (whose defining block may no longer dominate `demux`).
+    let mut def_in_body: HashMap<ValueId, usize> = HashMap::new();
+    for &b in body {
+        for inst in &func.blocks[b].insts {
+            if let Some(res) = inst.result {
+                def_in_body.insert(res, b);
+            }
+        }
+    }
+    let mut needs_demux_phi: BTreeSet<ValueId> = BTreeSet::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        if body.contains(&bi) || bi == demux_id.0 as usize {
+            continue;
+        }
+        for inst in &bb.insts {
+            if matches!(inst.kind, InstKind::Phi { .. }) {
+                continue;
+            }
+            inst.kind.visit_operands(|op| {
+                if let Some(v) = op.as_value()
+                    && def_in_body.contains_key(&v)
+                {
+                    needs_demux_phi.insert(v);
+                }
+            });
+        }
+        bb.term.visit_operands(|op| {
+            if let Some(v) = op.as_value()
+                && def_in_body.contains_key(&v)
+            {
+                needs_demux_phi.insert(v);
+            }
+        });
+    }
+    if !needs_demux_phi.is_empty() {
+        let mut val_remap: HashMap<ValueId, ValueId> = HashMap::new();
+        for v in needs_demux_phi {
+            let def_b = def_in_body[&v];
+            let v_ty = func.value_ty(v);
+            let new_v = func.alloc_value(v_ty);
+            let demux_in: Vec<(Operand, BlockId)> = demux_edges
+                .iter()
+                .map(|&(pred_bb, _)| {
+                    let orig_u = orig_block_of_pred[&pred_bb];
+                    let op = if cfg.dom(def_b, orig_u) {
+                        Operand::Value(v)
+                    } else {
+                        Operand::Const(Constant::Poison(v_ty))
+                    };
+                    (op, pred_bb)
+                })
+                .collect();
+            demux_phis.push(Inst {
+                result: Some(new_v),
+                kind: InstKind::Phi {
+                    ty: v_ty,
+                    incoming: demux_in,
+                },
+            });
+            val_remap.insert(v, new_v);
+        }
+        for (bi, bb) in func.blocks.iter_mut().enumerate() {
+            if body.contains(&bi) || bi == demux_id.0 as usize {
+                continue;
+            }
+            for inst in &mut bb.insts {
+                if matches!(inst.kind, InstKind::Phi { .. }) {
+                    continue;
+                }
+                inst.kind.visit_operands_mut(|op| {
+                    if let Operand::Value(v) = op
+                        && let Some(&nv) = val_remap.get(v)
+                    {
+                        *v = nv;
+                    }
+                });
+            }
+            bb.term.visit_operands_mut(|op| {
+                if let Operand::Value(v) = op
+                    && let Some(&nv) = val_remap.get(v)
+                {
+                    *v = nv;
+                }
+            });
+        }
+    }
+
+    // Wire `demux`'s terminator to dispatch to `exits[0..m]`.
+    let demux_term = Terminator::Switch {
+        cond: Operand::Value(exit_id_val),
+        default_bb: BlockId(exits[0] as u32),
+        cases: exits
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(idx, &e)| (idx as u128, BlockId(e as u32)))
+            .collect(),
+    };
+    func.blocks[demux_id.0 as usize].insts = demux_phis;
+    func.blocks[demux_id.0 as usize].term = demux_term;
+}
+
+/// Ensure no loop header also acts as a selection or switch header.
+fn normalize_loop_headers(func: &mut PsbFunction) -> bool {
+    let mut changed = false;
+    let limit = func.blocks.len().max(1);
+    for _ in 0..limit {
+        let cfg = CfgInfo::build(func);
+        let mut split_header: Option<(BlockId, Vec<BlockId>)> = None;
+        for h in 0..cfg.n {
+            if !cfg.reachable[h] {
+                continue;
+            }
+            let latches: Vec<usize> = cfg.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+                .collect();
+            let [latch] = latches.as_slice() else {
+                continue;
+            };
+            let (_body, exit_targets) = loop_region_and_exits(func, &cfg, h, &[*latch]);
+            let loop_merge = if exit_targets.len() == 1 {
+                Some(*exit_targets.iter().next().unwrap())
+            } else {
+                None
+            };
+            let needs_split = match &func.blocks[h].term {
+                Terminator::Switch { .. } => true,
+                Terminator::CondBr {
+                    true_bb, false_bb, ..
+                } => {
+                    let t = true_bb.0 as usize;
+                    let f = false_bb.0 as usize;
+                    let touches_exit_or_latch = Some(t) == loop_merge
+                        || Some(f) == loop_merge
+                        || t == *latch
+                        || f == *latch;
+                    !touches_exit_or_latch
+                }
+                _ => false,
+            };
+            if needs_split {
+                let preds: Vec<BlockId> = cfg.preds[h]
+                    .iter()
+                    .copied()
+                    .filter(|&p| cfg.reachable[p])
+                    .map(|p| BlockId(p as u32))
+                    .collect();
+                split_header = Some((BlockId(h as u32), preds));
+                break;
+            }
+        }
+        let Some((h_id, preds)) = split_header else {
+            break;
+        };
+        split_edges_into(func, h_id, &preds);
+        changed = true;
+    }
+    changed
+}
+
+/// Ensure every target of every `Switch` is either dominated by the switch
+/// header or is the switch's immediate post-dominator (`merge`).
+fn ensure_switch_targets_dominated(func: &mut PsbFunction) -> bool {
+    let cfg = CfgInfo::build(func);
+    for b in 0..cfg.n {
+        if !cfg.reachable[b] {
+            continue;
+        }
+        let Terminator::Switch {
+            default_bb, cases, ..
+        } = &func.blocks[b].term
+        else {
+            continue;
+        };
+        let ipdom = cfg.ipdom[b];
+        let mut unique_targets: Vec<BlockId> = Vec::new();
+        if !unique_targets.contains(default_bb) {
+            unique_targets.push(*default_bb);
+        }
+        for &(_, t) in cases {
+            if !unique_targets.contains(&t) {
+                unique_targets.push(t);
+            }
+        }
+        let mut bad_targets: Vec<BlockId> = Vec::new();
+        for t in unique_targets {
+            let ti = t.0 as usize;
+            if Some(ti) != ipdom && !cfg.dom(b, ti) {
+                bad_targets.push(t);
+            }
+        }
+        if bad_targets.is_empty() {
+            continue;
+        }
+        // Insert one trampoline block per non-dominated target.
+        let b_id = BlockId(b as u32);
+        for target in bad_targets {
+            let tramp_id = BlockId(func.blocks.len() as u32);
+            func.blocks.push(BasicBlock {
+                id: tramp_id,
+                insts: Vec::new(),
+                term: Terminator::Br(target),
+            });
+            redirect_terminator(&mut func.blocks[b].term, target, tramp_id);
+            // Update Phis in `target` referencing `b_id` -> `tramp_id`.
+            for inst in &mut func.blocks[target.0 as usize].insts {
+                if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                    for (_, inc_bb) in incoming.iter_mut() {
+                        if *inc_bb == b_id {
+                            *inc_bb = tramp_id;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Verify that no `OpSwitch` target equals an enclosing loop's merge/continue
+/// (which could happen if `compute_merges` chose a different merge than `ipdom`).
+fn ensure_switch_merges_valid(
+    func: &mut PsbFunction,
+    merges: &HashMap<BlockId, StructuredMerge>,
+) -> bool {
+    let cfg = CfgInfo::build(func);
+    for b in 0..cfg.n {
+        if !cfg.reachable[b] {
+            continue;
+        }
+        let Terminator::Switch {
+            default_bb, cases, ..
+        } = &func.blocks[b].term
+        else {
+            continue;
+        };
+        let b_id = BlockId(b as u32);
+        let sw_merge = match merges.get(&b_id) {
+            Some(StructuredMerge::Selection { merge }) => *merge,
+            _ => continue,
+        };
+        let mut unique_targets = vec![*default_bb];
+        for &(_, t) in cases {
+            if !unique_targets.contains(&t) {
+                unique_targets.push(t);
+            }
+        }
+        let mut bad = Vec::new();
+        for t in unique_targets {
+            if t != sw_merge && !cfg.dom(b, t.0 as usize) {
+                bad.push(t);
+            }
+        }
+        if bad.is_empty() {
+            continue;
+        }
+        for target in bad {
+            let tramp_id = BlockId(func.blocks.len() as u32);
+            func.blocks.push(BasicBlock {
+                id: tramp_id,
+                insts: Vec::new(),
+                term: Terminator::Br(target),
+            });
+            redirect_terminator(&mut func.blocks[b].term, target, tramp_id);
+            for inst in &mut func.blocks[target.0 as usize].insts {
+                if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                    for (_, inc_bb) in incoming.iter_mut() {
+                        if *inc_bb == b_id {
+                            *inc_bb = tramp_id;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Enforce SPIR-V `OpSwitch` case-construct rules:
+/// - At most ONE other case construct may branch (fall through) into any case
+///   target `T`.
+///
+/// Prefers a zero-cloning `inner_sw` factoring (1 new block: groups the cases
+/// targeting or falling into `t_dst` under a nested `OpSwitch` whose merge is
+/// `t_dst`), falling back to cloning only for tiny regions (`<= 16` blocks)
+/// so block counts can never blow up exponentially.
+fn isolate_switch_case_constructs(
+    func: &mut PsbFunction,
+    merges: &HashMap<BlockId, StructuredMerge>,
+) -> bool {
+    let cfg = CfgInfo::build(func);
+    for sw in 0..cfg.n {
+        if !cfg.reachable[sw] {
+            continue;
+        }
+        let Terminator::Switch {
+            cond,
+            default_bb,
+            cases,
+        } = &func.blocks[sw].term
+        else {
+            continue;
+        };
+        let sw_cond = cond.clone();
+        let sw_default = *default_bb;
+        let sw_cases = cases.clone();
+
+        let sw_id = BlockId(sw as u32);
+        let sw_merge = match merges.get(&sw_id) {
+            Some(StructuredMerge::Selection { merge }) => merge.0 as usize,
+            _ => continue,
+        };
+
+        // Collect distinct direct case targets != sw_merge.
+        let mut all_unique_targets: Vec<usize> = vec![sw_default.0 as usize];
+        for &(_, t) in &sw_cases {
+            let ti = t.0 as usize;
+            if !all_unique_targets.contains(&ti) {
+                all_unique_targets.push(ti);
+            }
+        }
+        let targets: Vec<usize> = all_unique_targets
+            .iter()
+            .copied()
+            .filter(|&ti| ti != sw_merge && ti < cfg.n)
+            .collect();
+        if targets.len() < 2 {
+            continue;
+        }
+        let target_set: HashSet<usize> = targets.iter().copied().collect();
+
+        // For each case target `t`, compute blocks reachable from `t` inside
+        // `sw`'s dominated region without crossing `sw_merge` or entering any
+        // OTHER direct case target `t2 != t`.
+        let mut owned: Vec<BTreeSet<usize>> = Vec::with_capacity(targets.len());
+        for &t in &targets {
+            let mut set = BTreeSet::new();
+            let mut stack = vec![t];
+            while let Some(u) = stack.pop() {
+                if u == sw_merge || u == sw || !cfg.dom(sw, u) {
+                    continue;
+                }
+                if u != t && target_set.contains(&u) {
+                    continue;
+                }
+                if !set.insert(u) {
+                    continue;
+                }
+                for &s in &cfg.succs[u] {
+                    stack.push(s);
+                }
+            }
+            owned.push(set);
+        }
+
+        // Check if >= 2 distinct other case constructs branch into some direct
+        // case target `t_dst`.
+        for (dst_idx, &t_dst) in targets.iter().enumerate() {
+            let mut entering_cases: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+            for (src_idx, src_set) in owned.iter().enumerate() {
+                if src_idx == dst_idx {
+                    continue;
+                }
+                let edges: Vec<(usize, usize)> = src_set
+                    .iter()
+                    .copied()
+                    .filter(|&u| cfg.succs[u].contains(&t_dst))
+                    .map(|u| (u, t_dst))
+                    .collect();
+                if !edges.is_empty() {
+                    entering_cases.push((src_idx, edges));
+                }
+            }
+            if entering_cases.len() < 2 {
+                continue;
+            }
+
+            // Try zero-cloning `inner_sw` factoring first:
+            // Collect `group`: all entering case targets + `t_dst`.
+            let mut group_targets: HashSet<usize> = entering_cases
+                .iter()
+                .map(|&(idx, _)| targets[idx])
+                .collect();
+            group_targets.insert(t_dst);
+
+            let is_proper_subset = group_targets.len() < all_unique_targets.len();
+            let group_bypasses_dst_to_merge = entering_cases.iter().any(|&(idx, _)| {
+                owned[idx]
+                    .iter()
+                    .any(|&u| cfg.succs[u].contains(&sw_merge))
+            });
+            let group_enters_other_target = entering_cases.iter().any(|&(idx, _)| {
+                owned[idx].iter().any(|&u| {
+                    cfg.succs[u]
+                        .iter()
+                        .any(|s| target_set.contains(s) && !group_targets.contains(s))
+                })
+            });
+
+            if is_proper_subset && !group_bypasses_dst_to_merge && !group_enters_other_target {
+                let inner_id = BlockId(func.blocks.len() as u32);
+                let mut outer_cases: Vec<(u128, BlockId)> = Vec::new();
+                let mut inner_cases: Vec<(u128, BlockId)> = Vec::new();
+                let default_in_group = group_targets.contains(&(sw_default.0 as usize));
+
+                let outer_default = if default_in_group {
+                    inner_id
+                } else {
+                    sw_default
+                };
+                let inner_default = if default_in_group {
+                    sw_default
+                } else {
+                    BlockId(t_dst as u32)
+                };
+
+                for (val, tgt) in sw_cases {
+                    if group_targets.contains(&(tgt.0 as usize)) {
+                        if !default_in_group {
+                            outer_cases.push((val, inner_id));
+                        }
+                        if tgt != inner_default {
+                            inner_cases.push((val, tgt));
+                        }
+                    } else {
+                        outer_cases.push((val, tgt));
+                    }
+                }
+
+                func.blocks[sw].term = Terminator::Switch {
+                    cond: sw_cond.clone(),
+                    default_bb: outer_default,
+                    cases: outer_cases,
+                };
+                func.blocks.push(BasicBlock {
+                    id: inner_id,
+                    insts: Vec::new(),
+                    term: Terminator::Switch {
+                        cond: sw_cond,
+                        default_bb: inner_default,
+                        cases: inner_cases,
+                    },
+                });
+                // Update Phis in `group_targets` referencing `sw_id` -> `inner_id`.
+                for &gt in &group_targets {
+                    for inst in &mut func.blocks[gt].insts {
+                        if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                            for (_, inc_bb) in incoming.iter_mut() {
+                                if *inc_bb == sw_id {
+                                    *inc_bb = inner_id;
+                                }
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+
+            // Fallback: clone `t_dst`'s sub-region for one entering case if
+            // the sub-region is small (never blow up exponentially).
+            let (_, redirects) = &entering_cases[0];
+            let region = switch_subregion(&cfg, sw, sw_merge, t_dst);
+            if !region.is_empty() && region.len() <= 32 {
+                clone_region(func, &region, redirects);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verify every `OpSwitch` construct satisfies SPIR-V's structured case
+/// construct rules and topologically order `OpSwitch` case targets so any
+/// fallthrough `A -> B` has `A` immediately preceding `B` in the target list:
+/// 1. Every block inside a case construct `t` may only branch to another block
+///    inside `t`'s case construct, another direct case target, `sw_merge`, or
+///    an enclosing loop's merge/continue target.
+/// 2. Each case construct may branch to at most one other case construct, and
+///    at most one other case construct may branch into any direct case target
+///    (forming acyclic fallthrough chains).
+/// 3. If `default_bb != sw_merge`, nothing may fall through into `default_bb`
+///    (since `default_bb` is always first in SPIR-V's `OpSwitch` target list),
+///    and its fallthrough chain is placed first in `cases`.
+///
+/// If a tangled switch violates any rule, returns `Err` so `structurize_function`
+/// cleanly falls back to the guaranteed-valid topological linearizer.
+fn validate_switch_constructs(
+    func: &mut PsbFunction,
+    merges: &HashMap<BlockId, StructuredMerge>,
+) -> Result<(), TranslateError> {
+    let cfg = CfgInfo::build(func);
+    let mut loop_constructs: Vec<(usize, usize, usize)> = Vec::new();
+    for (&header, &merge) in merges {
+        if let StructuredMerge::Loop {
+            merge: lm,
+            continue_target: lc,
+        } = merge
+        {
+            loop_constructs.push((header.0 as usize, lm.0 as usize, lc.0 as usize));
+        }
+    }
+
+    let mut reordered_switches: Vec<(usize, Vec<(u128, BlockId)>)> = Vec::new();
+
+    for (&hdr_id, &merge) in merges {
+        let StructuredMerge::Selection { merge: sw_merge_id } = merge else {
+            continue;
+        };
+        let sw = hdr_id.0 as usize;
+        if sw >= cfg.n || !cfg.reachable[sw] {
+            continue;
+        }
+        let Terminator::Switch {
+            default_bb, cases, ..
+        } = &func.blocks[sw].term
+        else {
+            continue;
+        };
+        let sw_merge = sw_merge_id.0 as usize;
+        let def_bi = default_bb.0 as usize;
+
+        // Collect all unique direct case targets != `sw_merge`.
+        let mut targets: Vec<usize> = Vec::new();
+        let mut target_set: HashSet<usize> = HashSet::new();
+        let push_target = |b: BlockId, targets: &mut Vec<usize>, target_set: &mut HashSet<usize>| {
+            let bi = b.0 as usize;
+            if bi != sw_merge && target_set.insert(bi) {
+                targets.push(bi);
+            }
+        };
+        push_target(*default_bb, &mut targets, &mut target_set);
+        for &(_, bb) in cases {
+            push_target(bb, &mut targets, &mut target_set);
+        }
+
+        // Legal jump targets outside a case construct: `sw_merge`, any direct
+        // case target, and any enclosing loop's merge or continue target.
+        let mut allowed_external: HashSet<usize> = HashSet::new();
+        allowed_external.insert(sw_merge);
+        for &t in &targets {
+            allowed_external.insert(t);
+        }
+        for &(lh, lm, lc) in &loop_constructs {
+            if cfg.dom(lh, sw) && !cfg.dom(lm, sw) {
+                allowed_external.insert(lm);
+                allowed_external.insert(lc);
+            }
+        }
+
+        // In SPIR-V, a case construct for target `t` consists of blocks
+        // dominated by `t` (excluding `sw_merge` and other direct targets).
+        let mut case_blocks: Vec<HashSet<usize>> = Vec::with_capacity(targets.len());
+        for &t in &targets {
+            let mut set: HashSet<usize> = HashSet::new();
+            let mut stack = vec![t];
+            while let Some(u) = stack.pop() {
+                if u == sw_merge || u == sw || !cfg.dom(t, u) {
+                    continue;
+                }
+                if u != t && target_set.contains(&u) {
+                    continue;
+                }
+                if !set.insert(u) {
+                    continue;
+                }
+                for &s in &cfg.succs[u] {
+                    stack.push(s);
+                }
+            }
+            case_blocks.push(set);
+        }
+
+        // Rule 1: every outgoing edge from `case_blocks[i]` must land inside
+        // `case_blocks[i]` or `allowed_external`.
+        for (ci, blocks) in case_blocks.iter().enumerate() {
+            for &u in blocks {
+                for &s in &cfg.succs[u] {
+                    if !blocks.contains(&s) && !allowed_external.contains(&s) {
+                        return Err(struct_err(format!(
+                            "switch bb{sw} case bb{} in {} branches to invalid block bb{s}",
+                            targets[ci], func.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Rule 2: build the case-to-case fallthrough graph; each case may have
+        // at most one outgoing and at most one incoming fallthrough edge.
+        let k = targets.len();
+        let mut next_case: Vec<Option<usize>> = vec![None; k];
+        let mut prev_case: Vec<Option<usize>> = vec![None; k];
+        for (src_idx, blocks) in case_blocks.iter().enumerate() {
+            for (dst_idx, &t_dst) in targets.iter().enumerate() {
+                if src_idx == dst_idx {
+                    continue;
+                }
+                if blocks.iter().any(|&u| cfg.succs[u].contains(&t_dst)) {
+                    if next_case[src_idx].is_some() {
+                        return Err(struct_err(format!(
+                            "switch bb{sw} case bb{} in {} falls through to multiple cases",
+                            targets[src_idx], func.name
+                        )));
+                    }
+                    if prev_case[dst_idx].is_some() {
+                        return Err(struct_err(format!(
+                            "switch bb{sw} case bb{t_dst} in {} entered by multiple cases",
+                            func.name
+                        )));
+                    }
+                    next_case[src_idx] = Some(dst_idx);
+                    prev_case[dst_idx] = Some(src_idx);
+                }
+            }
+        }
+
+        // Rule 3: if `default_bb` is a case construct (`!= sw_merge`), it sits
+        // at index 0 of SPIR-V's target list, so nothing may fall through into it.
+        let def_idx = if def_bi != sw_merge {
+            targets.iter().position(|&t| t == def_bi)
+        } else {
+            None
+        };
+        if let Some(di) = def_idx
+            && prev_case[di].is_some()
+        {
+            return Err(struct_err(format!(
+                "switch bb{sw} default case bb{def_bi} in {} has incoming fallthrough",
+                func.name
+            )));
+        }
+
+        // Emit chains in valid fallthrough order (starting with `default_bb`'s
+        // chain if `default_bb != sw_merge`).
+        let mut ordered_targets: Vec<usize> = Vec::with_capacity(k);
+        let mut visited = vec![false; k];
+        let mut walk_chain = |start: usize| {
+            let mut cur = Some(start);
+            while let Some(i) = cur {
+                if visited[i] {
+                    break;
+                }
+                visited[i] = true;
+                ordered_targets.push(targets[i]);
+                cur = next_case[i];
+            }
+        };
+        if let Some(di) = def_idx {
+            walk_chain(di);
+        }
+        for (i, prev) in prev_case.iter().enumerate() {
+            if prev.is_none() {
+                walk_chain(i);
+            }
+        }
+        if ordered_targets.len() != k {
+            // Fallthrough cycle among cases.
+            return Err(struct_err(format!(
+                "switch bb{sw} in {} has cyclic case fallthrough",
+                func.name
+            )));
+        }
+
+        // Group `cases` literals by target in `ordered_targets` order, followed
+        // by any cases targeting `sw_merge`.
+        let mut by_target: HashMap<usize, Vec<(u128, BlockId)>> = HashMap::new();
+        for &(lit, bb) in cases {
+            by_target.entry(bb.0 as usize).or_default().push((lit, bb));
+        }
+        let mut new_cases: Vec<(u128, BlockId)> = Vec::with_capacity(cases.len());
+        for &t in &ordered_targets {
+            if let Some(list) = by_target.remove(&t) {
+                new_cases.extend(list);
+            }
+        }
+        if let Some(list) = by_target.remove(&sw_merge) {
+            new_cases.extend(list);
+        }
+        for (_, list) in by_target {
+            new_cases.extend(list);
+        }
+        if new_cases != *cases {
+            reordered_switches.push((sw, new_cases));
+        }
+    }
+
+    for (sw, new_cases) in reordered_switches {
+        if let Terminator::Switch { cases, .. } = &mut func.blocks[sw].term {
+            *cases = new_cases;
+        }
+    }
+    Ok(())
+}
+
+/// Collect all blocks reachable from `start` strictly within `dom(sw)` before
+/// reaching `sw_merge`.
+fn switch_subregion(cfg: &CfgInfo, sw: usize, sw_merge: usize, start: usize) -> BTreeSet<usize> {
+    let mut region = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(u) = stack.pop() {
+        if u == sw_merge || u == sw || !cfg.dom(sw, u) || !region.insert(u) {
+            continue;
+        }
+        for &s in &cfg.succs[u] {
+            stack.push(s);
+        }
+    }
+    region
+}
+
+/// Recover all loop and selection merges for the normalized CFG.
+fn compute_merges(
+    func: &mut PsbFunction,
+) -> Result<HashMap<BlockId, StructuredMerge>, TranslateError> {
+    let cfg = CfgInfo::build(func);
+    let mut loops: Vec<(usize, BTreeSet<usize>, usize, usize)> = Vec::new();
+    let mut unreach_merges_to_add: Vec<usize> = Vec::new();
+
+    // Process loops innermost-first so if an outer loop's sole exit is already
+    // claimed as an inner loop's merge block (e.g. an outer loop that only
+    // exits through an inner loop), the outer loop absorbs the inner merge's
+    // break trampoline `m -> next` and advances its own merge to `next`.
+    let mut raw_loops: Vec<(usize, usize, BTreeSet<usize>, BTreeSet<usize>)> = Vec::new();
+    for h in 0..cfg.n {
+        if !cfg.reachable[h] {
+            continue;
+        }
+        let latches: Vec<usize> = cfg.preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let [latch] = latches.as_slice() else {
+            return Err(struct_err(format!(
+                "loop header bb{h} in {} still has {} back edges",
+                func.name,
+                latches.len()
+            )));
+        };
+        let (body, exits) = loop_region_and_exits(func, &cfg, h, &[*latch]);
+        if exits.len() > 1 {
+            return Err(struct_err(format!(
+                "loop header bb{h} in {} still has {} exits",
+                func.name,
+                exits.len()
+            )));
+        }
+        raw_loops.push((h, *latch, body, exits));
+    }
+    raw_loops.sort_by_key(|(_, _, body, _)| body.len());
+
+    let mut claimed_loop_merges: HashSet<usize> = HashSet::new();
+    for (h, latch, mut body, mut exits) in raw_loops {
+        // Advance past any single-successor trampoline already claimed by an
+        // inner loop (and dominated by `h`).
+        while exits.len() == 1 {
+            let m = *exits.iter().next().unwrap();
+            if claimed_loop_merges.contains(&m)
+                && cfg.dom(h, m)
+                && cfg.succs[m].len() == 1
+                && !body.contains(&cfg.succs[m][0])
+            {
+                let next = cfg.succs[m][0];
+                body.insert(m);
+                exits.clear();
+                exits.insert(next);
+            } else {
+                break;
+            }
+        }
+        if let Some(&merge) = exits.iter().next() {
+            claimed_loop_merges.insert(merge);
+            // Also include any blocks dominated by `h` that do not reach `merge`
+            // (e.g. `Unreachable` arms inside the loop).
+            let mut region = BTreeSet::new();
+            let mut work = vec![h];
+            while let Some(u) = work.pop() {
+                if u == merge || !region.insert(u) {
+                    continue;
+                }
+                for &s in &cfg.succs[u] {
+                    work.push(s);
+                }
+            }
+            loops.push((h, region, merge, latch));
+        } else {
+            // Infinite loop (no exit): create a dedicated unreachable merge block.
+            let merge_idx = func.blocks.len() + unreach_merges_to_add.len();
+            unreach_merges_to_add.push(merge_idx);
+            loops.push((h, body, merge_idx, latch));
+        }
+    }
+
+    for _ in 0..unreach_merges_to_add.len() {
+        let id = BlockId(func.blocks.len() as u32);
+        func.blocks.push(BasicBlock {
+            id,
+            insts: Vec::new(),
+            term: Terminator::Unreachable,
+        });
+    }
+
+    let mut merges: HashMap<BlockId, StructuredMerge> = HashMap::new();
+    for &(h, _, merge, latch) in &loops {
+        merges.insert(
+            BlockId(h as u32),
+            StructuredMerge::Loop {
+                merge: BlockId(merge as u32),
+                continue_target: BlockId(latch as u32),
+            },
+        );
+    }
+
+    // Selections (`CondBr` and `Switch`).
+    let orig_n = cfg.n;
+    for b in 0..orig_n {
+        if !cfg.reachable[b] {
+            continue;
+        }
+        let b_id = BlockId(b as u32);
+        if merges.contains_key(&b_id) {
+            continue;
+        }
+        let is_switch = matches!(func.blocks[b].term, Terminator::Switch { .. });
+        let is_cond = matches!(func.blocks[b].term, Terminator::CondBr { .. });
+        if !is_cond && !is_switch {
+            continue;
+        }
+
+        let enclosing = loops
+            .iter()
+            .filter(|(_, body, _, _)| body.contains(&b))
+            .min_by_key(|(_, body, _, _)| body.len());
+
+        let ipdom = cfg.ipdom[b];
+
+        if is_switch {
+            let valid_ipdom = ipdom.filter(|&m| match enclosing {
+                Some((_, body, _, latch)) => body.contains(&m) && m != *latch,
+                None => true,
+            });
+            let merge_id = if let Some(m) = valid_ipdom {
+                BlockId(m as u32)
+            } else {
+                // All switch cases break/continue/return/unreachable ->
+                // allocate a fresh unreachable merge block for `OpSelectionMerge`.
+                let id = BlockId(func.blocks.len() as u32);
+                func.blocks.push(BasicBlock {
+                    id,
+                    insts: Vec::new(),
+                    term: Terminator::Unreachable,
+                });
+                id
+            };
+            merges.insert(b_id, StructuredMerge::Selection { merge: merge_id });
+            continue;
+        }
+
+        // `CondBr`
+        let succs = &cfg.succs[b];
+        let merge_opt = match enclosing {
+            Some((header, body, loop_merge, latch))
+                if ipdom.is_none_or(|m| !body.contains(&m) || m == *latch) =>
+            {
+                let structureless = |&s: &usize| {
+                    s == *loop_merge || s == *latch || (b == *latch && s == *header)
+                };
+                if succs.iter().all(structureless) {
+                    // Direct break/continue branch: no `OpSelectionMerge` needed!
+                    None
+                } else {
+                    let staying: Vec<usize> = succs
+                        .iter()
+                        .copied()
+                        .filter(|&s| s != *latch && reaches_within(&cfg, s, *latch, body))
+                        .collect();
+                    match staying.as_slice() {
+                        [only] => Some(BlockId(*only as u32)),
+                        [] => {
+                            let inside: Vec<usize> = succs
+                                .iter()
+                                .copied()
+                                .filter(|s| !structureless(s) && body.contains(s))
+                                .collect();
+                            match inside.as_slice() {
+                                [only] => Some(BlockId(*only as u32)),
+                                _ => {
+                                    let id = BlockId(func.blocks.len() as u32);
+                                    func.blocks.push(BasicBlock {
+                                        id,
+                                        insts: Vec::new(),
+                                        term: Terminator::Unreachable,
+                                    });
+                                    Some(id)
+                                }
+                            }
+                        }
+                        _ => {
+                            // Both arms can continue to `latch`, while global `ipdom`
+                            // lies outside the loop (e.g. both arms can also `break`
+                            // to `loop_merge`). Use the immediate post-dominator within
+                            // the loop's continuing subgraph!
+                            let inner_pdom = loop_continuing_ipdom(&cfg, *header, body, *latch);
+                            match inner_pdom.get(&b).copied().flatten() {
+                                Some(m) if m != *latch && body.contains(&m) => {
+                                    Some(BlockId(m as u32))
+                                }
+                                _ => {
+                                    return Err(struct_err(format!(
+                                        "conditional bb{b} in {} has two continuing arms without an inner merge (succs={succs:?}, loop=bb{header}, merge=bb{loop_merge}, latch=bb{latch})",
+                                        func.name
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => match ipdom {
+                Some(m) => Some(BlockId(m as u32)),
+                None => {
+                    // One or both arms terminate in `Unreachable` / infinite loop.
+                    let id = BlockId(func.blocks.len() as u32);
+                    func.blocks.push(BasicBlock {
+                        id,
+                        insts: Vec::new(),
+                        term: Terminator::Unreachable,
+                    });
+                    Some(id)
+                }
+            },
+        };
+        if let Some(merge) = merge_opt {
+            merges.insert(b_id, StructuredMerge::Selection { merge });
+        }
+    }
+
+    Ok(merges)
+}
+
+fn reaches_within(cfg: &CfgInfo, from: usize, target: usize, within: &BTreeSet<usize>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![from];
+    while let Some(u) = stack.pop() {
+        if u == target {
+            return true;
+        }
+        if !within.contains(&u) || !seen.insert(u) {
+            continue;
+        }
+        stack.extend(cfg.succs[u].iter().copied());
+    }
+    false
+}
+
+/// Compute structural dominance (standard CFG predecessors augmented with
+/// header -> merge and header -> continue edges).
+fn structural_dominance(
+    cfg: &CfgInfo,
+    merges: &HashMap<BlockId, StructuredMerge>,
+) -> Vec<Option<usize>> {
+    let n = cfg.n;
+    let mut preds = cfg.preds.clone();
+    let mut succs = cfg.succs.clone();
+    for (&header, &merge) in merges {
+        let h = header.0 as usize;
+        if h >= n || !cfg.reachable[h] {
+            continue;
+        }
+        let targets: Vec<usize> = match merge {
+            StructuredMerge::Selection { merge } => vec![merge.0 as usize],
+            StructuredMerge::Loop {
+                merge,
+                continue_target,
+            } => vec![merge.0 as usize, continue_target.0 as usize],
+        };
+        for t in targets {
+            if t < n {
+                if !preds[t].contains(&h) {
+                    preds[t].push(h);
+                }
+                if !succs[h].contains(&t) {
+                    succs[h].push(t);
+                }
+            }
+        }
+    }
+    let reach = compute_reachable(n, &succs);
+    compute_idom(n, &preds, &succs, &reach)
+}
+
+/// Clone shared selection paths (e.g. short-circuit `if (a || b)`) so every
+/// selection construct is properly nested.
+fn isolate_shared_selection_paths(
+    func: &mut PsbFunction,
+    cfg: &CfgInfo,
+    merges: &HashMap<BlockId, StructuredMerge>,
+) -> bool {
+    let sdom = structural_dominance(cfg, merges);
+    let mut sdom_children = vec![Vec::new(); cfg.n];
+    for (b, &p) in sdom.iter().enumerate() {
+        if let Some(p) = p
+            && p != b
+            && p < cfg.n
+        {
+            sdom_children[p].push(b);
+        }
+    }
+
+    let mut headers: Vec<BlockId> = merges.keys().copied().collect();
+    headers.sort();
+
+    for header in headers {
+        let StructuredMerge::Selection { merge } = merges[&header] else {
+            continue;
+        };
+        let h = header.0 as usize;
+        let m = merge.0 as usize;
+        if h >= cfg.n || m >= cfg.n {
+            continue;
+        }
+        // Collect `inside` via structural dominator subtree of `h`, pruning `m`.
+        let mut inside: HashSet<usize> = HashSet::new();
+        let mut dstack = vec![h];
+        while let Some(u) = dstack.pop() {
+            if u == m || !cfg.reachable[u] || !inside.insert(u) {
+                continue;
+            }
+            for &c in &sdom_children[u] {
+                dstack.push(c);
+            }
+        }
+        let mut redirects: Vec<(usize, usize)> = Vec::new();
+        for &dst in &inside {
+            if dst == h {
+                continue;
+            }
+            for &src in &cfg.preds[dst] {
+                if cfg.reachable[src] && !inside.contains(&src) {
+                    redirects.push((src, dst));
+                }
+            }
+        }
+        if redirects.is_empty() {
+            continue;
+        }
+        let mut region = BTreeSet::new();
+        let mut pending: Vec<usize> = redirects.iter().map(|&(_, dst)| dst).collect();
+        while let Some(b) = pending.pop() {
+            if !inside.contains(&b) || !region.insert(b) {
+                continue;
+            }
+            pending.extend(cfg.succs[b].iter().copied());
+        }
+        clone_region(func, &region, &redirects);
+        return true;
+    }
+
+    // Check shared selection merges where an inner header escapes through a
+    // non-dominated sibling block (strictly inside the outer selection and NOT
+    // an enclosing loop's merge/continue target!) before reaching `merge`.
+    let mut loop_constructs: Vec<(usize, usize, usize)> = Vec::new();
+    for (&header, &merge) in merges {
+        if let StructuredMerge::Loop {
+            merge: lm,
+            continue_target: lc,
+        } = merge
+        {
+            loop_constructs.push((header.0 as usize, lm.0 as usize, lc.0 as usize));
+        }
+    }
+
+    let mut claims: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (&header, &merge) in merges {
+        let m = match merge {
+            StructuredMerge::Selection { merge } | StructuredMerge::Loop { merge, .. } => {
+                merge.0 as usize
+            }
+        };
+        let h = header.0 as usize;
+        if m < cfg.n && h < cfg.n {
+            claims.entry(m).or_default().push(h);
+        }
+    }
+    for (merge, ch) in claims {
+        if ch.len() < 2 {
+            continue;
+        }
+        let inner = *ch
+            .iter()
+            .max_by_key(|&&h| ch.iter().filter(|&&o| cfg.dom(o, h)).count())
+            .unwrap();
+        // Only clone sibling selection escapes for Selection headers (never Loops).
+        if !matches!(
+            merges.get(&BlockId(inner as u32)),
+            Some(StructuredMerge::Selection { .. })
+        ) {
+            continue;
+        }
+        // Compute lowest common dominator of all headers claiming `merge` so
+        // both nested and sibling claims are bounded safely.
+        let mut lca = ch[0];
+        for &h in &ch[1..] {
+            let mut cur = lca;
+            while !cfg.dom(cur, h) {
+                match cfg.idom[cur] {
+                    Some(p) if p != cur => cur = p,
+                    _ => break,
+                }
+            }
+            lca = cur;
+        }
+        // Collect merge/continue targets of all loops enclosing `inner` so we
+        // NEVER treat a legal loop `break` or `continue` as a sibling escape!
+        let mut loop_targets: HashSet<usize> = HashSet::new();
+        for &(lh, lm, lc) in &loop_constructs {
+            if cfg.dom(lh, inner) && !cfg.dom(lm, inner) {
+                loop_targets.insert(lm);
+                loop_targets.insert(lc);
+                loop_targets.insert(lh);
+            }
+        }
+        let mut redirects = Vec::new();
+        for b in 0..cfg.n {
+            if !cfg.reachable[b] || !cfg.dom(inner, b) {
+                continue;
+            }
+            for &s in &cfg.succs[b] {
+                if s != merge
+                    && !cfg.dom(inner, s)
+                    && cfg.dom(lca, s)
+                    && !loop_targets.contains(&s)
+                {
+                    redirects.push((b, s));
+                }
+            }
+        }
+        if redirects.is_empty() {
+            continue;
+        }
+        let mut region = BTreeSet::new();
+        let mut pending: Vec<usize> = redirects.iter().map(|&(_, dst)| dst).collect();
+        while let Some(b) = pending.pop() {
+            if b == merge
+                || !cfg.dom(lca, b)
+                || loop_targets.contains(&b)
+                || !region.insert(b)
+            {
+                continue;
+            }
+            pending.extend(cfg.succs[b].iter().copied());
+        }
+        if !region.is_empty() {
+            clone_region(func, &region, &redirects);
+            return true;
+        }
+    }
+
+    false
+}
+
+fn clone_region(func: &mut PsbFunction, region: &BTreeSet<usize>, redirects: &[(usize, usize)]) {
+    let exits: BTreeSet<usize> = region
+        .iter()
+        .flat_map(|&b| func.blocks[b].term.successors())
+        .map(|s| s.0 as usize)
+        .filter(|s| !region.contains(s))
+        .collect();
+
+    let mut block_map: HashMap<BlockId, BlockId> = HashMap::new();
+    for (next_block, &b) in (func.blocks.len() as u32..).zip(region.iter()) {
+        block_map.insert(BlockId(b as u32), BlockId(next_block));
+    }
+
+    let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut to_alloc: Vec<(ValueId, TypeId)> = Vec::new();
+    for &b in region {
+        for inst in &func.blocks[b].insts {
+            if let Some(res) = inst.result {
+                to_alloc.push((res, func.value_ty(res)));
+            }
+        }
+    }
+    for (res, ty) in to_alloc {
+        let fresh = func.alloc_value(ty);
+        val_map.insert(res, fresh);
+    }
+
+    let redirect_set: HashSet<(BlockId, BlockId)> = redirects
+        .iter()
+        .map(|&(s, t)| (BlockId(s as u32), BlockId(t as u32)))
+        .collect();
+
+    let mut clones = Vec::with_capacity(region.len());
+    for &b in region {
+        let orig_id = BlockId(b as u32);
+        let mut cloned = func.blocks[b].clone();
+        cloned.id = block_map[&orig_id];
+        for inst in &mut cloned.insts {
+            if let Some(res) = &mut inst.result {
+                *res = val_map[res];
+            }
+            if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                incoming.retain(|(_, from)| {
+                    region.contains(&(from.0 as usize)) || redirect_set.contains(&(*from, orig_id))
+                });
+                for (_, from) in incoming.iter_mut() {
+                    if let Some(&mapped) = block_map.get(from) {
+                        *from = mapped;
+                    }
+                }
+            }
+            inst.kind.visit_operands_mut(|op| remap_op(op, &val_map));
+        }
+        cloned.term.visit_operands_mut(|op| remap_op(op, &val_map));
+        cloned.term.visit_successors_mut(|s| {
+            if let Some(&mapped) = block_map.get(s) {
+                *s = mapped;
+            }
+        });
+        clones.push(cloned);
+    }
+
+    // Remove redirected edges from original blocks' Phis.
+    for bb in &mut func.blocks {
+        let bb_id = bb.id;
+        for inst in &mut bb.insts {
+            if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                incoming.retain(|(_, from)| !redirect_set.contains(&(*from, bb_id)));
+            }
+        }
+    }
+
+    // Add cloned predecessors to exit blocks' Phis.
+    for exit in exits {
+        for inst in &mut func.blocks[exit].insts {
+            if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                let additions: Vec<(Operand, BlockId)> = incoming
+                    .iter()
+                    .filter_map(|(op, from)| {
+                        block_map.get(from).map(|&cloned_from| {
+                            let mut cloned_op = op.clone();
+                            remap_op(&mut cloned_op, &val_map);
+                            (cloned_op, cloned_from)
+                        })
+                    })
+                    .collect();
+                incoming.extend(additions);
+            }
+        }
+    }
+
+    // Redirect incoming edges to cloned region.
+    for &(src, dst) in redirects {
+        let dst_id = BlockId(dst as u32);
+        redirect_terminator(&mut func.blocks[src].term, dst_id, block_map[&dst_id]);
+    }
+
+    func.blocks.extend(clones);
+}
+
+fn remap_op(op: &mut Operand, val_map: &HashMap<ValueId, ValueId>) {
+    if let Operand::Value(v) = op
+        && let Some(&nv) = val_map.get(v)
+    {
+        *v = nv;
+    }
+}
+
+/// Split shared merges so each structured header claims a unique merge block
+/// dominated by that header.
+fn split_shared_merges(
+    func: &mut PsbFunction,
+    cfg: &CfgInfo,
+    merges: &HashMap<BlockId, StructuredMerge>,
+) -> Result<bool, TranslateError> {
+    let mut headers: Vec<BlockId> = merges.keys().copied().collect();
+    headers.sort();
+
+    // First: any selection whose merge is not dominated by its header (when all
+    // edges from the header reaching the merge come from blocks it dominates).
+    for header in headers {
+        let StructuredMerge::Selection { merge } = merges[&header] else {
+            continue;
+        };
+        let h = header.0 as usize;
+        let m = merge.0 as usize;
+        if h >= cfg.n || m >= cfg.n || cfg.dom(h, m) {
+            continue;
+        }
+        if !merge_entries_dominated(cfg, h, m) {
+            continue;
+        }
+        let sources: Vec<BlockId> = cfg.preds[m]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+            .map(|p| BlockId(p as u32))
+            .collect();
+        if sources.is_empty() {
+            continue;
+        }
+        split_edges_into(func, merge, &sources);
+        return Ok(true);
+    }
+
+    // Second: any merge block claimed by >= 2 headers.
+    let mut claims: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (&header, &merge) in merges {
+        let m = match merge {
+            StructuredMerge::Selection { merge } | StructuredMerge::Loop { merge, .. } => {
+                merge.0 as usize
+            }
+        };
+        let h = header.0 as usize;
+        if m < cfg.n && h < cfg.n {
+            claims.entry(m).or_default().push(h);
+        }
+    }
+    let Some((merge, ch)) = claims.into_iter().find(|(_, hs)| hs.len() > 1) else {
+        return Ok(false);
+    };
+    let inner = *ch
+        .iter()
+        .max_by_key(|&&h| ch.iter().filter(|&&o| cfg.dom(o, h)).count())
+        .unwrap();
+    let sources: Vec<BlockId> = cfg.preds[merge]
+        .iter()
+        .copied()
+        .filter(|&p| cfg.reachable[p] && cfg.dom(inner, p))
+        .map(|p| BlockId(p as u32))
+        .collect();
+    if sources.is_empty() || sources.len() == cfg.preds[merge].len() {
+        // Only split ALL predecessors when `inner` is a Loop (whose merge will
+        // stay at the new trampoline while an enclosing loop advances past it).
+        // Splitting ALL predecessors for two Selections sharing `merge` would
+        // simply move both Selections to the new block and infinite-loop.
+        if !sources.is_empty()
+            && matches!(
+                merges.get(&BlockId(inner as u32)),
+                Some(StructuredMerge::Loop { .. })
+            )
+        {
+            split_edges_into(func, BlockId(merge as u32), &sources);
+            return Ok(true);
+        }
+        return Err(struct_err(format!(
+            "shared merge bb{merge} in {} cannot be split (headers={ch:?}, inner=bb{inner}, sources={}, preds={})",
+            func.name,
+            sources.len(),
+            cfg.preds[merge].len()
+        )));
+    }
+    split_edges_into(func, BlockId(merge as u32), &sources);
+    Ok(true)
+}
+
+fn merge_entries_dominated(cfg: &CfgInfo, header: usize, merge: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![header];
+    while let Some(b) = stack.pop() {
+        if b == merge || !seen.insert(b) {
+            continue;
+        }
+        for &s in &cfg.succs[b] {
+            if s == merge && !cfg.dom(header, b) {
+                return false;
+            }
+            stack.push(s);
+        }
+    }
+    true
+}
+
+/// Ensure no construct inside a loop body merges at the loop's continue target.
+fn separate_loop_latches(func: &mut PsbFunction) -> Result<bool, TranslateError> {
+    let cfg = CfgInfo::build(func);
+    let mut loops: Vec<(usize, BTreeSet<usize>, usize, Option<usize>)> = Vec::new();
+    for h in 0..cfg.n {
+        if !cfg.reachable[h] {
+            continue;
+        }
+        let latches: Vec<usize> = cfg.preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+            .collect();
+        let [latch] = latches.as_slice() else {
+            continue;
+        };
+        let (body, exits) = loop_region_and_exits(func, &cfg, h, &[*latch]);
+        let exit = (exits.len() == 1).then(|| *exits.iter().next().unwrap());
+        loops.push((h, body, *latch, exit));
+    }
+
+    // Check inner loop exiting directly to outer continue target.
+    for (inner_h, inner_body, _, inner_exit) in &loops {
+        let Some(exit) = inner_exit else { continue };
+        let enclosing = loops
+            .iter()
+            .filter(|(h, body, ..)| h != inner_h && body.contains(inner_h))
+            .min_by_key(|(_, body, ..)| body.len());
+        if let Some((outer_h, _, outer_latch, _)) = enclosing
+            && exit == outer_latch
+            && !inner_body.contains(outer_latch)
+        {
+            split_edges_into(func, BlockId(*outer_h as u32), &[BlockId(*outer_latch as u32)]);
+            return Ok(true);
+        }
+    }
+
+    // Precompute continuing-subgraph post-dominators per loop so selections
+    // whose arms both continue (and also break) see if their inner merge is
+    // still the loop's continue target `latch`.
+    let loop_inner_pdoms: Vec<HashMap<usize, Option<usize>>> = loops
+        .iter()
+        .map(|(h, body, latch, _)| loop_continuing_ipdom(&cfg, *h, body, *latch))
+        .collect();
+
+    // Check any selection/switch inside a loop whose immediate post-dominator
+    // (either globally or in the loop's continuing subgraph) is the enclosing
+    // loop's continue target.
+    for b in 0..cfg.n {
+        if !cfg.reachable[b] {
+            continue;
+        }
+        if !matches!(
+            func.blocks[b].term,
+            Terminator::CondBr { .. } | Terminator::Switch { .. }
+        ) {
+            continue;
+        }
+        if loops.iter().any(|(h, ..)| *h == b) {
+            continue;
+        }
+        let Some((loop_idx, (header, body, latch, _))) = loops
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, body, ..))| body.contains(&b))
+            .min_by_key(|(_, (_, body, ..))| body.len())
+        else {
+            continue;
+        };
+        let global_at_latch = cfg.ipdom[b] == Some(*latch);
+        let inner_at_latch =
+            cfg.ipdom[b].is_none_or(|m| !body.contains(&m) || m == *latch)
+                && loop_inner_pdoms[loop_idx].get(&b).copied().flatten() == Some(*latch);
+        if !global_at_latch && !inner_at_latch {
+            continue;
+        }
+        if matches!(func.blocks[b].term, Terminator::CondBr { .. }) {
+            let staying = cfg.succs[b]
+                .iter()
+                .copied()
+                .filter(|&s| s != *latch && reaches_within(&cfg, s, *latch, body))
+                .count();
+            if staying <= 1 {
+                continue;
+            }
+        }
+        split_edges_into(func, BlockId(*header as u32), &[BlockId(*latch as u32)]);
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+/// Ensure every loop merge is dominated by its loop header.
+fn isolate_loop_merges(func: &mut PsbFunction) -> Result<bool, TranslateError> {
+    let cfg = CfgInfo::build(func);
+    for h in 0..cfg.n {
+        if !cfg.reachable[h] {
+            continue;
+        }
+        let latches: Vec<usize> = cfg.preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+            .collect();
+        let [latch] = latches.as_slice() else {
+            continue;
+        };
+        let (body, exits) = loop_region_and_exits(func, &cfg, h, &[*latch]);
+        if exits.len() != 1 {
+            continue;
+        }
+        let merge = *exits.iter().next().unwrap();
+        if cfg.dom(h, merge) {
+            continue;
+        }
+        let inside: Vec<BlockId> = cfg.preds[merge]
+            .iter()
+            .copied()
+            .filter(|p| body.contains(p))
+            .map(|p| BlockId(p as u32))
+            .collect();
+        split_edges_into(func, BlockId(merge as u32), &inside);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Move every `Phi` to the front of its basic block.
+fn hoist_phis(func: &mut PsbFunction) {
+    for bb in &mut func.blocks {
+        let insts = std::mem::take(&mut bb.insts);
+        let (phis, rest): (Vec<_>, Vec<_>) = insts
+            .into_iter()
+            .partition(|inst| matches!(inst.kind, InstKind::Phi { .. }));
+        bb.insts = phis;
+        bb.insts.extend(rest);
+    }
+}
+
+/// Insert a new block between `sources` and `target`, routing all `sources -> target`
+/// edges and corresponding `Phi` inputs through the new block. Returns the new block's ID.
+fn split_edges_into(func: &mut PsbFunction, target: BlockId, sources: &[BlockId]) -> BlockId {
+    let inserted = BlockId(func.blocks.len() as u32);
+    let source_set: HashSet<BlockId> = sources.iter().copied().collect();
+
+    for bb in &mut func.blocks {
+        if source_set.contains(&bb.id) {
+            redirect_terminator(&mut bb.term, target, inserted);
+        }
+    }
+
+    let mut new_phis = Vec::new();
+    let old_insts = std::mem::take(&mut func.blocks[target.0 as usize].insts);
+    let mut kept_insts = Vec::with_capacity(old_insts.len());
+    for mut inst in old_insts {
+        if let InstKind::Phi { ty, incoming } = &mut inst.kind {
+            let phi_ty = *ty;
+            let (inner, mut outer): (Vec<_>, Vec<_>) = incoming
+                .drain(..)
+                .partition(|(_, from)| source_set.contains(from));
+            let replacement = match inner.as_slice() {
+                [] => None,
+                [(op, _)] => Some(op.clone()),
+                _ => {
+                    let fresh = func.alloc_value(phi_ty);
+                    new_phis.push(Inst {
+                        result: Some(fresh),
+                        kind: InstKind::Phi {
+                            ty: phi_ty,
+                            incoming: inner,
+                        },
+                    });
+                    Some(Operand::Value(fresh))
+                }
+            };
+            if let Some(op) = replacement {
+                outer.push((op, inserted));
+            }
+            *incoming = outer;
+        }
+        kept_insts.push(inst);
+    }
+    func.blocks[target.0 as usize].insts = kept_insts;
+    func.blocks.push(BasicBlock {
+        id: inserted,
+        insts: new_phis,
+        term: Terminator::Br(target),
+    });
+    inserted
+}
+
+fn redirect_terminator(term: &mut Terminator, from: BlockId, to: BlockId) {
+    term.visit_successors_mut(|s| {
+        if *s == from {
+            *s = to;
+        }
+    });
+}
+
+/// Compute a SPIR-V-valid reverse post-order block order (dominators strictly
+/// before dominated blocks, including unreachable structural merge blocks placed
+/// right after their headers).
+fn compute_rpo_order(
+    func: &PsbFunction,
+    merges: &HashMap<BlockId, StructuredMerge>,
+) -> Vec<BlockId> {
+    let n = func.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // Include structural merge edges so unreachable `OpSelectionMerge`/`OpLoopMerge`
+    // target blocks are visited in DFS right after their headers!
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, bb) in func.blocks.iter().enumerate() {
+        for s in bb.term.successors() {
+            let si = s.0 as usize;
+            if si < n && !succs[b].contains(&si) {
+                succs[b].push(si);
+            }
+        }
+        if let Some(&m) = merges.get(&bb.id) {
+            match m {
+                StructuredMerge::Selection { merge } => {
+                    let mi = merge.0 as usize;
+                    if mi < n && !succs[b].contains(&mi) {
+                        succs[b].push(mi);
+                    }
+                }
+                StructuredMerge::Loop {
+                    merge,
+                    continue_target,
+                } => {
+                    for x in [continue_target.0 as usize, merge.0 as usize] {
+                        if x < n && !succs[b].contains(&x) {
+                            succs[b].push(x);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut postorder = Vec::with_capacity(n);
+    let mut visited = vec![false; n];
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    visited[0] = true;
+    while let Some((u, idx)) = stack.last_mut() {
+        let u_val = *u;
+        if *idx < succs[u_val].len() {
+            let v = succs[u_val][*idx];
+            *idx += 1;
+            if !visited[v] {
+                visited[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            postorder.push(BlockId(u_val as u32));
+            stack.pop();
+        }
+    }
+    postorder.reverse();
+    postorder
+}
+
+// ============================================================================
+// Guaranteed O(N) zero-cloning topological CFG linearizer (reducible CFGs)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum ScopeItem {
+    Plain(usize),
+    ChildLoop(usize),
+}
+
+impl ScopeItem {
+    fn entry_bb(self) -> usize {
+        match self {
+            ScopeItem::Plain(b) | ScopeItem::ChildLoop(b) => b,
+        }
+    }
+}
+
+struct Linearizer<'a> {
+    orig: &'a PsbFunction,
+    cfg: CfgInfo,
+    i32_ty: TypeId,
+    i1_ty: TypeId,
+    loop_body: HashMap<usize, BTreeSet<usize>>,
+    parent_loop: HashMap<usize, Option<usize>>,
+    owner_loop: Vec<Option<usize>>,
+    live_out_block: Vec<Vec<ValueId>>,
+    live_out_loop: HashMap<usize, Vec<ValueId>>,
+    out: PsbFunction,
+    merges: HashMap<BlockId, StructuredMerge>,
+    cur_val: HashMap<ValueId, ValueId>,
+}
+
+/// Transform any reducible SSA [`PsbFunction`] (already pruned and single-exit)
+/// into 100% valid SPIR-V structured control flow in a single O(N) pass with
+/// zero basic-block cloning.
+fn linearize_reducible_cfg(
+    orig: &PsbFunction,
+    i32_ty: TypeId,
+    i1_ty: TypeId,
+) -> (PsbFunction, StructurizedCfg) {
+    let cfg = CfgInfo::build(orig);
+
+    // 1. Identify all natural loops and build the strict loop-nesting tree.
+    let mut loop_body: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for h in 0..cfg.n {
+        if !cfg.reachable[h] {
+            continue;
+        }
+        let latches: Vec<usize> = cfg.preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.reachable[p] && cfg.dom(h, p))
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let mut body = BTreeSet::from([h]);
+        for l in latches {
+            body.extend(natural_loop(&cfg, h, l));
+        }
+        loop_body.insert(h, body);
+    }
+
+    let mut parent_loop: HashMap<usize, Option<usize>> = HashMap::new();
+    for (&h, body) in &loop_body {
+        let parent = loop_body
+            .iter()
+            .filter(|&(&p, pbody)| p != h && pbody.contains(&h) && pbody.len() > body.len())
+            .min_by_key(|(_, pbody)| pbody.len())
+            .map(|(&p, _)| p);
+        parent_loop.insert(h, parent);
+    }
+
+    let mut owner_loop: Vec<Option<usize>> = vec![None; cfg.n];
+    for b in 0..cfg.n {
+        if !cfg.reachable[b] {
+            continue;
+        }
+        owner_loop[b] = loop_body
+            .iter()
+            .filter(|(_, body)| body.contains(&b))
+            .min_by_key(|(_, body)| body.len())
+            .map(|(&h, _)| h);
+    }
+
+    // 2. Compute live-out SSA values per block and per loop.
+    let mut def_block: HashMap<ValueId, usize> = HashMap::new();
+    for (bi, bb) in orig.blocks.iter().enumerate() {
+        if !cfg.reachable[bi] {
+            continue;
+        }
+        for inst in &bb.insts {
+            if let Some(res) = inst.result {
+                def_block.insert(res, bi);
+            }
+        }
+    }
+
+    let mut live_out_sets: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); cfg.n];
+    let mut loop_live_sets: HashMap<usize, BTreeSet<ValueId>> = loop_body
+        .keys()
+        .map(|&h| (h, BTreeSet::new()))
+        .collect();
+
+    for (bi, bb) in orig.blocks.iter().enumerate() {
+        if !cfg.reachable[bi] {
+            continue;
+        }
+        for inst in &bb.insts {
+            let is_phi = matches!(inst.kind, InstKind::Phi { .. });
+            inst.kind.visit_operands(|op| {
+                if let Some(v) = op.as_value()
+                    && let Some(&db) = def_block.get(&v)
+                {
+                    if is_phi || db != bi {
+                        live_out_sets[db].insert(v);
+                    }
+                    for (&h, body) in &loop_body {
+                        if body.contains(&db) && !body.contains(&bi) {
+                            loop_live_sets.get_mut(&h).unwrap().insert(v);
+                        }
+                    }
+                }
+            });
+        }
+        bb.term.visit_operands(|op| {
+            if let Some(v) = op.as_value()
+                && let Some(&db) = def_block.get(&v)
+            {
+                if db != bi {
+                    live_out_sets[db].insert(v);
+                }
+                for (&h, body) in &loop_body {
+                    if body.contains(&db) && !body.contains(&bi) {
+                        loop_live_sets.get_mut(&h).unwrap().insert(v);
+                    }
+                }
+            }
+        });
+    }
+
+    let live_out_block: Vec<Vec<ValueId>> = live_out_sets
+        .into_iter()
+        .map(|s| s.into_iter().collect())
+        .collect();
+    let live_out_loop: HashMap<usize, Vec<ValueId>> = loop_live_sets
+        .into_iter()
+        .map(|(h, s)| (h, s.into_iter().collect()))
+        .collect();
+
+    let out = PsbFunction {
+        id: orig.id,
+        name: orig.name.clone(),
+        fn_ty: orig.fn_ty,
+        params: orig.params.clone(),
+        ret_ty: orig.ret_ty,
+        blocks: Vec::with_capacity(orig.blocks.len() * 3),
+        values: orig.values.clone(),
+        is_kernel: orig.is_kernel,
+        is_declaration: orig.is_declaration,
+    };
+
+    let mut lin = Linearizer {
+        orig,
+        cfg,
+        i32_ty,
+        i1_ty,
+        loop_body,
+        parent_loop,
+        owner_loop,
+        live_out_block,
+        live_out_loop,
+        out,
+        merges: HashMap::new(),
+        cur_val: HashMap::new(),
+    };
+
+    let entry_out = lin.alloc_block();
+    let init_next = Operand::Const(Constant::Int {
+        ty: i32_ty,
+        value: 0,
+    });
+    let init_prev = Operand::Const(Constant::Int {
+        ty: i32_ty,
+        value: 0,
+    });
+    if let Some((end_bb, _, _)) = lin.emit_scope(None, 0, init_next, init_prev, entry_out) {
+        lin.out.blocks[end_bb.0 as usize].term = Terminator::Unreachable;
+    }
+
+    let order = compute_rpo_order(&lin.out, &lin.merges);
+    (
+        lin.out,
+        StructurizedCfg {
+            merges: lin.merges,
+            order,
+        },
+    )
+}
+
+impl<'a> Linearizer<'a> {
+    fn alloc_block(&mut self) -> BlockId {
+        let id = BlockId(self.out.blocks.len() as u32);
+        self.out.blocks.push(BasicBlock {
+            id,
+            insts: Vec::new(),
+            term: Terminator::Unreachable,
+        });
+        id
+    }
+
+    fn resolve_op(&self, op: &Operand) -> Operand {
+        match op {
+            Operand::Value(v) => Operand::Value(self.cur_val.get(v).copied().unwrap_or(*v)),
+            other => other.clone(),
+        }
+    }
+
+    fn const_i32(&self, v: u32) -> Operand {
+        Operand::Const(Constant::Int {
+            ty: self.i32_ty,
+            value: u128::from(v),
+        })
+    }
+
+    /// Lower a list of `(val_op, orig_pred_bb)` pairs into a `Select` chain
+    /// switching on `prev_bb_op`.
+    fn emit_select_chain(
+        &mut self,
+        bb: BlockId,
+        prev_bb_op: &Operand,
+        pairs: &[(Operand, BlockId)],
+        ty: TypeId,
+    ) -> Operand {
+        let mut dedup: Vec<(Operand, BlockId)> = Vec::new();
+        let mut seen_preds: HashSet<BlockId> = HashSet::new();
+        for (op, pred) in pairs {
+            let pi = pred.0 as usize;
+            if pi < self.cfg.n && self.cfg.reachable[pi] && seen_preds.insert(*pred) {
+                dedup.push((self.resolve_op(op), *pred));
+            }
+        }
+        if dedup.is_empty() {
+            return Operand::Const(Constant::Poison(ty));
+        }
+        if dedup.len() == 1 {
+            return dedup.into_iter().next().unwrap().0;
+        }
+        let mut acc = dedup[0].0.clone();
+        for (op, pred) in &dedup[1..] {
+            let cmp_v = self.out.alloc_value(self.i1_ty);
+            let rhs = self.const_i32(pred.0);
+            self.out.blocks[bb.0 as usize].insts.push(Inst {
+                result: Some(cmp_v),
+                kind: InstKind::ICmp {
+                    ty: self.i1_ty,
+                    pred: ICmpPred::Eq,
+                    lhs: prev_bb_op.clone(),
+                    rhs,
+                },
+            });
+            let sel_v = self.out.alloc_value(ty);
+            self.out.blocks[bb.0 as usize].insts.push(Inst {
+                result: Some(sel_v),
+                kind: InstKind::Select {
+                    ty,
+                    cond: Operand::Value(cmp_v),
+                    true_val: op.clone(),
+                    false_val: acc,
+                },
+            });
+            acc = Operand::Value(sel_v);
+        }
+        acc
+    }
+
+    /// Emit non-Phi instructions of `orig.blocks[orig_b]` into `dst_bb`, then
+    /// lower its terminator. Returns `Some(next_target_op)` for branching
+    /// terminators, or `None` if `dst_bb` terminated with `Ret`/`Unreachable`.
+    fn emit_block_body(&mut self, orig_b: usize, dst_bb: BlockId) -> Option<Operand> {
+        let ob = &self.orig.blocks[orig_b];
+        for inst in &ob.insts {
+            if matches!(inst.kind, InstKind::Phi { .. }) {
+                continue;
+            }
+            let mut cloned = inst.clone();
+            cloned.kind.visit_operands_mut(|op| {
+                *op = self.resolve_op(op);
+            });
+            self.out.blocks[dst_bb.0 as usize].insts.push(cloned);
+        }
+
+        match &ob.term {
+            Terminator::Br(t) => Some(self.const_i32(t.0)),
+            Terminator::CondBr {
+                cond,
+                true_bb,
+                false_bb,
+            } => {
+                let c = self.resolve_op(cond);
+                let sel_v = self.out.alloc_value(self.i32_ty);
+                let tv = self.const_i32(true_bb.0);
+                let fv = self.const_i32(false_bb.0);
+                self.out.blocks[dst_bb.0 as usize].insts.push(Inst {
+                    result: Some(sel_v),
+                    kind: InstKind::Select {
+                        ty: self.i32_ty,
+                        cond: c,
+                        true_val: tv,
+                        false_val: fv,
+                    },
+                });
+                Some(Operand::Value(sel_v))
+            }
+            Terminator::Switch {
+                cond,
+                default_bb,
+                cases,
+            } => {
+                let c = self.resolve_op(cond);
+                let cond_ty = cond.ty(self.orig).unwrap_or(self.i32_ty);
+                let mut acc = self.const_i32(default_bb.0);
+                for &(val, tgt) in cases {
+                    let cmp_v = self.out.alloc_value(self.i1_ty);
+                    self.out.blocks[dst_bb.0 as usize].insts.push(Inst {
+                        result: Some(cmp_v),
+                        kind: InstKind::ICmp {
+                            ty: self.i1_ty,
+                            pred: ICmpPred::Eq,
+                            lhs: c.clone(),
+                            rhs: Operand::Const(Constant::Int {
+                                ty: cond_ty,
+                                value: val,
+                            }),
+                        },
+                    });
+                    let sel_v = self.out.alloc_value(self.i32_ty);
+                    let tv = self.const_i32(tgt.0);
+                    self.out.blocks[dst_bb.0 as usize].insts.push(Inst {
+                        result: Some(sel_v),
+                        kind: InstKind::Select {
+                            ty: self.i32_ty,
+                            cond: Operand::Value(cmp_v),
+                            true_val: tv,
+                            false_val: acc,
+                        },
+                    });
+                    acc = Operand::Value(sel_v);
+                }
+                Some(acc)
+            }
+            Terminator::Ret(v) => {
+                let rv = v.as_ref().map(|op| self.resolve_op(op));
+                self.out.blocks[dst_bb.0 as usize].term = Terminator::Ret(rv);
+                None
+            }
+            Terminator::Unreachable => {
+                self.out.blocks[dst_bb.0 as usize].term = Terminator::Unreachable;
+                None
+            }
+        }
+    }
+
+    /// Compute topological order of all direct items (plain blocks + child
+    /// loops) belonging to `scope`, starting with `Plain(entry_bb)`.
+    fn topo_items(&self, scope: Option<usize>, entry_bb: usize) -> Vec<ScopeItem> {
+        let mut items: Vec<ScopeItem> = vec![ScopeItem::Plain(entry_bb)];
+        let mut item_idx: HashMap<ScopeItem, usize> = HashMap::new();
+        item_idx.insert(ScopeItem::Plain(entry_bb), 0);
+
+        for b in 0..self.cfg.n {
+            if !self.cfg.reachable[b] || b == entry_bb {
+                continue;
+            }
+            if self.loop_body.contains_key(&b) {
+                if self.parent_loop.get(&b).copied().flatten() == scope {
+                    let it = ScopeItem::ChildLoop(b);
+                    item_idx.insert(it, items.len());
+                    items.push(it);
+                }
+            } else if self.owner_loop[b] == scope {
+                let it = ScopeItem::Plain(b);
+                item_idx.insert(it, items.len());
+                items.push(it);
+            }
+        }
+
+        let k = items.len();
+        let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); k];
+        let mut indeg: Vec<usize> = vec![0; k];
+
+        let target_to_item = |s: usize| -> Option<usize> {
+            if Some(s) == scope {
+                return None; // Back-edge to enclosing scope's loop header.
+            }
+            if let Some(&idx) = item_idx.get(&ScopeItem::Plain(s)) {
+                Some(idx)
+            } else {
+                item_idx.get(&ScopeItem::ChildLoop(s)).copied()
+            }
+        };
+
+        for (ui, &item) in items.iter().enumerate() {
+            match item {
+                ScopeItem::Plain(b) => {
+                    for &s in &self.cfg.succs[b] {
+                        if let Some(vi) = target_to_item(s)
+                            && vi != ui
+                            && adj[ui].insert(vi)
+                        {
+                            indeg[vi] += 1;
+                        }
+                    }
+                }
+                ScopeItem::ChildLoop(c) => {
+                    let cbody = &self.loop_body[&c];
+                    for &u in cbody {
+                        for &s in &self.cfg.succs[u] {
+                            if !cbody.contains(&s)
+                                && let Some(vi) = target_to_item(s)
+                                && vi != ui
+                                && adj[ui].insert(vi)
+                            {
+                                indeg[vi] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Kahn's topological sort with deterministic BTreeSet tie-breaking,
+        // forcing `entry_bb` (index 0) first.
+        let mut ready: BTreeSet<usize> = BTreeSet::new();
+        for (i, &d) in indeg.iter().enumerate() {
+            if d == 0 {
+                ready.insert(i);
+            }
+        }
+        let mut order: Vec<ScopeItem> = Vec::with_capacity(k);
+        let mut emitted = vec![false; k];
+        while let Some(u) = ready.pop_first() {
+            if emitted[u] {
+                continue;
+            }
+            emitted[u] = true;
+            order.push(items[u]);
+            for &v in &adj[u] {
+                indeg[v] = indeg[v].saturating_sub(1);
+                if indeg[v] == 0 {
+                    ready.insert(v);
+                }
+            }
+        }
+        // Append any residual nodes if any existed (should not occur in reducible CFGs).
+        for (i, &it) in items.iter().enumerate() {
+            if !emitted[i] {
+                order.push(it);
+            }
+        }
+        order
+    }
+
+    /// Emit all items of `scope` sequentially starting inside `cur_bb`.
+    /// Returns `Some((exit_bb, next_op, prev_op))` if control can reach the end
+    /// of the scope, or `None` if it unconditionally terminated.
+    fn emit_scope(
+        &mut self,
+        scope: Option<usize>,
+        entry_bb: usize,
+        _in_next: Operand,
+        _in_prev: Operand,
+        mut cur_bb: BlockId,
+    ) -> Option<(BlockId, Operand, Operand)> {
+        let items = self.topo_items(scope, entry_bb);
+
+        // Item 0 is always `Plain(entry_bb)` and runs unconditionally inside `cur_bb`.
+        // (For `scope == Some(h)`, `entry_bb`'s original Phis were already emitted
+        // as real loop-carried Phis on the enclosing loop header block.)
+        let mut cur_next = self.emit_block_body(entry_bb, cur_bb)?;
+        let mut cur_prev = self.const_i32(entry_bb as u32);
+
+        for &item in &items[1..] {
+            let target_id = item.entry_bb() as u32;
+            let check_bb = cur_bb;
+            let body_bb = self.alloc_block();
+            let join_bb = self.alloc_block();
+
+            let cond_v = self.out.alloc_value(self.i1_ty);
+            let target_const = self.const_i32(target_id);
+            self.out.blocks[check_bb.0 as usize].insts.push(Inst {
+                result: Some(cond_v),
+                kind: InstKind::ICmp {
+                    ty: self.i1_ty,
+                    pred: ICmpPred::Eq,
+                    lhs: cur_next.clone(),
+                    rhs: target_const,
+                },
+            });
+            self.merges
+                .insert(check_bb, StructuredMerge::Selection { merge: join_bb });
+            self.out.blocks[check_bb.0 as usize].term = Terminator::CondBr {
+                cond: Operand::Value(cond_v),
+                true_bb: body_bb,
+                false_bb: join_bb,
+            };
+
+            match item {
+                ScopeItem::Plain(b) => {
+                    // Lower original Phis of `b` into Select chains on `cur_prev`.
+                    let phis: Vec<(ValueId, TypeId, Vec<(Operand, BlockId)>)> = self.orig.blocks[b]
+                        .insts
+                        .iter()
+                        .filter_map(|inst| match (inst.result, &inst.kind) {
+                            (Some(res), InstKind::Phi { ty, incoming }) => {
+                                Some((res, *ty, incoming.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (phi_res, phi_ty, incoming) in phis {
+                        let sel = self.emit_select_chain(body_bb, &cur_prev, &incoming, phi_ty);
+                        // Bind `phi_res` by assigning via a trivial Select/Copy
+                        // or directly mapping `cur_val[phi_res]`!
+                        match sel {
+                            Operand::Value(sv) => {
+                                // Redirect `phi_res` uses to `sv` directly (wait:
+                                // if `phi_res` is in `live_out_block[b]`, `cur_val`
+                                // maps `phi_res -> sv`, which is defined in `body_bb`!).
+                                self.cur_val.insert(phi_res, sv);
+                            }
+                            Operand::Const(_) | Operand::Metadata => {
+                                // Emit a trivial Select(true, c, c) to materialize `phi_res`.
+                                let ctrue = Operand::Const(Constant::Int {
+                                    ty: self.i1_ty,
+                                    value: 1,
+                                });
+                                self.out.blocks[body_bb.0 as usize].insts.push(Inst {
+                                    result: Some(phi_res),
+                                    kind: InstKind::Select {
+                                        ty: phi_ty,
+                                        cond: ctrue,
+                                        true_val: sel.clone(),
+                                        false_val: sel,
+                                    },
+                                });
+                                self.cur_val.insert(phi_res, phi_res);
+                            }
+                        }
+                    }
+
+                    if let Some(next_after_b) = self.emit_block_body(b, body_bb) {
+                        self.out.blocks[body_bb.0 as usize].term = Terminator::Br(join_bb);
+
+                        let new_next = self.out.alloc_value(self.i32_ty);
+                        self.out.blocks[join_bb.0 as usize].insts.push(Inst {
+                            result: Some(new_next),
+                            kind: InstKind::Phi {
+                                ty: self.i32_ty,
+                                incoming: vec![
+                                    (cur_next.clone(), check_bb),
+                                    (next_after_b, body_bb),
+                                ],
+                            },
+                        });
+                        let new_prev = self.out.alloc_value(self.i32_ty);
+                        let b_const = self.const_i32(b as u32);
+                        self.out.blocks[join_bb.0 as usize].insts.push(Inst {
+                            result: Some(new_prev),
+                            kind: InstKind::Phi {
+                                ty: self.i32_ty,
+                                incoming: vec![
+                                    (cur_prev.clone(), check_bb),
+                                    (b_const, body_bb),
+                                ],
+                            },
+                        });
+
+                        let live_vs = self.live_out_block[b].clone();
+                        for v in live_vs {
+                            let v_ty = self.out.value_ty(v);
+                            let v_in_body = self.cur_val.get(&v).copied().unwrap_or(v);
+                            let v_join = self.out.alloc_value(v_ty);
+                            self.out.blocks[join_bb.0 as usize].insts.push(Inst {
+                                result: Some(v_join),
+                                kind: InstKind::Phi {
+                                    ty: v_ty,
+                                    incoming: vec![
+                                        (Operand::Const(Constant::Poison(v_ty)), check_bb),
+                                        (Operand::Value(v_in_body), body_bb),
+                                    ],
+                                },
+                            });
+                            self.cur_val.insert(v, v_join);
+                        }
+
+                        cur_bb = join_bb;
+                        cur_next = Operand::Value(new_next);
+                        cur_prev = Operand::Value(new_prev);
+                    } else {
+                        // `body_bb` terminated with `Ret` or `Unreachable`;
+                        // `join_bb` has only `check_bb` as predecessor, so
+                        // `cur_next`, `cur_prev`, and all `cur_val` remain valid!
+                        cur_bb = join_bb;
+                    }
+                }
+                ScopeItem::ChildLoop(c) => {
+                    let pre_bb = body_bb;
+                    let hdr_bb = self.alloc_block();
+                    let body_start_bb = self.alloc_block();
+                    let latch_bb = self.alloc_block();
+                    let exit_bb = self.alloc_block();
+
+                    let cbody = self.loop_body[&c].clone();
+
+                    // Collect original Phis of loop header `c`, split into outside
+                    // (entry) vs inside (back-edge) incoming pairs.
+                    let orig_phis: Vec<(
+                        ValueId,
+                        TypeId,
+                        Vec<(Operand, BlockId)>,
+                        Vec<(Operand, BlockId)>,
+                    )> = self.orig.blocks[c]
+                        .insts
+                        .iter()
+                        .filter_map(|inst| match (inst.result, &inst.kind) {
+                            (Some(res), InstKind::Phi { ty, incoming }) => {
+                                let (back, outside): (Vec<_>, Vec<_>) = incoming
+                                    .iter()
+                                    .cloned()
+                                    .partition(|(_, p)| cbody.contains(&(p.0 as usize)));
+                                Some((res, *ty, outside, back))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+
+                    // Compute initial values for loop header Phis inside `pre_bb`.
+                    let mut init_vals: Vec<Operand> = Vec::with_capacity(orig_phis.len());
+                    for &(_, phi_ty, ref outside, _) in &orig_phis {
+                        let iv = self.emit_select_chain(pre_bb, &cur_prev, outside, phi_ty);
+                        init_vals.push(iv);
+                    }
+                    self.out.blocks[pre_bb.0 as usize].term = Terminator::Br(hdr_bb);
+
+                    // Emit loop-carried Phis in `hdr_bb` (back-edge patched below).
+                    let hdr_next = self.out.alloc_value(self.i32_ty);
+                    let hdr_prev = self.out.alloc_value(self.i32_ty);
+                    self.out.blocks[hdr_bb.0 as usize].insts.push(Inst {
+                        result: Some(hdr_next),
+                        kind: InstKind::Phi {
+                            ty: self.i32_ty,
+                            incoming: vec![
+                                (cur_next.clone(), pre_bb),
+                                (Operand::Const(Constant::Poison(self.i32_ty)), latch_bb),
+                            ],
+                        },
+                    });
+                    self.out.blocks[hdr_bb.0 as usize].insts.push(Inst {
+                        result: Some(hdr_prev),
+                        kind: InstKind::Phi {
+                            ty: self.i32_ty,
+                            incoming: vec![
+                                (cur_prev.clone(), pre_bb),
+                                (Operand::Const(Constant::Poison(self.i32_ty)), latch_bb),
+                            ],
+                        },
+                    });
+                    for (&(phi_res, phi_ty, _, _), iv) in orig_phis.iter().zip(init_vals) {
+                        self.out.blocks[hdr_bb.0 as usize].insts.push(Inst {
+                            result: Some(phi_res),
+                            kind: InstKind::Phi {
+                                ty: phi_ty,
+                                incoming: vec![
+                                    (iv, pre_bb),
+                                    (Operand::Const(Constant::Poison(phi_ty)), latch_bb),
+                                ],
+                            },
+                        });
+                        self.cur_val.insert(phi_res, phi_res);
+                    }
+
+                    self.merges.insert(
+                        hdr_bb,
+                        StructuredMerge::Loop {
+                            merge: exit_bb,
+                            continue_target: latch_bb,
+                        },
+                    );
+                    self.out.blocks[hdr_bb.0 as usize].term = Terminator::Br(body_start_bb);
+
+                    if let Some((loop_end_bb, end_next, end_prev)) = self.emit_scope(
+                        Some(c),
+                        c,
+                        Operand::Value(hdr_next),
+                        Operand::Value(hdr_prev),
+                        body_start_bb,
+                    ) {
+                        // Compute back-edge values for loop header Phis in `loop_end_bb`.
+                        let mut back_vals: Vec<Operand> = Vec::with_capacity(orig_phis.len());
+                        for &(_, phi_ty, _, ref back) in &orig_phis {
+                            let bv = self.emit_select_chain(loop_end_bb, &end_prev, back, phi_ty);
+                            back_vals.push(bv);
+                        }
+                        // Patch `hdr_bb`'s Phis with real back-edge operands.
+                        let hdr_insts = &mut self.out.blocks[hdr_bb.0 as usize].insts;
+                        if let InstKind::Phi { incoming, .. } = &mut hdr_insts[0].kind {
+                            incoming[1].0 = end_next.clone();
+                        }
+                        if let InstKind::Phi { incoming, .. } = &mut hdr_insts[1].kind {
+                            incoming[1].0 = end_prev.clone();
+                        }
+                        for (idx, bv) in back_vals.into_iter().enumerate() {
+                            if let InstKind::Phi { incoming, .. } = &mut hdr_insts[2 + idx].kind {
+                                incoming[1].0 = bv;
+                            }
+                        }
+
+                        // Branch back to `latch_bb` iff `end_next == c`, else exit to `exit_bb`.
+                        let keep_v = self.out.alloc_value(self.i1_ty);
+                        let c_const = self.const_i32(c as u32);
+                        self.out.blocks[loop_end_bb.0 as usize].insts.push(Inst {
+                            result: Some(keep_v),
+                            kind: InstKind::ICmp {
+                                ty: self.i1_ty,
+                                pred: ICmpPred::Eq,
+                                lhs: end_next.clone(),
+                                rhs: c_const,
+                            },
+                        });
+                        self.out.blocks[loop_end_bb.0 as usize].term = Terminator::CondBr {
+                            cond: Operand::Value(keep_v),
+                            true_bb: latch_bb,
+                            false_bb: exit_bb,
+                        };
+                        self.out.blocks[latch_bb.0 as usize].term = Terminator::Br(hdr_bb);
+                        self.out.blocks[exit_bb.0 as usize].term = Terminator::Br(join_bb);
+
+                        let new_next = self.out.alloc_value(self.i32_ty);
+                        self.out.blocks[join_bb.0 as usize].insts.push(Inst {
+                            result: Some(new_next),
+                            kind: InstKind::Phi {
+                                ty: self.i32_ty,
+                                incoming: vec![
+                                    (cur_next.clone(), check_bb),
+                                    (end_next, exit_bb),
+                                ],
+                            },
+                        });
+                        let new_prev = self.out.alloc_value(self.i32_ty);
+                        self.out.blocks[join_bb.0 as usize].insts.push(Inst {
+                            result: Some(new_prev),
+                            kind: InstKind::Phi {
+                                ty: self.i32_ty,
+                                incoming: vec![
+                                    (cur_prev.clone(), check_bb),
+                                    (end_prev, exit_bb),
+                                ],
+                            },
+                        });
+
+                        let live_vs = self
+                            .live_out_loop
+                            .get(&c)
+                            .cloned()
+                            .unwrap_or_default();
+                        for v in live_vs {
+                            let v_ty = self.out.value_ty(v);
+                            let v_in_loop = self.cur_val.get(&v).copied().unwrap_or(v);
+                            let v_join = self.out.alloc_value(v_ty);
+                            self.out.blocks[join_bb.0 as usize].insts.push(Inst {
+                                result: Some(v_join),
+                                kind: InstKind::Phi {
+                                    ty: v_ty,
+                                    incoming: vec![
+                                        (Operand::Const(Constant::Poison(v_ty)), check_bb),
+                                        (Operand::Value(v_in_loop), exit_bb),
+                                    ],
+                                },
+                            });
+                            self.cur_val.insert(v, v_join);
+                        }
+
+                        cur_bb = join_bb;
+                        cur_next = Operand::Value(new_next);
+                        cur_prev = Operand::Value(new_prev);
+                    } else {
+                        // Loop body terminated unconditionally without reaching latch/exit.
+                        self.out.blocks[latch_bb.0 as usize].term = Terminator::Br(hdr_bb);
+                        self.out.blocks[exit_bb.0 as usize].term = Terminator::Unreachable;
+                        cur_bb = join_bb;
+                    }
+                }
+            }
+        }
+
+        Some((cur_bb, cur_next, cur_prev))
+    }
+}

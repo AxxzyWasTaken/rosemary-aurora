@@ -1,11 +1,27 @@
 pub mod air;
 pub mod cache;
+pub mod clang_msl;
 pub mod ir;
+pub mod llvm_psb;
 pub mod msl;
 pub mod passes;
 mod sha256;
 pub mod specialize;
 pub mod spirv;
+
+/// Specialization constant ID for dynamic `threadgroup(0)` size in `u32`
+/// elements (SpecIds 0, 1, 2 are [`WORKGROUP_SIZE_SPEC_IDS`]).
+pub const WORKGROUP_MEM_SPEC_ID: u32 = 3;
+
+/// Size in bytes of the PhysicalStorageBuffer compute push-constant block:
+/// `buffers: [u64; 4]` at `0..32`, `grid_size: [u32; 3]` at `32..44`,
+/// `flags: u32` at `44..48` (bit 0 = `exact_threads`).
+pub const PSB_PUSH_CONSTANT_BYTES: u32 = 48;
+
+/// Descriptor set index for bindless textures and static samplers in the
+/// PhysicalStorageBuffer ABI (binding 0 = runtime sampled 2D image array,
+/// binding 1 = 8 static samplers).
+pub const PSB_BINDLESS_SET: u32 = 0;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -15,6 +31,9 @@ pub use cache::{
     CACHE_VERSION, MslSource, translate_cached, translate_cached_with, translate_msl_cached,
     translate_msl_cached_with, translate_msl_cached_with_macros, translate_msl_specialized_cached,
     translate_specialized_cached,
+};
+pub use llvm_psb::{
+    PsbCompiledLibrary, PsbKernelArtifact, compile_msl_psb_library, translate_llvm_psb_kernel,
 };
 pub use msl::parse_msl;
 pub use passes::{Pass, PassPipeline};
