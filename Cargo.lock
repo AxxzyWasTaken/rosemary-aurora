@@ -3055,6 +3055,7 @@ dependencies = [
  "corevideo",
  "darwin",
  "exports",
+ "flate2",
  "forcefeedback",
  "foundation",
  "gamecontroller",
@@ -3079,6 +3080,7 @@ dependencies = [
  "sha2 0.11.3",
  "starnix",
  "static_init",
+ "tar",
  "videotoolbox",
  "webkit",
 ]
