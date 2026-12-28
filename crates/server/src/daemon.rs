@@ -219,6 +219,9 @@ fn boot(shared: &Arc<Shared>, init: &Init) -> Option<Child> {
     command
         .args(&init.args)
         .current_dir(&init.current_dir)
+        // MiniDarwin's internal `/sbin/launchd` runs on Rosemary's own shims,
+        // not a host macOS dyld_shared_cache.
+        .env_remove("ROSEMARY_MACOS_DSC")
         .stdin(Stdio::null());
     let console = init.console.as_ref().and_then(|path| {
         std::fs::OpenOptions::new()
