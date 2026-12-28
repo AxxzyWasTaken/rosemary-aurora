@@ -349,7 +349,7 @@ pub unsafe extern "C" fn PasteboardGetItemFlavorFlags(
     let Some(flavor) = (unsafe { text(flavor) }) else {
         return status::PARAM_ERR;
     };
-    if !crate::pasteboard::flavors(&board.board).contains(&flavor) {
+    if !crate::pasteboard::has_flavor(&board.board, &flavor) {
         return status::BAD_FLAVOR;
     }
     if !out.is_null() {
@@ -558,5 +558,82 @@ mod tests {
         unsafe { PasteboardCreate(std::ptr::null(), &raw mut handle) };
         let board = board_of(handle).expect("the handle just created");
         assert_eq!(board.board, crate::pasteboard::CLIPBOARD);
+    }
+
+    /// Carbon Pasteboard Manager publishes multi-flavor writes together to SDL3
+    /// and resolves host rich clipboard flavors consistently with `PasteboardGetItemFlavorFlags`.
+    #[test]
+    fn carbon_pasteboard_syncs_rich_flavors_with_host_clipboard() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() || !sdl3::video::init_video() {
+            return;
+        }
+        let mut handle: *const c_void = std::ptr::null();
+        // SAFETY: live out-parameter; null names the system clipboard.
+        unsafe {
+            assert_eq!(
+                PasteboardCreate(std::ptr::null(), &raw mut handle),
+                status::NO_ERR
+            );
+            assert_eq!(PasteboardClear(handle), status::NO_ERR);
+            let html = corefoundation::collections::new_data(b"<b>carbon</b>".to_vec());
+            let text = corefoundation::collections::new_data(b"carbon".to_vec());
+            assert_eq!(
+                PasteboardPutItemFlavor(handle, ITEM, string("public.html"), html, 0),
+                status::NO_ERR
+            );
+            assert_eq!(
+                PasteboardPutItemFlavor(handle, ITEM, string("public.utf8-plain-text"), text, 0),
+                status::NO_ERR
+            );
+            corefoundation::api::CFRelease(html);
+            corefoundation::api::CFRelease(text);
+
+            assert_eq!(
+                sdl3::clipboard::data("text/html"),
+                Some(b"<b>carbon</b>".to_vec())
+            );
+            assert_eq!(
+                sdl3::clipboard::data("text/plain;charset=utf-8"),
+                Some(b"carbon".to_vec())
+            );
+            // Anti-loop: our own multi-flavor write keeps ownership and is not a modification.
+            let flags = PasteboardSynchronize(handle);
+            assert_eq!(flags & sync_flags::MODIFIED, 0);
+            assert_ne!(flags & sync_flags::CLIENT_IS_OWNER, 0);
+
+            // Legacy alias flag lookup agrees with data lookup.
+            let mut flavor_flags = 99u32;
+            assert_eq!(
+                PasteboardGetItemFlavorFlags(
+                    handle,
+                    ITEM,
+                    string("NSHTMLPboardType"),
+                    &raw mut flavor_flags
+                ),
+                status::NO_ERR
+            );
+            assert_eq!(flavor_flags, 0);
+            let mut out: CFTypeRef = std::ptr::null();
+            assert_eq!(
+                PasteboardCopyItemFlavorData(
+                    handle,
+                    ITEM,
+                    string("NSHTMLPboardType"),
+                    &raw mut out
+                ),
+                status::NO_ERR
+            );
+            assert_eq!(
+                corefoundation::collections::data(out)
+                    .expect("html data")
+                    .as_slice(),
+                b"<b>carbon</b>"
+            );
+            corefoundation::api::CFRelease(out);
+        }
     }
 }
