@@ -13,6 +13,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod bytes;
+pub mod dsc;
 pub mod error;
 pub mod exports;
 pub mod extensions;
