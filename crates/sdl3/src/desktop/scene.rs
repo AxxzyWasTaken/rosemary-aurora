@@ -95,6 +95,10 @@ pub(crate) struct Scene {
     /// The window a press went to, which keeps the pointer until the release.
     capture: Option<WindowId>,
     session: Option<Session>,
+    /// Whether a host drag-and-drop batch (`DropBegin`..`DropComplete`) is open.
+    drop_active: bool,
+    /// The guest window currently entered by a host drag-and-drop batch.
+    drop_window: Option<WindowId>,
     events: VecDeque<Event>,
     /// What changed on the screen since [`Scene::take_damage`].
     damage: Option<Rect>,
@@ -162,6 +166,8 @@ impl Scene {
             over: None,
             capture: None,
             session: None,
+            drop_active: false,
+            drop_window: None,
             events: VecDeque::new(),
             damage: None,
         }
@@ -584,6 +590,9 @@ impl Scene {
         if gone(self, self.capture) {
             self.capture = None;
         }
+        if gone(self, self.drop_window) {
+            self.drop_window = None;
+        }
         if self
             .session
             .as_ref()
@@ -824,6 +833,95 @@ impl Scene {
         if self.buttons == 0 {
             self.capture = None;
             self.settle_pointer();
+        }
+    }
+
+    /// A point in desktop coordinates as `id` sees it.
+    fn local_point(&self, id: WindowId, x: f32, y: f32) -> (f32, f32) {
+        let origin = self.frame(id).map_or((0, 0), |frame| (frame.x, frame.y));
+        (x - origin.0 as f32, y - origin.1 as f32)
+    }
+
+    /// Move an active host drop batch onto `target`, closing any previous
+    /// window's batch with an empty `DropComplete` and opening `target`'s.
+    fn switch_drop_target(&mut self, target: Option<WindowId>) {
+        if target == self.drop_window {
+            return;
+        }
+        if let Some(old) = self.drop_window.take() {
+            self.events.push_back(Event::DropComplete {
+                window: old,
+                x: 0.0,
+                y: 0.0,
+            });
+        }
+        if let Some(new) = target {
+            self.events.push_back(Event::DropBegin { window: new });
+            self.drop_window = Some(new);
+        }
+    }
+
+    pub(crate) fn drop_begin(&mut self) {
+        self.switch_drop_target(None);
+        self.drop_active = true;
+    }
+
+    pub(crate) fn drop_position(&mut self, x: f32, y: f32) {
+        let target = self.target_at(x, y);
+        if self.drop_active {
+            self.switch_drop_target(target);
+        }
+        if let Some(window) = target {
+            let (lx, ly) = self.local_point(window, x, y);
+            self.events.push_back(Event::DropPosition {
+                window,
+                x: lx,
+                y: ly,
+            });
+        }
+    }
+
+    pub(crate) fn drop_file(&mut self, path: String, x: f32, y: f32) {
+        let target = self.target_at(x, y).or(self.drop_window);
+        if self.drop_active {
+            self.switch_drop_target(target);
+        }
+        if let Some(window) = target {
+            let (lx, ly) = self.local_point(window, x, y);
+            self.events.push_back(Event::DropFile {
+                window,
+                path,
+                x: lx,
+                y: ly,
+            });
+        }
+    }
+
+    pub(crate) fn drop_text(&mut self, text: String, x: f32, y: f32) {
+        let target = self.target_at(x, y).or(self.drop_window);
+        if self.drop_active {
+            self.switch_drop_target(target);
+        }
+        if let Some(window) = target {
+            let (lx, ly) = self.local_point(window, x, y);
+            self.events.push_back(Event::DropText {
+                window,
+                text,
+                x: lx,
+                y: ly,
+            });
+        }
+    }
+
+    pub(crate) fn drop_complete(&mut self, x: f32, y: f32) {
+        self.drop_active = false;
+        if let Some(window) = self.drop_window.take() {
+            let (lx, ly) = self.local_point(window, x, y);
+            self.events.push_back(Event::DropComplete {
+                window,
+                x: lx,
+                y: ly,
+            });
         }
     }
 
@@ -1187,5 +1285,64 @@ mod tests {
             })
         );
         assert_eq!(scene.take_damage(), None);
+    }
+
+    #[test]
+    fn drops_translate_to_window_coordinates_and_switch_targets() {
+        let mut scene = scene();
+        add(&mut scene, 1, (100, 50));
+        add(&mut scene, 2, (400, 100));
+        events(&mut scene);
+
+        scene.drop_begin();
+        scene.drop_position(125.0, 70.0);
+        scene.drop_position(430.0, 140.0);
+        scene.drop_file("/tmp/a.txt".into(), 430.0, 140.0);
+        scene.drop_complete(430.0, 140.0);
+        assert_eq!(
+            events(&mut scene),
+            [
+                Event::DropBegin { window: 1 },
+                Event::DropPosition {
+                    window: 1,
+                    x: 25.0,
+                    y: 20.0,
+                },
+                Event::DropComplete {
+                    window: 1,
+                    x: 0.0,
+                    y: 0.0,
+                },
+                Event::DropBegin { window: 2 },
+                Event::DropPosition {
+                    window: 2,
+                    x: 30.0,
+                    y: 40.0,
+                },
+                Event::DropFile {
+                    window: 2,
+                    path: "/tmp/a.txt".into(),
+                    x: 30.0,
+                    y: 40.0,
+                },
+                Event::DropComplete {
+                    window: 2,
+                    x: 30.0,
+                    y: 40.0,
+                },
+            ]
+        );
+
+        // Standalone drop without DropBegin still translates coordinates.
+        scene.drop_text("hello".into(), 110.0, 65.0);
+        assert_eq!(
+            events(&mut scene),
+            [Event::DropText {
+                window: 1,
+                text: "hello".into(),
+                x: 10.0,
+                y: 15.0,
+            }]
+        );
     }
 }

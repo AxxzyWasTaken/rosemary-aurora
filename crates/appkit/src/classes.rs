@@ -187,6 +187,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
         None,
         crate::pasteboard::ITEM_INSTANCE_SIZE,
     ),
+    ("_NSDraggingInfo", None, crate::dragging::INFO_INSTANCE_SIZE),
     ("NSWorkspace", None, 0),
     ("NSRunningApplication", None, 0),
     ("NSWorkspaceOpenConfiguration", None, 0),

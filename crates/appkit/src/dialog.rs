@@ -394,6 +394,11 @@ impl Dialog {
             | Event::MouseButton { window, .. }
             | Event::MouseWheel { window, .. }
             | Event::Pinch { window, .. }
+            | Event::DropBegin { window }
+            | Event::DropPosition { window, .. }
+            | Event::DropFile { window, .. }
+            | Event::DropText { window, .. }
+            | Event::DropComplete { window, .. }
             | Event::WindowFocus { window, .. }
             | Event::WindowState { window }
             | Event::WindowHitTest { window }
@@ -660,7 +665,12 @@ fn modal_loop(dialog: &mut Dialog) -> (usize, bool) {
             | Event::MouseMotion { .. }
             | Event::MouseButton { .. }
             | Event::MouseWheel { .. }
-            | Event::Pinch { .. } => {}
+            | Event::Pinch { .. }
+            | Event::DropBegin { .. }
+            | Event::DropPosition { .. }
+            | Event::DropFile { .. }
+            | Event::DropText { .. }
+            | Event::DropComplete { .. } => {}
             Event::WindowClosed { .. } | Event::WindowHitTest { .. } => {}
             other => crate::event::deliver_past_modal(other),
         }

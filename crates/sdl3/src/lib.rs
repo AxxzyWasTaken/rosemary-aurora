@@ -1986,6 +1986,11 @@ pub mod video {
         pub const PINCH_BEGIN: u32 = 0x710;
         pub const PINCH_UPDATE: u32 = 0x711;
         pub const PINCH_END: u32 = 0x712;
+        pub const DROP_FILE: u32 = 0x1000;
+        pub const DROP_TEXT: u32 = 0x1001;
+        pub const DROP_BEGIN: u32 = 0x1002;
+        pub const DROP_COMPLETE: u32 = 0x1003;
+        pub const DROP_POSITION: u32 = 0x1004;
     }
 
     /// `SDL_WindowEvent`, whose head every other event shares.
@@ -2094,6 +2099,19 @@ pub mod video {
         length: i32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DropEvent {
+        kind: u32,
+        reserved: u32,
+        timestamp: u64,
+        window: u32,
+        x: f32,
+        y: f32,
+        source: *const c_char,
+        data: *const c_char,
+    }
+
     // The offsets these structures put their fields at, checked against the
     // ones SDL's own headers compute. A member read at the wrong offset is a
     // coordinate or a keycode that is merely *wrong*, which is the failure this
@@ -2115,6 +2133,12 @@ pub mod video {
         assert!(std::mem::offset_of!(PinchFingerEvent, scale) == 0x10);
         assert!(std::mem::offset_of!(PinchFingerEvent, window) == 0x14);
         assert!(size_of::<PinchFingerEvent>() == 0x18);
+        assert!(std::mem::offset_of!(DropEvent, window) == 0x10);
+        assert!(std::mem::offset_of!(DropEvent, x) == 0x14);
+        assert!(std::mem::offset_of!(DropEvent, y) == 0x18);
+        assert!(std::mem::offset_of!(DropEvent, source) == 0x20);
+        assert!(std::mem::offset_of!(DropEvent, data) == 0x28);
+        assert!(size_of::<DropEvent>() == 0x30);
     };
 
     /// `SDL_MOUSEWHEEL_FLIPPED`: host natural scrolling inverted the deltas.
@@ -2240,6 +2264,31 @@ pub mod video {
             /// Incremental factor: greater than one zooms in. Unused at the boundaries.
             scale: f32,
             phase: PinchPhase,
+        },
+        DropBegin {
+            window: u32,
+        },
+        DropPosition {
+            window: u32,
+            x: f32,
+            y: f32,
+        },
+        DropFile {
+            window: u32,
+            path: String,
+            x: f32,
+            y: f32,
+        },
+        DropText {
+            window: u32,
+            text: String,
+            x: f32,
+            y: f32,
+        },
+        DropComplete {
+            window: u32,
+            x: f32,
+            y: f32,
         },
         /// One SDL delivers that nothing here acts on, kept so a caller can see
         /// that the queue moved.
@@ -2722,6 +2771,60 @@ pub mod video {
                         phase,
                     }
                 }
+                event_type::DROP_BEGIN => {
+                    let e: DropEvent = decode(&raw);
+                    Event::DropBegin { window: e.window }
+                }
+                event_type::DROP_POSITION => {
+                    let e: DropEvent = decode(&raw);
+                    let (x, y) = crate::video::host_to_guest_point_f32(e.window, e.x, e.y);
+                    Event::DropPosition {
+                        window: e.window,
+                        x,
+                        y,
+                    }
+                }
+                event_type::DROP_FILE => {
+                    let e: DropEvent = decode(&raw);
+                    let (x, y) = crate::video::host_to_guest_point_f32(e.window, e.x, e.y);
+                    let path = match e.data.is_null() {
+                        true => String::new(),
+                        // SAFETY: SDL owns the string until the next poll, which
+                        // is after this copy.
+                        false => CStr::from_ptr(e.data).to_string_lossy().into_owned(),
+                    };
+                    Event::DropFile {
+                        window: e.window,
+                        path,
+                        x,
+                        y,
+                    }
+                }
+                event_type::DROP_TEXT => {
+                    let e: DropEvent = decode(&raw);
+                    let (x, y) = crate::video::host_to_guest_point_f32(e.window, e.x, e.y);
+                    let text = match e.data.is_null() {
+                        true => String::new(),
+                        // SAFETY: SDL owns the string until the next poll, which
+                        // is after this copy.
+                        false => CStr::from_ptr(e.data).to_string_lossy().into_owned(),
+                    };
+                    Event::DropText {
+                        window: e.window,
+                        text,
+                        x,
+                        y,
+                    }
+                }
+                event_type::DROP_COMPLETE => {
+                    let e: DropEvent = decode(&raw);
+                    let (x, y) = crate::video::host_to_guest_point_f32(e.window, e.x, e.y);
+                    Event::DropComplete {
+                        window: e.window,
+                        x,
+                        y,
+                    }
+                }
                 other => Event::Other(other),
             }
         }
@@ -2873,6 +2976,118 @@ pub mod video {
                 }
             );
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn drop_events_decode_window_coordinates_and_payloads() {
+        if !crate::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        assert!(init_video());
+
+        let build = |tag: u32, window: u32, x: f32, y: f32, data: *const c_char| {
+            let mut raw = super::Event::default();
+            let event = DropEvent {
+                kind: tag,
+                reserved: 0,
+                timestamp: 0,
+                window,
+                x,
+                y,
+                source: std::ptr::null(),
+                data,
+            };
+            // SAFETY: `DropEvent` is `#[repr(C)]` and smaller than `raw.bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const event).cast::<u8>(),
+                    raw.bytes.as_mut_ptr(),
+                    size_of::<DropEvent>(),
+                );
+            }
+            raw
+        };
+
+        assert_eq!(
+            translate(&build(
+                event_type::DROP_BEGIN,
+                9,
+                0.0,
+                0.0,
+                std::ptr::null()
+            )),
+            Event::DropBegin { window: 9 }
+        );
+        assert_eq!(
+            translate(&build(
+                event_type::DROP_POSITION,
+                9,
+                12.5,
+                34.25,
+                std::ptr::null(),
+            )),
+            Event::DropPosition {
+                window: 9,
+                x: 12.5,
+                y: 34.25,
+            }
+        );
+
+        let path = c"/tmp/hello world.txt";
+        assert_eq!(
+            translate(&build(event_type::DROP_FILE, 9, 12.5, 34.25, path.as_ptr())),
+            Event::DropFile {
+                window: 9,
+                path: "/tmp/hello world.txt".into(),
+                x: 12.5,
+                y: 34.25,
+            }
+        );
+        assert_eq!(
+            translate(&build(event_type::DROP_FILE, 9, 0.0, 0.0, std::ptr::null())),
+            Event::DropFile {
+                window: 9,
+                path: String::new(),
+                x: 0.0,
+                y: 0.0,
+            }
+        );
+
+        let text = c"dropped text \xc3\xa9";
+        assert_eq!(
+            translate(&build(event_type::DROP_TEXT, 9, 5.0, 6.0, text.as_ptr())),
+            Event::DropText {
+                window: 9,
+                text: "dropped text \u{e9}".into(),
+                x: 5.0,
+                y: 6.0,
+            }
+        );
+        assert_eq!(
+            translate(&build(event_type::DROP_TEXT, 9, 0.0, 0.0, std::ptr::null())),
+            Event::DropText {
+                window: 9,
+                text: String::new(),
+                x: 0.0,
+                y: 0.0,
+            }
+        );
+
+        assert_eq!(
+            translate(&build(
+                event_type::DROP_COMPLETE,
+                9,
+                12.5,
+                34.25,
+                std::ptr::null(),
+            )),
+            Event::DropComplete {
+                window: 9,
+                x: 12.5,
+                y: 34.25,
+            }
+        );
     }
 
     #[cfg(test)]

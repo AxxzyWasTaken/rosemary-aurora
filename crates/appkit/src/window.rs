@@ -3015,6 +3015,7 @@ unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
 pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
     crate::event::forget_announced(receiver);
     crate::sheet::forget(receiver);
+    crate::dragging::forget(receiver);
     children()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4966,10 +4967,9 @@ pub(crate) fn install() {
         "setAnimationBehavior:" => ignored_integer, c"v24@0:8q16";
         "setHasShadow:" => ignored_flag, c"v20@0:8c16";
         "setOneShot:" => ignored_flag, c"v20@0:8c16";
-        // Drag-and-drop from the host is not delivered; accepting the registration
-        // keeps SDL's window setup from failing on it.
-        "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
-        "unregisterDraggedTypes" => ignored, c"v16@0:8";
+        "registerForDraggedTypes:" => crate::dragging::register_for_dragged_types, c"v24@0:8@16";
+        "unregisterDraggedTypes" => crate::dragging::unregister_dragged_types, c"v16@0:8";
+        "registeredDraggedTypes" => crate::dragging::registered_dragged_types, c"@16@0:8";
         // The window is always presented in the host's colour space; SDL 1.2 sets sRGB.
         "setColorSpace:" => ignored_object, c"v24@0:8@16";
         // No shadow is drawn, so there is none to recompute.

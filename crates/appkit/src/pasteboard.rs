@@ -12,7 +12,14 @@ use crate::define::{class_methods, methods};
 /// `NSGeneralPboard`'s value, so `+generalPasteboard` and
 /// `+pasteboardWithName:NSGeneralPboard` are one board, as on a Mac.
 const GENERAL: &str = "Apple CFPasteboard general";
+/// `NSDragPboard` / `NSPasteboardNameDrag`'s value.
+pub(crate) const DRAG: &str = "Apple CFPasteboard drag";
 const STRING: &str = "public.utf8-plain-text";
+const LEGACY_STRING: &str = "NSStringPboardType";
+const FILE_URL: &str = "public.file-url";
+const URL_TYPE: &str = "public.url";
+const FILENAMES: &str = "NSFilenamesPboardType";
+const FILE_URLS_ONLY_KEY: &str = "NSPasteboardURLReadingFileURLsOnlyKey";
 
 #[derive(Default)]
 struct Entry {
@@ -243,6 +250,52 @@ pub(crate) fn change_count_of(name: &[u8]) -> isize {
         sync_system_text(board);
     }
     board.change_count
+}
+
+/// One item written to the drag pasteboard by [`set_items`].
+pub(crate) struct DragItem {
+    pub flavors: Vec<(&'static str, Vec<u8>)>,
+    pub property_lists: Vec<(&'static str, Id)>,
+}
+
+/// The shared drag pasteboard (`NSDragPboard`).
+pub(crate) fn drag_pasteboard() -> Id {
+    named(DRAG.as_bytes())
+}
+
+/// Replace `receiver`'s contents atomically with `items`, bumping the change
+/// count so stale `NSPasteboardItem` handles stop answering.
+pub(crate) fn set_items(receiver: Id, items: Vec<DragItem>) {
+    let mut converted: Vec<Vec<Entry>> = items
+        .into_iter()
+        .map(|item| {
+            let mut entries = Vec::with_capacity(item.flavors.len() + item.property_lists.len());
+            for (ty, data) in item.flavors {
+                entries.push(Entry {
+                    ty: ty.as_bytes().to_vec(),
+                    data: Some(data),
+                    property_list: 0,
+                });
+            }
+            for (ty, plist) in item.property_lists {
+                entries.push(Entry {
+                    ty: ty.as_bytes().to_vec(),
+                    data: None,
+                    property_list: objc::arc::retain(plist) as usize,
+                });
+            }
+            entries
+        })
+        .collect();
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(board) = board_mut(&mut all, receiver) else {
+        return;
+    };
+    clear(board);
+    if !converted.is_empty() {
+        board.entries = converted.remove(0);
+        board.more_items = converted;
+    }
 }
 
 fn named(name: &[u8]) -> Id {
@@ -571,17 +624,28 @@ fn is_string(object: Id) -> bool {
         .is_some_and(|class| class.chain().any(|ancestor| std::ptr::eq(ancestor, string)))
 }
 
-fn asks_for_strings(classes: Id) -> bool {
-    let Some(string) = objc::class::lookup(c"NSString") else {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadableClass {
+    String,
+    Url,
+}
+
+fn requested_classes(classes: Id) -> Vec<ReadableClass> {
+    let string_ptr = objc::class::lookup(c"NSString").map(|c| objc::class::ptr(c) as usize);
+    let url_ptr = objc::class::lookup(c"NSURL").map(|c| objc::class::ptr(c) as usize);
+    let Some(array) = (unsafe { collections::array(classes as CFTypeRef) }) else {
+        return Vec::new();
     };
-    // SAFETY: an array of class objects, or an object that is not an array.
-    unsafe { collections::array(classes as CFTypeRef) }.is_some_and(|classes| {
-        classes
-            .values
-            .iter()
-            .any(|class| (*class as usize) == (objc::class::ptr(string) as usize))
-    })
+    let mut out = Vec::new();
+    for value in &array.values {
+        let ptr = *value as usize;
+        if string_ptr == Some(ptr) && !out.contains(&ReadableClass::String) {
+            out.push(ReadableClass::String);
+        } else if url_ptr == Some(ptr) && !out.contains(&ReadableClass::Url) {
+            out.push(ReadableClass::Url);
+        }
+    }
+    out
 }
 
 /// One `-writeObjects:` argument as the item it becomes on the board.
@@ -656,6 +720,71 @@ unsafe extern "C" fn write_objects(receiver: Id, _sel: Sel, objects: Id) -> u8 {
     1
 }
 
+fn file_urls_only(options: Id) -> bool {
+    // SAFETY: nil or an NSDictionary supplied by the guest.
+    let Some(dict) = (unsafe { collections::dictionary(options as CFTypeRef) }) else {
+        return false;
+    };
+    for &(key, value) in dict.entries() {
+        // SAFETY: keys and values are CF/ObjC objects.
+        let key_bytes = unsafe { foundation::string::bytes(key as Id) };
+        if key_bytes == FILE_URLS_ONLY_KEY.as_bytes() {
+            return unsafe { collections::number(value) }.is_some_and(|n| n.as_i64() != 0);
+        }
+    }
+    false
+}
+
+/// Extract URL strings for each pasteboard item, falling back to
+/// `NSFilenamesPboardType` when no explicit `public.file-url` / `public.url`
+/// entries exist.
+fn item_url_strings(board: &Board, only_file_urls: bool) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for entries in std::iter::once(&board.entries).chain(&board.more_items) {
+        if let Some(bytes) = entries
+            .iter()
+            .find(|e| e.ty == FILE_URL.as_bytes())
+            .and_then(|e| e.data.as_ref())
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            out.push((text.to_owned(), true));
+        } else if !only_file_urls
+            && let Some(bytes) = entries
+                .iter()
+                .find(|e| e.ty == URL_TYPE.as_bytes())
+                .and_then(|e| e.data.as_ref())
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            out.push((text.to_owned(), false));
+        }
+    }
+    if out.is_empty()
+        && let Some(plist) = board
+            .entries
+            .iter()
+            .find(|e| e.ty == FILENAMES.as_bytes())
+            .map(|e| e.property_list as CFTypeRef)
+        && let Some(array) = (unsafe { collections::array(plist) })
+    {
+        for value in &array.values {
+            let bytes = unsafe { foundation::string::bytes(*value as Id) };
+            if let Ok(path) = std::str::from_utf8(&bytes)
+                && !path.is_empty()
+            {
+                let url = corefoundation::url::new_file_url(path, false);
+                if let Some(contents) = unsafe { corefoundation::url::as_url(url) } {
+                    let url_bytes = unsafe { foundation::string::bytes(contents.string() as Id) };
+                    if let Ok(text) = std::str::from_utf8(&url_bytes) {
+                        out.push((text.to_owned(), true));
+                    }
+                }
+                objc::arc::release(url as Id);
+            }
+        }
+    }
+    out
+}
+
 /// The plain text of every item that has some, in item order.
 fn item_strings(board: &Board) -> Vec<Vec<u8>> {
     std::iter::once(&board.entries)
@@ -663,39 +792,124 @@ fn item_strings(board: &Board) -> Vec<Vec<u8>> {
         .filter_map(|entries| {
             entries
                 .iter()
-                .find(|entry| entry.ty == STRING.as_bytes())
+                .find(|entry| entry.ty == STRING.as_bytes() || entry.ty == LEGACY_STRING.as_bytes())
                 .and_then(|entry| entry.data.clone())
         })
         .collect()
 }
 
-unsafe extern "C" fn can_read_objects(receiver: Id, _sel: Sel, classes: Id, _options: Id) -> u8 {
-    if !asks_for_strings(classes) {
-        return 0;
+fn read_items_for_classes(
+    board: &Board,
+    classes: &[ReadableClass],
+    only_file_urls: bool,
+) -> Vec<CFTypeRef> {
+    let mut result = Vec::new();
+    let urls = if classes.contains(&ReadableClass::Url) {
+        item_url_strings(board, only_file_urls)
+    } else {
+        Vec::new()
+    };
+    let strings_list = if classes.contains(&ReadableClass::String) {
+        item_strings(board)
+    } else {
+        Vec::new()
+    };
+    for kind in classes {
+        match kind {
+            ReadableClass::Url if !urls.is_empty() => {
+                for (url_str, _) in &urls {
+                    result.push(corefoundation::url::new(url_str));
+                }
+                return result;
+            }
+            ReadableClass::String if !strings_list.is_empty() => {
+                for text in &strings_list {
+                    result.push(corefoundation::string::from_bytes(text, false));
+                }
+                return result;
+            }
+            _ => {}
+        }
     }
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    if is_general(&all, receiver)
-        && let Some(board) = board_mut(&mut all, receiver)
-    {
-        sync_system_text(board);
-    }
-    board_mut(&mut all, receiver).is_some_and(|board| !item_strings(board).is_empty()) as u8
+    result
 }
 
-unsafe extern "C" fn read_objects(receiver: Id, _sel: Sel, classes: Id, _options: Id) -> Id {
-    if !asks_for_strings(classes) {
-        return std::ptr::null_mut();
+unsafe extern "C" fn can_read_objects(receiver: Id, _sel: Sel, classes: Id, options: Id) -> u8 {
+    let wanted = requested_classes(classes);
+    if wanted.is_empty() {
+        return 0;
     }
+    let only_file_urls = file_urls_only(options);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
     {
         sync_system_text(board);
     }
-    let Some(values) = board_mut(&mut all, receiver).map(|board| item_strings(board)) else {
+    board_mut(&mut all, receiver).is_some_and(|board| {
+        let has_urls = wanted.contains(&ReadableClass::Url)
+            && !item_url_strings(board, only_file_urls).is_empty();
+        let has_strings =
+            wanted.contains(&ReadableClass::String) && !item_strings(board).is_empty();
+        has_urls || has_strings
+    }) as u8
+}
+
+unsafe extern "C" fn read_objects(receiver: Id, _sel: Sel, classes: Id, options: Id) -> Id {
+    let wanted = requested_classes(classes);
+    if wanted.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let only_file_urls = file_urls_only(options);
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    if is_general(&all, receiver)
+        && let Some(board) = board_mut(&mut all, receiver)
+    {
+        sync_system_text(board);
+    }
+    let Some(values) = board_mut(&mut all, receiver)
+        .map(|board| read_items_for_classes(board, &wanted, only_file_urls))
+    else {
         return std::ptr::null_mut();
     };
-    strings(values)
+    drop(all);
+    let array = collections::new_array(&values, Policy::from_type_callbacks(), false);
+    for value in values {
+        objc::arc::release(value as Id);
+    }
+    // SAFETY: a newly created CFArray owned by this function.
+    unsafe { api::CFAutorelease(array) as Id }
+}
+
+/// `+[NSURL URLFromPasteboard:]` (AppKit category on `NSURL`).
+unsafe extern "C" fn url_from_pasteboard(_class: Id, _sel: Sel, board: Id) -> Id {
+    if board.is_null() {
+        return std::ptr::null_mut();
+    }
+    let url_str = {
+        let all = boards().lock().unwrap_or_else(|e| e.into_inner());
+        all.boards
+            .iter()
+            .find_map(|(_, b)| ((b.object as Id) == board).then_some(b))
+            .and_then(|b| item_url_strings(b, false).into_iter().next())
+            .map(|(s, _)| s)
+    };
+    let Some(url_str) = url_str else {
+        return std::ptr::null_mut();
+    };
+    let url = corefoundation::url::new(&url_str);
+    // SAFETY: a newly created CFURL owned by this function.
+    unsafe { api::CFAutorelease(url) as Id }
+}
+
+/// `+[NSURL readableTypesForPasteboard:]` (AppKit `NSPasteboardReading`).
+unsafe extern "C" fn url_readable_types(_class: Id, _sel: Sel, _board: Id) -> Id {
+    strings([FILE_URL.as_bytes().to_vec(), URL_TYPE.as_bytes().to_vec()])
+}
+
+/// `+[NSString readableTypesForPasteboard:]` (AppKit `NSPasteboardReading`).
+unsafe extern "C" fn string_readable_types(_class: Id, _sel: Sel, _board: Id) -> Id {
+    strings([STRING.as_bytes().to_vec()])
 }
 
 /// An `NSPasteboardItem`.
@@ -987,6 +1201,17 @@ pub(crate) fn install() {
         "setString:forType:" => item_set_string, c"c32@0:8@16@24";
         "setPropertyList:forType:" => item_set_property_list, c"c32@0:8@16@24";
     });
+    if let Some(url_class) = objc::class::lookup(c"NSURL") {
+        class_methods!(url_class, {
+            "URLFromPasteboard:" => url_from_pasteboard, c"@24@0:8@16";
+            "readableTypesForPasteboard:" => url_readable_types, c"@24@0:8@16";
+        });
+    }
+    if let Some(string_class) = objc::class::lookup(c"NSString") {
+        class_methods!(string_class, {
+            "readableTypesForPasteboard:" => string_readable_types, c"@24@0:8@16";
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1246,5 +1471,147 @@ mod tests {
             unsafe { write_objects(board, objc::sel::get("writeObjects:"), objects) },
             0
         );
+    }
+
+    #[test]
+    fn drag_pasteboard_reads_file_urls_and_respects_file_urls_only_option() {
+        crate::bootstrap();
+        let board = drag_pasteboard();
+        let url_class = objc::class::ptr(objc::class::lookup(c"NSURL").expect("NSURL"));
+        let classes = collections::new_array(
+            &[url_class as CFTypeRef],
+            Policy::from_type_callbacks(),
+            false,
+        ) as Id;
+
+        let path1 = corefoundation::string::from_bytes(b"/tmp/one.txt", false);
+        let path2 = corefoundation::string::from_bytes(b"/tmp/two space.txt", false);
+        let filenames =
+            collections::new_array(&[path1, path2], Policy::from_type_callbacks(), false) as Id;
+        objc::arc::release(path1 as Id);
+        objc::arc::release(path2 as Id);
+
+        set_items(
+            board,
+            vec![
+                DragItem {
+                    flavors: vec![(FILE_URL, b"file:///tmp/one.txt".to_vec())],
+                    property_lists: vec![(FILENAMES, filenames)],
+                },
+                DragItem {
+                    flavors: vec![(FILE_URL, b"file:///tmp/two%20space.txt".to_vec())],
+                    property_lists: Vec::new(),
+                },
+            ],
+        );
+
+        assert_eq!(
+            unsafe {
+                can_read_objects(
+                    board,
+                    objc::sel::get("canReadObjectForClasses:options:"),
+                    classes,
+                    std::ptr::null_mut(),
+                )
+            },
+            1
+        );
+        let read = unsafe {
+            read_objects(
+                board,
+                objc::sel::get("readObjectsForClasses:options:"),
+                classes,
+                std::ptr::null_mut(),
+            )
+        };
+        let array = unsafe { collections::array(read as CFTypeRef) }.expect("array");
+        assert_eq!(array.values.len(), 2);
+        let strings: Vec<String> = array
+            .values
+            .iter()
+            .map(|url| {
+                let contents = unsafe { corefoundation::url::as_url(*url) }.expect("NSURL");
+                String::from_utf8(unsafe { foundation::string::bytes(contents.string() as Id) })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            strings,
+            ["file:///tmp/one.txt", "file:///tmp/two%20space.txt"]
+        );
+
+        // `+[NSURL URLFromPasteboard:]` returns the first URL on the board.
+        let first = unsafe {
+            url_from_pasteboard(url_class as Id, objc::sel::get("URLFromPasteboard:"), board)
+        };
+        let first_url = unsafe { corefoundation::url::as_url(first as CFTypeRef) }.expect("NSURL");
+        assert_eq!(
+            unsafe { foundation::string::bytes(first_url.string() as Id) },
+            b"file:///tmp/one.txt"
+        );
+
+        // Non-file URLs are filtered out when `NSPasteboardURLReadingFileURLsOnlyKey` is true.
+        set_items(
+            board,
+            vec![DragItem {
+                flavors: vec![(URL_TYPE, b"https://example.com/page".to_vec())],
+                property_lists: Vec::new(),
+            }],
+        );
+        let key = corefoundation::string::from_bytes(FILE_URLS_ONLY_KEY.as_bytes(), false);
+        let yes = collections::boolean(true);
+        let options = collections::new_dictionary(
+            &[(key, yes)],
+            Policy::from_type_callbacks(),
+            Policy::from_type_callbacks(),
+            false,
+        ) as Id;
+        assert_eq!(
+            unsafe {
+                can_read_objects(
+                    board,
+                    objc::sel::get("canReadObjectForClasses:options:"),
+                    classes,
+                    std::ptr::null_mut(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                can_read_objects(
+                    board,
+                    objc::sel::get("canReadObjectForClasses:options:"),
+                    classes,
+                    options,
+                )
+            },
+            0
+        );
+
+        // Legacy `NSFilenamesPboardType` alone still satisfies `NSURL` reads.
+        set_items(
+            board,
+            vec![DragItem {
+                flavors: Vec::new(),
+                property_lists: vec![(FILENAMES, filenames)],
+            }],
+        );
+        let fallback = unsafe {
+            read_objects(
+                board,
+                objc::sel::get("readObjectsForClasses:options:"),
+                classes,
+                options,
+            )
+        };
+        let fallback = unsafe { collections::array(fallback as CFTypeRef) }.expect("array");
+        assert_eq!(fallback.values.len(), 2);
+
+        objc::arc::release(options);
+        objc::arc::release(key as Id);
+        objc::arc::release(yes as Id);
+        objc::arc::release(filenames);
+        objc::arc::release(classes);
     }
 }

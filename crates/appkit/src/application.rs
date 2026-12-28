@@ -367,11 +367,24 @@ fn launch_files() -> Vec<String> {
 ///
 /// `receiver` is an application and `delegate` is null or live.
 unsafe fn open_launch_files(receiver: Id, delegate: Id) -> bool {
-    if delegate.is_null() {
-        return false;
-    }
     let files = launch_files();
-    if files.is_empty() {
+    unsafe { open_files_on(receiver, delegate, &files) }
+}
+
+/// `-[delegate application:openFiles:]`, or `-application:openFile:` for each,
+/// on the shared application's delegate.
+///
+/// # Safety
+///
+/// The shared application and its delegate are null or live.
+pub(crate) unsafe fn open_files(files: &[String]) -> bool {
+    let app = shared();
+    let delegate = shared_delegate();
+    unsafe { open_files_on(app, delegate, files) }
+}
+
+unsafe fn open_files_on(receiver: Id, delegate: Id, files: &[String]) -> bool {
+    if receiver.is_null() || delegate.is_null() || files.is_empty() {
         return false;
     }
     // SAFETY: a live delegate.
