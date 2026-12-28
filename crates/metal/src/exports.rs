@@ -146,6 +146,8 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         "MTLLinkedFunctions",
         "MTLCaptureManager",
         "MTLCaptureDescriptor",
+        "MTLCounterSampleBufferDescriptor",
+        "MTLIndirectCommandBufferDescriptor",
     ]
     .into_iter()
     .filter_map(|name| {

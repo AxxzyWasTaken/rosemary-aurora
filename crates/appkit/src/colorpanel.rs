@@ -738,6 +738,30 @@ pub(crate) fn install() {
         "mouseUp:" => picker_mouse_up, c"v24@0:8@16";
         "acceptsFirstMouse:" => yes_for_event, c"c24@0:8@16";
     });
+    let sampler = class(c"NSColorSampler");
+    methods!(sampler, {
+        "showSamplerWithSelectionHandler:" => show_sampler_with_selection_handler, c"v24@0:8@?16";
+    });
+}
+
+/// `-[NSColorSampler showSamplerWithSelectionHandler:]`: interactive desktop
+/// eyedropper sampling is unavailable on this host, so invoke the completion
+/// block with `nil` (cancelled) so callers waiting on it do not deadlock.
+unsafe extern "C" fn show_sampler_with_selection_handler(
+    _receiver: Id,
+    _sel: Sel,
+    handler: Id,
+) {
+    if handler.is_null() {
+        return;
+    }
+    let copied = objc::block::copy(handler);
+    // SAFETY: a guest completion block `void (^)(NSColor *)`.
+    if let Some(invoke) = unsafe { objc::block::invoke(copied) } {
+        let f: unsafe extern "C" fn(Id, Id) = unsafe { std::mem::transmute(invoke) };
+        unsafe { f(copied, std::ptr::null_mut()) };
+    }
+    objc::block::release(copied);
 }
 
 #[cfg(test)]

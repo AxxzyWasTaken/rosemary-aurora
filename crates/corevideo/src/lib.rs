@@ -517,6 +517,13 @@ exports::exports! {
         "CVPixelBufferGetExtendedPixels" => pixel_buffer::CVPixelBufferGetExtendedPixels,
         "CVImageBufferGetEncodedSize" => pixel_buffer::CVImageBufferGetEncodedSize,
         "CVImageBufferGetDisplaySize" => pixel_buffer::CVImageBufferGetDisplaySize,
+        "CVImageBufferCreateColorSpaceFromAttachments" => CVImageBufferCreateColorSpaceFromAttachments,
+        "CVColorPrimariesGetStringForIntegerCodePoint" => CVColorPrimariesGetStringForIntegerCodePoint,
+        "CVColorPrimariesGetIntegerCodePointForString" => CVColorPrimariesGetIntegerCodePointForString,
+        "CVTransferFunctionGetStringForIntegerCodePoint" => CVTransferFunctionGetStringForIntegerCodePoint,
+        "CVTransferFunctionGetIntegerCodePointForString" => CVTransferFunctionGetIntegerCodePointForString,
+        "CVYCbCrMatrixGetStringForIntegerCodePoint" => CVYCbCrMatrixGetStringForIntegerCodePoint,
+        "CVYCbCrMatrixGetIntegerCodePointForString" => CVYCbCrMatrixGetIntegerCodePointForString,
         "CVBufferSetAttachment" => pixel_buffer::CVBufferSetAttachment,
         "CVBufferGetAttachment" => pixel_buffer::CVBufferGetAttachment,
         "CVBufferCopyAttachment" => pixel_buffer::CVBufferCopyAttachment,
@@ -534,8 +541,164 @@ exports::exports! {
         "CVPixelBufferPoolGetPixelBufferAttributes" => pixel_buffer::CVPixelBufferPoolGetPixelBufferAttributes,
         "CVPixelBufferPoolCreatePixelBuffer" => pixel_buffer::CVPixelBufferPoolCreatePixelBuffer,
         "CVPixelBufferPoolCreatePixelBufferWithAuxAttributes" => pixel_buffer::CVPixelBufferPoolCreatePixelBufferWithAuxAttributes,
-        "CVPixelBufferPoolFlush" => pixel_buffer::CVPixelBufferPoolFlush,
+    "CVPixelBufferPoolFlush" => pixel_buffer::CVPixelBufferPoolFlush,
     }
+}
+
+fn cv_interned(text: &str) -> corefoundation::base::CFTypeRef {
+    corefoundation::base::interned_name(text) as corefoundation::base::CFTypeRef
+}
+
+fn cf_string_utf8(value: corefoundation::base::CFTypeRef) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: caller passed a CFStringRef or other CFTypeRef; `as_string` checks type.
+    let s = unsafe { corefoundation::string::as_string(value) }?;
+    String::from_utf8(s.utf8()).ok()
+}
+
+/// `CFStringRef CVColorPrimariesGetStringForIntegerCodePoint(int32_t)`.
+/// Maps ITU-T H.273 / ISO 23091-4 color primaries code points to CoreVideo
+/// `kCVImageBufferColorPrimaries_*` constants (get rule: unretained constant).
+pub unsafe extern "C" fn CVColorPrimariesGetStringForIntegerCodePoint(
+    code_point: i32,
+) -> corefoundation::base::CFTypeRef {
+    match code_point {
+        1 => cv_interned("ITU_R_709_2"),
+        5 => cv_interned("EBU_3213"),
+        6 => cv_interned("SMPTE_C"),
+        9 => cv_interned("ITU_R_2020"),
+        11 => cv_interned("DCI_P3"),
+        12 => cv_interned("P3_D65"),
+        _ => std::ptr::null(),
+    }
+}
+
+/// `int32_t CVColorPrimariesGetIntegerCodePointForString(CFStringRef)`.
+pub unsafe extern "C" fn CVColorPrimariesGetIntegerCodePointForString(
+    primaries: corefoundation::base::CFTypeRef,
+) -> i32 {
+    match cf_string_utf8(primaries).as_deref() {
+        Some("ITU_R_709_2") => 1,
+        Some("EBU_3213") => 5,
+        Some("SMPTE_C") => 6,
+        Some("ITU_R_2020") => 9,
+        Some("DCI_P3") => 11,
+        Some("P3_D65") => 12,
+        _ => 2, // Unspecified
+    }
+}
+
+/// `CFStringRef CVTransferFunctionGetStringForIntegerCodePoint(int32_t)`.
+/// Maps ITU-T H.273 / ISO 23091-4 transfer characteristic code points to
+/// CoreVideo `kCVImageBufferTransferFunction_*` constants.
+pub unsafe extern "C" fn CVTransferFunctionGetStringForIntegerCodePoint(
+    code_point: i32,
+) -> corefoundation::base::CFTypeRef {
+    match code_point {
+        1 | 6 => cv_interned("ITU_R_709_2"),
+        7 => cv_interned("SMPTE_240M_1995"),
+        8 => cv_interned("Linear"),
+        13 => cv_interned("IEC_sRGB"),
+        14 | 15 => cv_interned("ITU_R_2020"),
+        16 => cv_interned("SMPTE_ST_2084_PQ"),
+        17 => cv_interned("SMPTE_ST_428_1"),
+        18 => cv_interned("ITU_R_2100_HLG"),
+        _ => std::ptr::null(),
+    }
+}
+
+/// `int32_t CVTransferFunctionGetIntegerCodePointForString(CFStringRef)`.
+pub unsafe extern "C" fn CVTransferFunctionGetIntegerCodePointForString(
+    transfer: corefoundation::base::CFTypeRef,
+) -> i32 {
+    match cf_string_utf8(transfer).as_deref() {
+        Some("ITU_R_709_2") => 1,
+        Some("SMPTE_240M_1995") => 7,
+        Some("Linear") => 8,
+        Some("IEC_sRGB") => 13,
+        Some("ITU_R_2020") => 14,
+        Some("SMPTE_ST_2084_PQ") => 16,
+        Some("SMPTE_ST_428_1") => 17,
+        Some("ITU_R_2100_HLG") => 18,
+        _ => 2, // Unspecified
+    }
+}
+
+/// `CFStringRef CVYCbCrMatrixGetStringForIntegerCodePoint(int32_t)`.
+/// Maps ITU-T H.273 / ISO 23091-4 matrix coefficient code points to CoreVideo
+/// `kCVImageBufferYCbCrMatrix_*` constants.
+pub unsafe extern "C" fn CVYCbCrMatrixGetStringForIntegerCodePoint(
+    code_point: i32,
+) -> corefoundation::base::CFTypeRef {
+    match code_point {
+        1 => cv_interned("ITU_R_709_2"),
+        5 | 6 => cv_interned("ITU_R_601_4"),
+        7 => cv_interned("SMPTE_240M_1995"),
+        9 => cv_interned("ITU_R_2020"),
+        _ => std::ptr::null(),
+    }
+}
+
+/// `int32_t CVYCbCrMatrixGetIntegerCodePointForString(CFStringRef)`.
+pub unsafe extern "C" fn CVYCbCrMatrixGetIntegerCodePointForString(
+    matrix: corefoundation::base::CFTypeRef,
+) -> i32 {
+    match cf_string_utf8(matrix).as_deref() {
+        Some("ITU_R_709_2") => 1,
+        Some("ITU_R_601_4") => 6,
+        Some("SMPTE_240M_1995") => 7,
+        Some("ITU_R_2020") => 9,
+        _ => 2, // Unspecified
+    }
+}
+
+/// `CGColorSpaceRef CVImageBufferCreateColorSpaceFromAttachments(CFDictionaryRef)`.
+/// Returns a retained `CGColorSpaceRef` matching the attachment dictionary's
+/// color primaries and transfer function, or `NULL` if `attachments` is null.
+pub unsafe extern "C" fn CVImageBufferCreateColorSpaceFromAttachments(
+    attachments: corefoundation::base::CFTypeRef,
+) -> corefoundation::base::CFTypeRef {
+    if attachments.is_null() {
+        return std::ptr::null();
+    }
+    appkit::bootstrap();
+    // SAFETY: caller passed a CFDictionaryRef (or another CF object rejected by `dictionary`).
+    let Some(dict) = (unsafe { corefoundation::collections::dictionary(attachments) }) else {
+        return std::ptr::null();
+    };
+    if let Some(existing) = dict.get(cv_interned("CVImageBufferCGColorSpace"))
+        && !existing.is_null()
+    {
+        // SAFETY: live CGColorSpaceRef stored in attachments.
+        return unsafe { corefoundation::api::CFRetain(existing) };
+    }
+    let primaries = dict
+        .get(cv_interned("CVImageBufferColorPrimaries"))
+        .and_then(cf_string_utf8);
+    let transfer = dict
+        .get(cv_interned("CVImageBufferTransferFunction"))
+        .and_then(cf_string_utf8);
+
+    let cg_name = match (primaries.as_deref(), transfer.as_deref()) {
+        (Some("P3_D65" | "DCI_P3"), Some("SMPTE_ST_2084_PQ")) => "kCGColorSpaceDisplayP3_PQ",
+        (Some("P3_D65" | "DCI_P3"), Some("ITU_R_2100_HLG")) => "kCGColorSpaceDisplayP3_HLG",
+        (Some("P3_D65" | "DCI_P3"), Some("Linear")) => "kCGColorSpaceLinearDisplayP3",
+        (Some("DCI_P3"), _) => "kCGColorSpaceDCIP3",
+        (Some("P3_D65"), _) => "kCGColorSpaceDisplayP3",
+        (Some("ITU_R_2020"), Some("SMPTE_ST_2084_PQ")) => "kCGColorSpaceITUR_2100_PQ",
+        (Some("ITU_R_2020"), Some("ITU_R_2100_HLG")) => "kCGColorSpaceITUR_2100_HLG",
+        (Some("ITU_R_2020"), Some("Linear")) => "kCGColorSpaceLinearITUR_2020",
+        (Some("ITU_R_2020"), _) => "kCGColorSpaceITUR_2020",
+        (Some("ITU_R_709_2"), Some("IEC_sRGB")) => "kCGColorSpaceSRGB",
+        (Some("ITU_R_709_2"), Some("Linear")) => "kCGColorSpaceLinearSRGB",
+        (Some("ITU_R_709_2"), _) => "kCGColorSpaceITUR_709",
+        (_, Some("Linear")) => "kCGColorSpaceLinearSRGB",
+        _ => "kCGColorSpaceSRGB",
+    };
+    // SAFETY: `cv_interned(cg_name)` returns an immortal CFStringRef.
+    unsafe { appkit::graphics::CGColorSpaceCreateWithName(cv_interned(cg_name)) }
 }
 
 #[cfg(test)]
@@ -669,6 +832,69 @@ mod tests {
                 ),
                 INVALID_ARGUMENT
             );
+        }
+    }
+
+    #[test]
+    fn color_code_point_helpers_and_attachment_color_space() {
+        appkit::bootstrap();
+        // SAFETY: constant lookups and CF object lifecycle managed in this test.
+        unsafe {
+            // Primaries round-trips.
+            let p709 = CVColorPrimariesGetStringForIntegerCodePoint(1);
+            assert_eq!(cf_string_utf8(p709).as_deref(), Some("ITU_R_709_2"));
+            assert_eq!(CVColorPrimariesGetIntegerCodePointForString(p709), 1);
+            let p2020 = CVColorPrimariesGetStringForIntegerCodePoint(9);
+            assert_eq!(cf_string_utf8(p2020).as_deref(), Some("ITU_R_2020"));
+            assert_eq!(CVColorPrimariesGetIntegerCodePointForString(p2020), 9);
+            let p3 = CVColorPrimariesGetStringForIntegerCodePoint(12);
+            assert_eq!(cf_string_utf8(p3).as_deref(), Some("P3_D65"));
+            assert_eq!(CVColorPrimariesGetIntegerCodePointForString(p3), 12);
+            assert!(CVColorPrimariesGetStringForIntegerCodePoint(999).is_null());
+
+            // Transfer functions including SMPTE ST 428-1, sRGB, PQ, HLG, Linear.
+            let tf_srgb = CVTransferFunctionGetStringForIntegerCodePoint(13);
+            assert_eq!(cf_string_utf8(tf_srgb).as_deref(), Some("IEC_sRGB"));
+            assert_eq!(CVTransferFunctionGetIntegerCodePointForString(tf_srgb), 13);
+            let tf_428 = CVTransferFunctionGetStringForIntegerCodePoint(17);
+            assert_eq!(cf_string_utf8(tf_428).as_deref(), Some("SMPTE_ST_428_1"));
+            assert_eq!(CVTransferFunctionGetIntegerCodePointForString(tf_428), 17);
+            let tf_pq = CVTransferFunctionGetStringForIntegerCodePoint(16);
+            assert_eq!(cf_string_utf8(tf_pq).as_deref(), Some("SMPTE_ST_2084_PQ"));
+            let tf_hlg = CVTransferFunctionGetStringForIntegerCodePoint(18);
+            assert_eq!(cf_string_utf8(tf_hlg).as_deref(), Some("ITU_R_2100_HLG"));
+            assert!(CVTransferFunctionGetStringForIntegerCodePoint(999).is_null());
+
+            // YCbCr matrix round-trips.
+            let m709 = CVYCbCrMatrixGetStringForIntegerCodePoint(1);
+            assert_eq!(cf_string_utf8(m709).as_deref(), Some("ITU_R_709_2"));
+            assert_eq!(CVYCbCrMatrixGetIntegerCodePointForString(m709), 1);
+            let m601 = CVYCbCrMatrixGetStringForIntegerCodePoint(6);
+            assert_eq!(cf_string_utf8(m601).as_deref(), Some("ITU_R_601_4"));
+            assert_eq!(CVYCbCrMatrixGetIntegerCodePointForString(m601), 6);
+            assert!(CVYCbCrMatrixGetStringForIntegerCodePoint(999).is_null());
+
+            // Attachment dictionary -> CGColorSpaceRef.
+            assert!(CVImageBufferCreateColorSpaceFromAttachments(std::ptr::null()).is_null());
+            let policy = corefoundation::callbacks::Policy::from_type_callbacks();
+            let dict = corefoundation::collections::new_dictionary(
+                &[
+                    (cv_interned("CVImageBufferColorPrimaries"), p2020),
+                    (cv_interned("CVImageBufferTransferFunction"), tf_pq),
+                ],
+                policy,
+                policy,
+                false,
+            );
+            let cs = CVImageBufferCreateColorSpaceFromAttachments(dict);
+            assert!(!cs.is_null());
+            let cs_name = appkit::graphics::CGColorSpaceGetName(cs);
+            assert_eq!(
+                cf_string_utf8(cs_name).as_deref(),
+                Some("kCGColorSpaceITUR_2100_PQ")
+            );
+            appkit::graphics::CGColorSpaceRelease(cs);
+            corefoundation::api::CFRelease(dict);
         }
     }
 }

@@ -529,3 +529,32 @@ pub(super) unsafe extern "C" fn new_residency_set(
     }
     std::ptr::null_mut()
 }
+
+pub(super) unsafe extern "C" fn new_counter_sample_buffer(
+    _receiver: Id,
+    _sel: Sel,
+    _descriptor: Id,
+    error: *mut Id,
+) -> Id {
+    if !error.is_null() {
+        // SAFETY: the guest passed a writable `NSError **`.
+        unsafe {
+            *error = foundation::error::make(
+                "MTLCounterErrorDomain",
+                1,
+                "counter sample buffers are not supported",
+            );
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn new_indirect_command_buffer(
+    _receiver: Id,
+    _sel: Sel,
+    _descriptor: Id,
+    _max_command_count: u64,
+    _options: u64,
+) -> Id {
+    std::ptr::null_mut()
+}

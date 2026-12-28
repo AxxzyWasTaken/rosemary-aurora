@@ -1214,9 +1214,18 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGDisplayVendorNumber", U32, U32),
     sig!("CGDisplayRotation", F64, U32),
     sig!("CGColorSpaceCreateWithName", P, P),
+    sig!("CGColorSpaceCreateDeviceCMYK", P),
+    sig!("CGColorSpaceRetain", P, P),
     sig!("CGColorSpaceGetName", P, P),
     sig!("CGColorSpaceCopyName", P, P),
     sig!("CGColorSpaceCopyPropertyList", P, P),
+    sig!("CGColorSpaceUsesExtendedRange", BOOL, P),
+    sig!("CGColorSpaceIsWideGamutRGB", BOOL, P),
+    sig!("CGColorSpaceUsesITUR_2100TF", BOOL, P),
+    sig!("CGColorSpaceSupportsOutput", BOOL, P),
+    sig!("CGSMainConnectionID", U32),
+    sig!("CGSSetWindowBackgroundBlurRadius", I32, U32, I64, I32),
+    sig!("CGSGetCursorScale", I32, U32, P),
     sig!("CGGetActiveDisplayList", I32, U32, P, P),
     //
     // `NSOpenGLContext` is a thin wrapper, and a Unity player written before
@@ -1492,6 +1501,13 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CVBufferCopyAttachments", P, P, U32),
     sig!("CVBufferSetAttachments", V, P, P, U32),
     sig!("CVBufferPropagateAttachments", V, P, P),
+    sig!("CVImageBufferCreateColorSpaceFromAttachments", P, P),
+    sig!("CVColorPrimariesGetStringForIntegerCodePoint", P, I32),
+    sig!("CVColorPrimariesGetIntegerCodePointForString", I32, P),
+    sig!("CVTransferFunctionGetStringForIntegerCodePoint", P, I32),
+    sig!("CVTransferFunctionGetIntegerCodePointForString", I32, P),
+    sig!("CVYCbCrMatrixGetStringForIntegerCodePoint", P, I32),
+    sig!("CVYCbCrMatrixGetIntegerCodePointForString", I32, P),
     sig!("CVPixelBufferGetExtendedPixels", V, P, P, P, P, P),
     // The release callbacks take only pointers and sizes.
     cbsig!(

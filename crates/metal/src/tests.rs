@@ -9532,3 +9532,158 @@ fn blit_fill_buffer_handles_aligned_and_unaligned_ranges() {
         objc::arc::release(queue);
     }
 }
+
+#[test]
+fn counter_sample_buffer_and_indirect_command_buffer_descriptors_are_exported() {
+    isolate_metal_fixture!();
+    let symbols = data_symbols();
+    for expected in [
+        "_OBJC_CLASS_$_MTLCounterSampleBufferDescriptor",
+        "_OBJC_CLASS_$_MTLIndirectCommandBufferDescriptor",
+    ] {
+        assert!(
+            symbols.iter().any(|(name, addr)| name == expected && *addr != 0),
+            "missing exported Metal descriptor class {expected}"
+        );
+    }
+
+    // Exercise MTLCounterSampleBufferDescriptor properties and copy.
+    let csb_cls = objc::class::lookup(c"MTLCounterSampleBufferDescriptor").unwrap();
+    let csb = objc::object::create_instance(csb_cls, 0);
+    unsafe {
+        let init: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        let get_u64: unsafe extern "C" fn(Id, Sel) -> u64 =
+            std::mem::transmute(objc::msg::entry());
+        let set_u64: unsafe extern "C" fn(Id, Sel, u64) = std::mem::transmute(objc::msg::entry());
+        assert_eq!(init(csb, objc::sel::get("init")), csb);
+        set_u64(csb, objc::sel::get("setSampleCount:"), 64);
+        set_u64(csb, objc::sel::get("setStorageMode:"), 2);
+        assert_eq!(get_u64(csb, objc::sel::get("sampleCount")), 64);
+        assert_eq!(get_u64(csb, objc::sel::get("storageMode")), 2);
+        let label = foundation::string::from_str("blender-counters");
+        send_with_object(csb, "setLabel:", label);
+        assert_eq!(send(csb, "label"), label);
+        objc::arc::release(label);
+        let copy = send(csb, "copy");
+        assert!(!copy.is_null() && copy != csb);
+        assert_eq!(get_u64(copy, objc::sel::get("sampleCount")), 64);
+        objc::arc::release(copy);
+    }
+
+    // Exercise MTLIndirectCommandBufferDescriptor properties and copy.
+    let icb_cls = objc::class::lookup(c"MTLIndirectCommandBufferDescriptor").unwrap();
+    let icb = objc::object::create_instance(icb_cls, 0);
+    unsafe {
+        let init: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        let get_u64: unsafe extern "C" fn(Id, Sel) -> u64 =
+            std::mem::transmute(objc::msg::entry());
+        let set_u64: unsafe extern "C" fn(Id, Sel, u64) = std::mem::transmute(objc::msg::entry());
+        let get_bool: unsafe extern "C" fn(Id, Sel) -> u8 =
+            std::mem::transmute(objc::msg::entry());
+        let set_bool: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+        assert_eq!(init(icb, objc::sel::get("init")), icb);
+        assert_eq!(get_bool(icb, objc::sel::get("inheritBuffers")), 1);
+        set_u64(icb, objc::sel::get("setCommandTypes:"), 0x3);
+        set_bool(icb, objc::sel::get("setInheritPipelineState:"), 1);
+        set_u64(icb, objc::sel::get("setMaxVertexBufferBindCount:"), 16);
+        set_u64(icb, objc::sel::get("setMaxFragmentBufferBindCount:"), 8);
+        assert_eq!(get_u64(icb, objc::sel::get("commandTypes")), 0x3);
+        assert_eq!(get_bool(icb, objc::sel::get("inheritPipelineState")), 1);
+        assert_eq!(get_u64(icb, objc::sel::get("maxVertexBufferBindCount")), 16);
+        assert_eq!(get_u64(icb, objc::sel::get("maxFragmentBufferBindCount")), 8);
+        let copy = send(icb, "copy");
+        assert!(!copy.is_null() && copy != icb);
+        assert_eq!(get_u64(copy, objc::sel::get("commandTypes")), 0x3);
+        objc::arc::release(copy);
+    }
+
+    if let Some(device) = gpu_device() {
+        unsafe {
+            let new_csb: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let mut err: Id = std::ptr::null_mut();
+            let buf = new_csb(
+                device,
+                objc::sel::get("newCounterSampleBufferWithDescriptor:error:"),
+                csb,
+                &mut err,
+            );
+            assert!(buf.is_null());
+            assert!(!err.is_null());
+
+            let new_icb: unsafe extern "C" fn(Id, Sel, Id, u64, u64) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let ibuf = new_icb(
+                device,
+                objc::sel::get("newIndirectCommandBufferWithDescriptor:maxCommandCount:options:"),
+                icb,
+                16,
+                0,
+            );
+            assert!(ibuf.is_null());
+        }
+    }
+
+    objc::arc::release(csb);
+    objc::arc::release(icb);
+}
+
+#[test]
+fn metal_layer_rgba16float_edr_vends_float16_drawable() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let class = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
+    let layer = objc::object::create_instance(class, 0);
+    unsafe {
+        let init: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        let set_bool: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+        let set_u64: unsafe extern "C" fn(Id, Sel, u64) = std::mem::transmute(objc::msg::entry());
+        let set_cs: unsafe extern "C" fn(Id, Sel, corefoundation::base::CFTypeRef) =
+            std::mem::transmute(objc::msg::entry());
+        let set_size: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSSize) =
+            std::mem::transmute(objc::msg::entry());
+
+        assert_eq!(init(layer, objc::sel::get("init")), layer);
+        send_with_object(layer, "setDevice:", device);
+        set_bool(
+            layer,
+            objc::sel::get("setWantsExtendedDynamicRangeContent:"),
+            1,
+        );
+        set_u64(layer, objc::sel::get("setPixelFormat:"), 115); // MTLPixelFormatRGBA16Float
+        let name = corefoundation::base::interned_name("kCGColorSpaceExtendedSRGB")
+            as corefoundation::base::CFTypeRef;
+        let cs = appkit::graphics::CGColorSpaceCreateWithName(name);
+        set_cs(layer, objc::sel::get("setColorspace:"), cs);
+        appkit::graphics::CGColorSpaceRelease(cs);
+        set_size(
+            layer,
+            objc::sel::get("setDrawableSize:"),
+            foundation::geometry::NSSize {
+                width: 64.0,
+                height: 64.0,
+            },
+        );
+        assert_eq!(send(layer, "preferredDevice"), device);
+    }
+
+    let pool = objc::arc::pool_push();
+    let drawable = unsafe { crate::present::next_drawable(layer, objc::sel::get("nextDrawable")) };
+    assert!(
+        !drawable.is_null(),
+        "CAMetalLayer with RGBA16Float + EDR must vend a drawable"
+    );
+    let texture = unsafe { send(drawable, "texture") };
+    assert!(!texture.is_null());
+    let tex_format = unsafe {
+        let get_u64: unsafe extern "C" fn(Id, Sel) -> u64 =
+            std::mem::transmute(objc::msg::entry());
+        get_u64(texture, objc::sel::get("pixelFormat"))
+    };
+    assert_eq!(tex_format, 115);
+    crate::present::complete(drawable);
+    objc::arc::pool_pop(pool);
+    objc::arc::release(layer);
+}

@@ -1563,8 +1563,9 @@ fn submit_owned_readback(
     image: vk::Image,
     width: u32,
     height: u32,
+    format: vk::Format,
 ) -> Result<std::sync::Arc<std::sync::Mutex<ReadbackOwner>>, String> {
-    let bytes = u64::from(width) * u64::from(height) * 4;
+    let bytes = u64::from(width) * u64::from(height) * u64::from(gpu::texel_size(format));
 
     let staging = match gpu.create_buffer(bytes) {
         Ok(buffer) => buffer,
@@ -1671,9 +1672,17 @@ fn present_inner(drawable: Id) {
 
     let width = texture.image.width;
     let height = texture.image.height;
-    let bytes = u64::from(width) * u64::from(height) * 4;
+    let format = texture.image.format;
+    let bytes = u64::from(width) * u64::from(height) * u64::from(gpu::texel_size(format));
     let result = crate::stats::timed(crate::stats::Counter::ReadbackMicros, || {
-        submit_owned_readback(gpu, described.texture, texture.image.image, width, height)
+        submit_owned_readback(
+            gpu,
+            described.texture,
+            texture.image.image,
+            width,
+            height,
+            format,
+        )
     });
     match result {
         Err(reason) => gpu::trace(format!("presentation readback failed: {reason}")),
@@ -1761,17 +1770,98 @@ fn dump_frame(pixels: &[u8], width: u32, height: u32, format: vk::Format) {
     if std::fs::create_dir_all(&directory).is_err() {
         return;
     }
-    let swap_red_and_blue =
-        !(format == vk::Format::R8G8B8A8_UNORM || format == vk::Format::R8G8B8A8_SRGB);
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     out.reserve(width as usize * height as usize * 3);
-    for texel in pixels.as_chunks::<4>().0 {
-        match swap_red_and_blue {
-            true => out.extend_from_slice(&[texel[2], texel[1], texel[0]]),
-            false => out.extend_from_slice(&[texel[0], texel[1], texel[2]]),
+    if format == vk::Format::R16G16B16A16_SFLOAT {
+        for texel in pixels.as_chunks::<8>().0 {
+            let [b, g, r, _] = decode_rgba16f_to_bgra8(texel, true);
+            out.extend_from_slice(&[r, g, b]);
+        }
+    } else if format == vk::Format::A2B10G10R10_UNORM_PACK32
+        || format == vk::Format::A2R10G10B10_UNORM_PACK32
+    {
+        let bgr = format == vk::Format::A2R10G10B10_UNORM_PACK32;
+        for texel in pixels.as_chunks::<4>().0 {
+            let [b, g, r, _] = decode_a2rgb10_to_bgra8(texel, bgr, true);
+            out.extend_from_slice(&[r, g, b]);
+        }
+    } else {
+        let swap_red_and_blue =
+            !(format == vk::Format::R8G8B8A8_UNORM || format == vk::Format::R8G8B8A8_SRGB);
+        for texel in pixels.as_chunks::<4>().0 {
+            match swap_red_and_blue {
+                true => out.extend_from_slice(&[texel[2], texel[1], texel[0]]),
+                false => out.extend_from_slice(&[texel[0], texel[1], texel[2]]),
+            }
         }
     }
     let _ = std::fs::write(directory.join(format!("frame-{frame:06}.ppm")), out);
+}
+
+/// Decode an IEEE-754 binary16 (half-float) bit pattern to `f32`.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+    let f32_bits = match exp {
+        0 if mant == 0 => sign,
+        0 => {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (mant << 13),
+        _ => sign | ((exp + 112) << 23) | (mant << 13),
+    };
+    f32::from_bits(f32_bits)
+}
+
+fn f16_to_u8(bits: u16) -> u8 {
+    let v = f16_to_f32(bits);
+    if !v.is_finite() {
+        return if v.is_sign_positive() && v.is_infinite() {
+            255
+        } else {
+            0
+        };
+    }
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Convert one `VK_FORMAT_R16G16B16A16_SFLOAT` (8-byte) texel to BGRA8.
+fn decode_rgba16f_to_bgra8(texel: &[u8; 8], opaque: bool) -> [u8; 4] {
+    let r = f16_to_u8(u16::from_le_bytes([texel[0], texel[1]]));
+    let g = f16_to_u8(u16::from_le_bytes([texel[2], texel[3]]));
+    let b = f16_to_u8(u16::from_le_bytes([texel[4], texel[5]]));
+    let a = if opaque {
+        0xff
+    } else {
+        f16_to_u8(u16::from_le_bytes([texel[6], texel[7]]))
+    };
+    [b, g, r, a]
+}
+
+/// Convert one `A2B10G10R10` / `A2R10G10B10` packed 10-bit texel to BGRA8.
+fn decode_a2rgb10_to_bgra8(texel: &[u8; 4], bgr_order: bool, opaque: bool) -> [u8; 4] {
+    let word = u32::from_le_bytes(*texel);
+    let c0 = (((word & 0x3ff) * 255 + 511) / 1023) as u8;
+    let c1 = ((((word >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
+    let c2 = ((((word >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;
+    let a = if opaque {
+        0xff
+    } else {
+        (((word >> 30) & 0x3) * 85) as u8
+    };
+    if bgr_order {
+        [c0, c1, c2, a]
+    } else {
+        [c2, c1, c0, a]
+    }
 }
 
 /// Source interval surviving both physical SDL bounds and the smaller logical
@@ -1884,9 +1974,10 @@ fn blit_to_window(
             return blanked;
         };
         let count = columns - first_column;
+        let bpp = gpu::texel_size(format) as usize;
         for row in first_row..rows {
-            let source = (row * width as usize + first_column) * 4;
-            let Some(from) = pixels.get(source..source + count * 4) else {
+            let source = (row * width as usize + first_column) * bpp;
+            let Some(from) = pixels.get(source..source + count * bpp) else {
                 continue;
             };
             let target = (top + row as i64) as usize * surface.pitch as usize
@@ -1894,6 +1985,25 @@ fn blit_to_window(
             // SAFETY: SDL reported `pitch` bytes for each of `height` rows, and
             // `visible` kept every write below inside the surface's row.
             let to = unsafe { surface.pixels.add(target) };
+            if format == vk::Format::R16G16B16A16_SFLOAT {
+                for (column, texel) in from.as_chunks::<8>().0.iter().enumerate() {
+                    let bgra = decode_rgba16f_to_bgra8(texel, opaque);
+                    // SAFETY: `column` is below `count`, inside this row.
+                    unsafe { std::ptr::copy_nonoverlapping(bgra.as_ptr(), to.add(column * 4), 4) };
+                }
+                continue;
+            }
+            if format == vk::Format::A2B10G10R10_UNORM_PACK32
+                || format == vk::Format::A2R10G10B10_UNORM_PACK32
+            {
+                let bgr = format == vk::Format::A2R10G10B10_UNORM_PACK32;
+                for (column, texel) in from.as_chunks::<4>().0.iter().enumerate() {
+                    let bgra = decode_a2rgb10_to_bgra8(texel, bgr, opaque);
+                    // SAFETY: `column` is below `count`, inside this row.
+                    unsafe { std::ptr::copy_nonoverlapping(bgra.as_ptr(), to.add(column * 4), 4) };
+                }
+                continue;
+            }
             if !swap_red_and_blue {
                 // SAFETY: `count * 4` bytes, from a slice of that length into
                 // the visible part of the row.
@@ -2027,8 +2137,13 @@ pub(crate) fn install() {
     appkit::layer::add_metal_dealloc_hook(forget_layer);
     methods!(layer, {
         "nextDrawable" => next_drawable, c"@16@0:8";
-        "setMaximumDrawableCount:" => crate::no_op, c"v24@0:8Q16";
+        "preferredDevice" => preferred_device, c"@16@0:8";
     });
+}
+
+unsafe extern "C" fn preferred_device(_receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: returns the cached system default Metal device.
+    unsafe { crate::MTLCreateSystemDefaultDevice() }
 }
 
 unsafe extern "C" fn drawable_id(_receiver: Id, _sel: Sel) -> u64 {
@@ -4215,9 +4330,16 @@ fn failed_readback_fence_wait_retains_texture_and_buffer_past_drawable_release()
     let texture = crate::resource::drawable_texture(gpu, image, 80);
     assert!(!texture.is_null());
     gpu.inject_immediate_wait_failure_for_test();
-    let error = submit_owned_readback(gpu, texture, image_handle, 16, 16)
-        .err()
-        .expect("injected post-submit failed wait");
+    let error = submit_owned_readback(
+        gpu,
+        texture,
+        image_handle,
+        16,
+        16,
+        vk::Format::B8G8R8A8_UNORM,
+    )
+    .err()
+    .expect("injected post-submit failed wait");
     assert!(error.contains("injected immediate fence wait error"));
     // The outer drawable can release its texture at this point. The GPU
     // command's strong readback owner still keeps both image and buffer.
@@ -4247,4 +4369,24 @@ fn failed_readback_fence_wait_retains_texture_and_buffer_past_drawable_release()
         "readback owner not retired after actual completion"
     );
     assert_eq!(gpu.immediate_quarantine_count_for_test(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn rgba16float_half_decoding_handles_sdr_edr_and_edge_values() {
+    assert_eq!(f16_to_u8(0x0000), 0); // +0.0
+    assert_eq!(f16_to_u8(0x8000), 0); // -0.0
+    assert_eq!(f16_to_u8(0x3800), 128); // 0.5
+    assert_eq!(f16_to_u8(0x3c00), 255); // 1.0
+    assert_eq!(f16_to_u8(0x4000), 255); // 2.0 (EDR > 1.0 clamped)
+    assert_eq!(f16_to_u8(0xbc00), 0); // -1.0 (negative clamped)
+    assert_eq!(f16_to_u8(0x0001), 0); // smallest subnormal
+    assert_eq!(f16_to_u8(0x7c00), 255); // +Inf
+    assert_eq!(f16_to_u8(0xfc00), 0); // -Inf
+    assert_eq!(f16_to_u8(0x7e00), 0); // NaN
+
+    // R=1.0, G=0.5, B=0.0, A=0.5 in little-endian half-floats.
+    let texel: [u8; 8] = [0x00, 0x3c, 0x00, 0x38, 0x00, 0x00, 0x00, 0x38];
+    assert_eq!(decode_rgba16f_to_bgra8(&texel, false), [0, 128, 255, 128]);
+    assert_eq!(decode_rgba16f_to_bgra8(&texel, true), [0, 128, 255, 255]);
 }

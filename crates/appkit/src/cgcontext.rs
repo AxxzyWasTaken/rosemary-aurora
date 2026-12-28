@@ -1529,10 +1529,11 @@ pub unsafe extern "C" fn CGColorGetColorSpace(color: CFTypeRef) -> CFTypeRef {
         as CFTypeRef
 }
 
-/// The model of a space: `kCGColorSpaceModelMonochrome`, `RGB` or `Pattern`.
+/// The model of a space: `kCGColorSpaceModelMonochrome`, `RGB`, `CMYK` or `Pattern`.
 pub unsafe extern "C" fn CGColorSpaceGetModel(space: CFTypeRef) -> i32 {
     match crate::graphics::space_components(space) {
         Some(1) => 0,
+        Some(4) => 2,
         Some(0) => 6,
         Some(_) => 1,
         None => -1,

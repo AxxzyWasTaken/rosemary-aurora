@@ -870,12 +870,19 @@ pub(crate) fn image_bgra(image: CFTypeRef) -> Option<(usize, usize, Vec<u8>)> {
 }
 
 pub unsafe extern "C" fn CGColorSpaceCreateWithName(name: CFTypeRef) -> CFTypeRef {
-    let gray = !name.is_null() && {
-        // SAFETY: a string, as the parameter is declared.
-        let text = unsafe { foundation::string::bytes(name as _) };
-        text.windows(4).any(|w| w == b"Gray")
+    if name.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: a CFStringRef, as the parameter is declared.
+    let text = unsafe { foundation::string::bytes(name as _) };
+    let components = if text.windows(4).any(|w| w == b"Gray") {
+        1
+    } else if text.windows(4).any(|w| w == b"CMYK") {
+        4
+    } else {
+        3
     };
-    make_space(name, if gray { 1 } else { 3 })
+    make_space(name, components)
 }
 
 fn make_space(name: CFTypeRef, components: usize) -> CFTypeRef {
@@ -957,10 +964,64 @@ pub unsafe extern "C" fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef {
     make_space(std::ptr::null(), 3)
 }
 
+pub unsafe extern "C" fn CGColorSpaceCreateDeviceCMYK() -> CFTypeRef {
+    make_space(std::ptr::null(), 4)
+}
+
+pub unsafe extern "C" fn CGColorSpaceRetain(space: CFTypeRef) -> CFTypeRef {
+    if space.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: caller passed a live CGColorSpaceRef.
+    unsafe { corefoundation::api::CFRetain(space) }
+}
+
 pub unsafe extern "C" fn CGColorSpaceRelease(space: CFTypeRef) {
     if !space.is_null() {
         unsafe { corefoundation::api::CFRelease(space) };
     }
+}
+
+fn space_name_bytes(space: CFTypeRef) -> Option<Vec<u8>> {
+    let name = color_space_of(space)?.name;
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: a retained CFStringRef owned by `ColorSpace`.
+    Some(unsafe { foundation::string::bytes(name as _) })
+}
+
+/// `bool CGColorSpaceUsesExtendedRange(CGColorSpaceRef)`.
+pub unsafe extern "C" fn CGColorSpaceUsesExtendedRange(space: CFTypeRef) -> bool {
+    space_name_bytes(space)
+        .is_some_and(|name| name.windows(8).any(|w| w == b"Extended"))
+}
+
+/// `bool CGColorSpaceIsWideGamutRGB(CGColorSpaceRef)`.
+pub unsafe extern "C" fn CGColorSpaceIsWideGamutRGB(space: CFTypeRef) -> bool {
+    space_name_bytes(space).is_some_and(|name| {
+        name.windows(9).any(|w| w == b"DisplayP3")
+            || name.windows(5).any(|w| w == b"DCIP3")
+            || name.windows(9).any(|w| w == b"ITUR_2020")
+            || name.windows(9).any(|w| w == b"ITUR_2100")
+            || name.windows(6).any(|w| w == b"ACESCG")
+            || name.windows(7).any(|w| w == b"ROMMRGB")
+            || name.windows(8).any(|w| w == b"AdobeRGB")
+    })
+}
+
+/// `bool CGColorSpaceUsesITUR_2100TF(CGColorSpaceRef)`.
+pub unsafe extern "C" fn CGColorSpaceUsesITUR_2100TF(space: CFTypeRef) -> bool {
+    space_name_bytes(space).is_some_and(|name| {
+        name.windows(9).any(|w| w == b"ITUR_2100")
+            || name.windows(3).any(|w| w == b"_PQ")
+            || name.windows(4).any(|w| w == b"_HLG")
+    })
+}
+
+/// `bool CGColorSpaceSupportsOutput(CGColorSpaceRef)`.
+pub unsafe extern "C" fn CGColorSpaceSupportsOutput(space: CFTypeRef) -> bool {
+    color_space_of(space).is_some_and(|s| s.components > 0)
 }
 
 #[cfg(test)]

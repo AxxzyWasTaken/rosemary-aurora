@@ -45,7 +45,11 @@ pub const INSTANCE_SIZE: usize = size_of::<Layer>();
 struct MetalLayer {
     layer: Layer,
     device: Id,
+    /// `-colorspace`, a retained `CGColorSpaceRef` or null.
+    colorspace: corefoundation::base::CFTypeRef,
     pixel_format: u64,
+    /// `-maximumDrawableCount`: 0 means default (3); otherwise 2 or 3.
+    maximum_drawable_count: u64,
     /// Set on the guest's render thread and read by the compositor's capture.
     drawable_size: DrawableSize,
     framebuffer_only: u8,
@@ -53,6 +57,10 @@ struct MetalLayer {
     /// The inverse of `-allowsNextDrawableTimeout`, so that a layer made with
     /// `alloc`/`init` has the default YES.
     no_next_drawable_timeout: u8,
+    /// `-wantsExtendedDynamicRangeContent`.
+    wants_edr: u8,
+    /// `-presentsWithTransaction`.
+    presents_with_transaction: u8,
 }
 
 pub const METAL_INSTANCE_SIZE: usize = size_of::<MetalLayer>();
@@ -117,15 +125,7 @@ fn backdrop_layer_of<'a>(receiver: Id) -> &'a mut BackdropLayer {
     unsafe { &mut *(receiver as *mut BackdropLayer) }
 }
 
-/// `+[CALayer layer]`, autoreleased as a `+`-less constructor is.
-unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
-    // SAFETY: `class` is `CALayer` or one of its declared subclasses.
-    let object = unsafe {
-        objc::object::create_instance(
-            objc::class::from_ptr(class as *const objc::class::Class).expect("a class"),
-            0,
-        )
-    };
+fn init_layer_fields(object: Id) {
     let layer = layer_of(object);
     layer.contents_scale = 1.0;
     layer.view = std::ptr::null_mut();
@@ -137,35 +137,48 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
     layer.needs_layout = 0;
     layer.needs_display_on_bounds_change = 0;
     layer.contents_scale_explicit = 0;
-    if objc::class::lookup(c"CAMetalLayer").is_some_and(|metal| {
-        // SAFETY: the receiver of a class method is a class object.
-        unsafe { objc::class::from_ptr(class as *const objc::class::Class) }.is_some_and(|actual| {
-            actual
-                .chain()
-                .any(|candidate| std::ptr::eq(candidate, metal))
-        })
-    }) {
+    if is_metal(object) {
         let metal = metal_layer_of(object);
         // CAMetalLayer, unlike CALayer, defaults to opaque. The guest can
         // opt into alpha through -setOpaque: and the presenter must honor it.
         metal.layer.opaque = 1;
+        metal.colorspace = std::ptr::null();
         metal.pixel_format = 80; // MTLPixelFormatBGRA8Unorm
+        metal.maximum_drawable_count = 3;
         metal.framebuffer_only = 1;
         metal.display_sync_enabled = 1;
-    } else if objc::class::lookup(c"CABackdropLayer").is_some_and(|backdrop| {
-        // SAFETY: the receiver of a class method is a class object.
-        unsafe { objc::class::from_ptr(class as *const objc::class::Class) }.is_some_and(|actual| {
-            actual
-                .chain()
-                .any(|candidate| std::ptr::eq(candidate, backdrop))
-        })
-    }) {
+        metal.no_next_drawable_timeout = 0;
+        metal.wants_edr = 0;
+        metal.presents_with_transaction = 0;
+    } else if is_backdrop(object) {
         let backdrop = backdrop_layer_of(object);
         backdrop.scale = 1.0;
         backdrop.scale_set = 0;
         backdrop.allows_in_place_filtering = 0;
         backdrop.disabled = 0;
     }
+}
+
+/// `-[CALayer init]`, inherited by `CAMetalLayer` and `CABackdropLayer` so
+/// `[[CAMetalLayer alloc] init]` receives the same defaults as `+[CALayer layer]`.
+unsafe extern "C" fn init_layer(receiver: Id, _sel: Sel) -> Id {
+    if receiver.is_null() {
+        return std::ptr::null_mut();
+    }
+    init_layer_fields(receiver);
+    receiver
+}
+
+/// `+[CALayer layer]`, autoreleased as a `+`-less constructor is.
+unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
+    // SAFETY: `class` is `CALayer` or one of its declared subclasses.
+    let object = unsafe {
+        objc::object::create_instance(
+            objc::class::from_ptr(class as *const objc::class::Class).expect("a class"),
+            0,
+        )
+    };
+    init_layer_fields(object);
     // SAFETY: a fresh object this call owns.
     unsafe { corefoundation::api::CFAutorelease(object as corefoundation::base::CFTypeRef) as Id }
 }
@@ -666,6 +679,12 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
         }
         let device = std::mem::replace(&mut metal_layer_of(receiver).device, std::ptr::null_mut());
         objc::arc::release(device);
+        let colorspace =
+            std::mem::replace(&mut metal_layer_of(receiver).colorspace, std::ptr::null());
+        if !colorspace.is_null() {
+            // SAFETY: a CGColorSpaceRef retained by `-setColorspace:`.
+            unsafe { corefoundation::api::CFRelease(colorspace) };
+        }
     }
     objc::arc::finalize(receiver);
 }
@@ -763,6 +782,61 @@ unsafe extern "C" fn allows_next_drawable_timeout(receiver: Id, _sel: Sel) -> u8
     u8::from(metal_layer_of(receiver).no_next_drawable_timeout == 0)
 }
 
+unsafe extern "C" fn set_colorspace(
+    receiver: Id,
+    _sel: Sel,
+    colorspace: corefoundation::base::CFTypeRef,
+) {
+    let layer = metal_layer_of(receiver);
+    if layer.colorspace == colorspace {
+        return;
+    }
+    let old = layer.colorspace;
+    layer.colorspace = match colorspace.is_null() {
+        true => std::ptr::null(),
+        // SAFETY: a live CGColorSpaceRef passed by the guest.
+        false => unsafe { corefoundation::api::CFRetain(colorspace) },
+    };
+    if !old.is_null() {
+        // SAFETY: previously retained by `-setColorspace:`.
+        unsafe { corefoundation::api::CFRelease(old) };
+    }
+}
+
+unsafe extern "C" fn colorspace(receiver: Id, _sel: Sel) -> corefoundation::base::CFTypeRef {
+    metal_layer_of(receiver).colorspace
+}
+
+unsafe extern "C" fn set_wants_extended_dynamic_range_content(
+    receiver: Id,
+    _sel: Sel,
+    value: u8,
+) {
+    metal_layer_of(receiver).wants_edr = u8::from(value != 0);
+}
+
+unsafe extern "C" fn wants_extended_dynamic_range_content(receiver: Id, _sel: Sel) -> u8 {
+    metal_layer_of(receiver).wants_edr
+}
+
+unsafe extern "C" fn set_presents_with_transaction(receiver: Id, _sel: Sel, value: u8) {
+    metal_layer_of(receiver).presents_with_transaction = u8::from(value != 0);
+}
+
+unsafe extern "C" fn presents_with_transaction(receiver: Id, _sel: Sel) -> u8 {
+    metal_layer_of(receiver).presents_with_transaction
+}
+
+unsafe extern "C" fn set_maximum_drawable_count(receiver: Id, _sel: Sel, count: u64) {
+    // Core Animation permits 2 or 3 drawables; clamp anything else cleanly.
+    metal_layer_of(receiver).maximum_drawable_count = count.clamp(2, 3);
+}
+
+unsafe extern "C" fn maximum_drawable_count(receiver: Id, _sel: Sel) -> u64 {
+    let count = metal_layer_of(receiver).maximum_drawable_count;
+    if count == 0 { 3 } else { count }
+}
+
 unsafe extern "C" fn backdrop_get_scale(receiver: Id, _sel: Sel) -> f64 {
     let backdrop = backdrop_layer_of(receiver);
     if backdrop.scale_set != 0 {
@@ -813,6 +887,7 @@ pub(crate) fn install() {
         "layer" => new_layer, c"@16@0:8";
     });
     methods!(class, {
+        "init" => init_layer, c"@16@0:8";
         "contentsScale" => contents_scale, c"d16@0:8";
         "setContentsScale:" => set_contents_scale, c"v24@0:8d16";
         "autoresizingMask" => autoresizing_mask, c"I16@0:8";
@@ -865,13 +940,14 @@ pub(crate) fn install() {
         "displaySyncEnabled" => display_sync_enabled, c"c16@0:8";
         "setAllowsNextDrawableTimeout:" => set_allows_next_drawable_timeout, c"v20@0:8c16";
         "allowsNextDrawableTimeout" => allows_next_drawable_timeout, c"c16@0:8";
-        // Presentation here never joins a Core Animation transaction, and
-        // every drawable is presented in the colour space it was drawn in.
-        "setPresentsWithTransaction:" => ignore_flag, c"v20@0:8c16";
-        "setColorspace:" => ignore_object, c"v24@0:8^{CGColorSpace=}16";
-        // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
-        // swapchain, and to YES only for an HDR composition it asked for.
-        "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
+        "setPresentsWithTransaction:" => set_presents_with_transaction, c"v20@0:8c16";
+        "presentsWithTransaction" => presents_with_transaction, c"c16@0:8";
+        "setColorspace:" => set_colorspace, c"v24@0:8^{CGColorSpace=}16";
+        "colorspace" => colorspace, c"^{CGColorSpace=}16@0:8";
+        "setWantsExtendedDynamicRangeContent:" => set_wants_extended_dynamic_range_content, c"v20@0:8c16";
+        "wantsExtendedDynamicRangeContent" => wants_extended_dynamic_range_content, c"c16@0:8";
+        "setMaximumDrawableCount:" => set_maximum_drawable_count, c"v24@0:8Q16";
+        "maximumDrawableCount" => maximum_drawable_count, c"Q16@0:8";
     });
     let backdrop = objc::class::lookup(c"CABackdropLayer").expect("declared before its methods");
     crate::props::properties!(backdrop, {
@@ -1247,6 +1323,83 @@ mod tests {
             assert!(!stored.is_null());
             assert_eq!(foundation::string::bytes(stored), b"liquid-glass-group");
             objc::arc::release(group);
+        }
+    }
+
+    #[test]
+    fn metal_layer_init_edr_rgba16float_and_colorspace_lifecycle() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
+        let layer = objc::object::create_instance(class, 0);
+        // SAFETY: standard CAMetalLayer Objective-C selectors.
+        unsafe {
+            let init: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let get_f64: unsafe extern "C" fn(Id, Sel) -> f64 =
+                std::mem::transmute(objc::msg::entry());
+            let get_bool: unsafe extern "C" fn(Id, Sel) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            let set_bool: unsafe extern "C" fn(Id, Sel, u8) =
+                std::mem::transmute(objc::msg::entry());
+            let get_u64: unsafe extern "C" fn(Id, Sel) -> u64 =
+                std::mem::transmute(objc::msg::entry());
+            let set_u64: unsafe extern "C" fn(Id, Sel, u64) =
+                std::mem::transmute(objc::msg::entry());
+            let get_cs: unsafe extern "C" fn(Id, Sel) -> corefoundation::base::CFTypeRef =
+                std::mem::transmute(objc::msg::entry());
+            let set_cs: unsafe extern "C" fn(Id, Sel, corefoundation::base::CFTypeRef) =
+                std::mem::transmute(objc::msg::entry());
+
+            assert_eq!(init(layer, objc::sel::get("init")), layer);
+            assert_eq!(get_f64(layer, objc::sel::get("contentsScale")), 1.0);
+            assert_eq!(get_bool(layer, objc::sel::get("isOpaque")), 1);
+            assert_eq!(get_u64(layer, objc::sel::get("pixelFormat")), 80);
+            assert_eq!(get_bool(layer, objc::sel::get("framebufferOnly")), 1);
+            assert_eq!(get_bool(layer, objc::sel::get("displaySyncEnabled")), 1);
+            assert_eq!(
+                get_bool(layer, objc::sel::get("allowsNextDrawableTimeout")),
+                1
+            );
+            assert_eq!(
+                get_bool(layer, objc::sel::get("wantsExtendedDynamicRangeContent")),
+                0
+            );
+            assert_eq!(get_bool(layer, objc::sel::get("presentsWithTransaction")), 0);
+            assert_eq!(get_u64(layer, objc::sel::get("maximumDrawableCount")), 3);
+            assert!(get_cs(layer, objc::sel::get("colorspace")).is_null());
+
+            // Configure Blender's EDR Metal viewport settings.
+            set_bool(
+                layer,
+                objc::sel::get("setWantsExtendedDynamicRangeContent:"),
+                1,
+            );
+            set_u64(layer, objc::sel::get("setPixelFormat:"), 115);
+            set_bool(layer, objc::sel::get("setDisplaySyncEnabled:"), 0);
+            set_bool(layer, objc::sel::get("setPresentsWithTransaction:"), 1);
+            set_u64(layer, objc::sel::get("setMaximumDrawableCount:"), 2);
+
+            assert_eq!(
+                get_bool(layer, objc::sel::get("wantsExtendedDynamicRangeContent")),
+                1
+            );
+            assert_eq!(get_u64(layer, objc::sel::get("pixelFormat")), 115);
+            assert_eq!(get_bool(layer, objc::sel::get("displaySyncEnabled")), 0);
+            assert_eq!(get_bool(layer, objc::sel::get("presentsWithTransaction")), 1);
+            assert_eq!(get_u64(layer, objc::sel::get("maximumDrawableCount")), 2);
+
+            let name = corefoundation::base::interned_name("kCGColorSpaceExtendedSRGB")
+                as corefoundation::base::CFTypeRef;
+            let cs = crate::graphics::CGColorSpaceCreateWithName(name);
+            assert!(!cs.is_null());
+            let before = corefoundation::api::CFGetRetainCount(cs);
+            set_cs(layer, objc::sel::get("setColorspace:"), cs);
+            assert_eq!(get_cs(layer, objc::sel::get("colorspace")), cs);
+            assert_eq!(corefoundation::api::CFGetRetainCount(cs), before + 1);
+
+            // Releasing the layer releases the retained colorspace cleanly.
+            objc::arc::release(layer);
+            assert_eq!(corefoundation::api::CFGetRetainCount(cs), before);
+            crate::graphics::CGColorSpaceRelease(cs);
         }
     }
 }

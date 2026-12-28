@@ -205,6 +205,7 @@ exports::exports! {
         "CGDisplayIsInMirrorSet" => screen::CGDisplayIsInMirrorSet,
         "CGSMainConnectionID" => screen::CGSMainConnectionID,
         "CGSSetWindowBackgroundBlurRadius" => screen::CGSSetWindowBackgroundBlurRadius,
+        "CGSGetCursorScale" => screen::CGSGetCursorScale,
         "CGDisplayCreateImage" => screen::CGDisplayCreateImage,
         "CGDisplayStreamCreate" => screen::CGDisplayStreamCreate,
         "CGDisplayStreamGetRunLoopSource" => screen::CGDisplayStreamGetRunLoopSource,
@@ -299,14 +300,20 @@ exports::exports! {
         "CGColorSpaceCreateWithName" => graphics::CGColorSpaceCreateWithName,
         "CGColorSpaceCreateDeviceRGB" => graphics::CGColorSpaceCreateDeviceRGB,
         "CGColorSpaceCreateDeviceGray" => graphics::CGColorSpaceCreateDeviceGray,
+        "CGColorSpaceCreateDeviceCMYK" => graphics::CGColorSpaceCreateDeviceCMYK,
         "CGColorSpaceCreateWithPlatformColorSpace" => graphics::CGColorSpaceCreateWithPlatformColorSpace,
         "CGColorSpaceCreatePattern" => graphics::CGColorSpaceCreatePattern,
         "CGColorSpaceGetNumberOfComponents" => graphics::CGColorSpaceGetNumberOfComponents,
+        "CGColorSpaceRetain" => graphics::CGColorSpaceRetain,
         "CGColorSpaceRelease" => graphics::CGColorSpaceRelease,
         "CGColorSpaceGetName" => graphics::CGColorSpaceGetName,
         "CGColorSpaceCopyName" => graphics::CGColorSpaceCopyName,
         "CGColorSpaceCopyPropertyList" => graphics::CGColorSpaceCopyPropertyList,
         "CGColorSpaceCopyICCData" => graphics::CGColorSpaceCopyICCData,
+        "CGColorSpaceUsesExtendedRange" => graphics::CGColorSpaceUsesExtendedRange,
+        "CGColorSpaceIsWideGamutRGB" => graphics::CGColorSpaceIsWideGamutRGB,
+        "CGColorSpaceUsesITUR_2100TF" => graphics::CGColorSpaceUsesITUR_2100TF,
+        "CGColorSpaceSupportsOutput" => graphics::CGColorSpaceSupportsOutput,
         "CGDataProviderCreateWithCFData" => graphics::CGDataProviderCreateWithCFData,
         "CGDataProviderCreateWithData" => graphics::CGDataProviderCreateWithData,
         "CGDataProviderCopyData" => graphics::CGDataProviderCopyData,
@@ -665,10 +672,82 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_kCATransactionAnimationDuration", "animationDuration"),
     ("_kCATransactionDisableActions", "disableActions"),
     ("_kCGColorSpaceGenericRGB", "kCGColorSpaceGenericRGB"),
+    (
+        "_kCGColorSpaceGenericRGBLinear",
+        "kCGColorSpaceGenericRGBLinear",
+    ),
+    ("_kCGColorSpaceGenericGray", "kCGColorSpaceGenericGray"),
+    (
+        "_kCGColorSpaceGenericGrayGamma2_2",
+        "kCGColorSpaceGenericGrayGamma2_2",
+    ),
+    ("_kCGColorSpaceExtendedGray", "kCGColorSpaceExtendedGray"),
+    ("_kCGColorSpaceLinearGray", "kCGColorSpaceLinearGray"),
+    (
+        "_kCGColorSpaceExtendedLinearGray",
+        "kCGColorSpaceExtendedLinearGray",
+    ),
+    ("_kCGColorSpaceGenericCMYK", "kCGColorSpaceGenericCMYK"),
+    ("_kCGColorSpaceGenericXYZ", "kCGColorSpaceGenericXYZ"),
+    ("_kCGColorSpaceGenericLab", "kCGColorSpaceGenericLab"),
+    ("_kCGColorSpaceAdobeRGB1998", "kCGColorSpaceAdobeRGB1998"),
+    ("_kCGColorSpaceROMMRGB", "kCGColorSpaceROMMRGB"),
+    ("_kCGColorSpaceDCIP3", "kCGColorSpaceDCIP3"),
+    ("_kCGColorSpaceACESCGLinear", "kCGColorSpaceACESCGLinear"),
+    ("_kCGColorSpaceExtendedSRGB", "kCGColorSpaceExtendedSRGB"),
+    ("_kCGColorSpaceLinearSRGB", "kCGColorSpaceLinearSRGB"),
     ("_kCGColorSpaceDisplayP3", "kCGColorSpaceDisplayP3"),
+    (
+        "_kCGColorSpaceLinearDisplayP3",
+        "kCGColorSpaceLinearDisplayP3",
+    ),
+    (
+        "_kCGColorSpaceExtendedDisplayP3",
+        "kCGColorSpaceExtendedDisplayP3",
+    ),
+    (
+        "_kCGColorSpaceExtendedLinearDisplayP3",
+        "kCGColorSpaceExtendedLinearDisplayP3",
+    ),
     ("_kCGColorSpaceDisplayP3_HLG", "kCGColorSpaceDisplayP3_HLG"),
     ("_kCGColorSpaceDisplayP3_PQ", "kCGColorSpaceDisplayP3_PQ"),
+    (
+        "_kCGColorSpaceDisplayP3_PQ_EOTF",
+        "kCGColorSpaceDisplayP3_PQ_EOTF",
+    ),
+    ("_kCGColorSpaceITUR_709", "kCGColorSpaceITUR_709"),
+    ("_kCGColorSpaceITUR_709_PQ", "kCGColorSpaceITUR_709_PQ"),
+    ("_kCGColorSpaceITUR_709_HLG", "kCGColorSpaceITUR_709_HLG"),
+    ("_kCGColorSpaceCoreMedia709", "kCGColorSpaceCoreMedia709"),
     ("_kCGColorSpaceITUR_2020", "kCGColorSpaceITUR_2020"),
+    (
+        "_kCGColorSpaceITUR_2020_sRGBGamma",
+        "kCGColorSpaceITUR_2020_sRGBGamma",
+    ),
+    (
+        "_kCGColorSpaceLinearITUR_2020",
+        "kCGColorSpaceLinearITUR_2020",
+    ),
+    (
+        "_kCGColorSpaceExtendedITUR_2020",
+        "kCGColorSpaceExtendedITUR_2020",
+    ),
+    (
+        "_kCGColorSpaceExtendedLinearITUR_2020",
+        "kCGColorSpaceExtendedLinearITUR_2020",
+    ),
+    (
+        "_kCGColorSpaceITUR_2020_PQ",
+        "kCGColorSpaceITUR_2020_PQ",
+    ),
+    (
+        "_kCGColorSpaceITUR_2020_PQ_EOTF",
+        "kCGColorSpaceITUR_2020_PQ_EOTF",
+    ),
+    (
+        "_kCGColorSpaceITUR_2020_HLG",
+        "kCGColorSpaceITUR_2020_HLG",
+    ),
     ("_kCGColorSpaceITUR_2100_HLG", "kCGColorSpaceITUR_2100_HLG"),
     ("_kCGDisplayStreamShowCursor", "kCGDisplayStreamShowCursor"),
     ("_kCGWindowBounds", "kCGWindowBounds"),
@@ -1479,10 +1558,111 @@ mod tests {
             screen::CGRestorePermanentDisplayConfiguration();
             assert_ne!(screen::CGSMainConnectionID(), 0);
             assert_eq!(screen::CGSSetWindowBackgroundBlurRadius(1, 1, 12), 0);
+            let mut cursor_scale = 0.0f64;
+            assert_eq!(
+                screen::CGSGetCursorScale(screen::CGSMainConnectionID(), &mut cursor_scale),
+                0
+            );
+            assert_eq!(cursor_scale, 1.0);
+            assert_ne!(
+                screen::CGSGetCursorScale(screen::CGSMainConnectionID(), std::ptr::null_mut()),
+                0
+            );
             assert_eq!(
                 screen::ColorSyncIterateDeviceProfiles(std::ptr::null(), std::ptr::null_mut()),
                 1
             );
         }
+    }
+
+    #[test]
+    fn cg_color_space_constants_and_create_with_name() {
+        bootstrap();
+        let symbols = data_symbols();
+        let expected_spaces = [
+            ("_kCGColorSpaceSRGB", 3usize, false, false),
+            ("_kCGColorSpaceExtendedSRGB", 3, true, false),
+            ("_kCGColorSpaceExtendedLinearSRGB", 3, true, false),
+            ("_kCGColorSpaceLinearSRGB", 3, false, false),
+            ("_kCGColorSpaceDisplayP3", 3, false, true),
+            ("_kCGColorSpaceExtendedDisplayP3", 3, true, true),
+            ("_kCGColorSpaceExtendedLinearDisplayP3", 3, true, true),
+            ("_kCGColorSpaceLinearDisplayP3", 3, false, true),
+            ("_kCGColorSpaceGenericRGB", 3, false, false),
+            ("_kCGColorSpaceGenericRGBLinear", 3, false, false),
+            ("_kCGColorSpaceGenericGray", 1, false, false),
+            ("_kCGColorSpaceGenericGrayGamma2_2", 1, false, false),
+            ("_kCGColorSpaceGenericCMYK", 4, false, false),
+            ("_kCGColorSpaceITUR_2020", 3, false, true),
+            ("_kCGColorSpaceExtendedLinearITUR_2020", 3, true, true),
+            ("_kCGColorSpaceITUR_709", 3, false, false),
+            ("_kCGColorSpaceDCIP3", 3, false, true),
+            ("_kCGColorSpaceACESCGLinear", 3, false, true),
+            ("_kCGColorSpaceITUR_2100_PQ", 3, false, true),
+            ("_kCGColorSpaceITUR_2100_HLG", 3, false, true),
+        ];
+
+        for (symbol, components, extended, wide_gamut) in expected_spaces {
+            let addr = symbols
+                .iter()
+                .find_map(|(name, addr)| (name == symbol).then_some(*addr))
+                .unwrap_or_else(|| panic!("missing CoreGraphics color space symbol {symbol}"));
+            assert_ne!(addr, 0, "{symbol} global cell must be non-null");
+            // SAFETY: global_cell stores a pointer to an immortal CFStringRef.
+            unsafe {
+                let cf_name = *(addr as *const corefoundation::base::CFTypeRef);
+                assert!(!cf_name.is_null(), "{symbol} CFStringRef must be non-null");
+                let cs = graphics::CGColorSpaceCreateWithName(cf_name);
+                assert!(!cs.is_null(), "CGColorSpaceCreateWithName failed for {symbol}");
+                assert_eq!(
+                    graphics::CGColorSpaceGetNumberOfComponents(cs),
+                    components,
+                    "component count for {symbol}"
+                );
+                assert_eq!(
+                    graphics::CGColorSpaceGetName(cs),
+                    cf_name,
+                    "name round-trip for {symbol}"
+                );
+                assert_eq!(
+                    graphics::CGColorSpaceUsesExtendedRange(cs),
+                    extended,
+                    "extended range for {symbol}"
+                );
+                assert_eq!(
+                    graphics::CGColorSpaceIsWideGamutRGB(cs),
+                    wide_gamut,
+                    "wide gamut for {symbol}"
+                );
+                assert!(graphics::CGColorSpaceSupportsOutput(cs));
+                let retained = graphics::CGColorSpaceRetain(cs);
+                assert_eq!(retained, cs);
+                graphics::CGColorSpaceRelease(retained);
+                graphics::CGColorSpaceRelease(cs);
+            }
+        }
+
+        // Null name returns NULL.
+        // SAFETY: explicit null check.
+        assert!(unsafe { graphics::CGColorSpaceCreateWithName(std::ptr::null()) }.is_null());
+
+        // NSColorSampler is exported and instantiable.
+        assert!(
+            symbols
+                .iter()
+                .any(|(name, _)| name == "_OBJC_CLASS_$_NSColorSampler")
+        );
+        let sampler_cls = objc::class::lookup(c"NSColorSampler").expect("NSColorSampler");
+        let sampler = objc::object::create_instance(sampler_cls, 0);
+        // SAFETY: calling with nil handler is a safe no-op.
+        unsafe {
+            objc::msg_send!(
+                sampler,
+                objc::sel::get("showSamplerWithSelectionHandler:"),
+                std::ptr::null_mut::<std::ffi::c_void>() => objc::object::Id;
+                ()
+            );
+        }
+        objc::arc::release(sampler);
     }
 }

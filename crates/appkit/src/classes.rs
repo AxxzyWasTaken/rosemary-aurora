@@ -38,6 +38,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSSavePanel", Some("NSPanel"), 0),
     ("NSOpenPanel", Some("NSSavePanel"), 0),
     ("NSColorPanel", Some("NSPanel"), 0),
+    ("NSColorSampler", None, 0),
     ("NSWindowController", Some("NSResponder"), 0),
     ("NSViewController", Some("NSResponder"), 0),
     ("NSController", None, 0),

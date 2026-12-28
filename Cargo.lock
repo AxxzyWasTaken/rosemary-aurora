@@ -912,6 +912,7 @@ dependencies = [
 name = "corevideo"
 version = "0.6.1-quadra.3"
 dependencies = [
+ "appkit",
  "corefoundation",
  "darwin",
  "exports",

@@ -373,6 +373,10 @@ pub fn bootstrap() {
                 c"Q16@0:8";
             "newBinaryArchiveWithDescriptor:error:" => new_binary_archive, c"@32@0:8@16^@24";
             "newResidencySetWithDescriptor:error:" => new_residency_set, c"@32@0:8@16^@24";
+            "newCounterSampleBufferWithDescriptor:error:" => new_counter_sample_buffer,
+                c"@32@0:8@16^@24";
+            "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:"
+                => new_indirect_command_buffer, c"@40@0:8@16Q24Q32";
         });
         // Encoders on one device run in order behind full barriers, so a fence
         // has nothing to carry: it is an object to pass back and nothing more.
@@ -521,6 +525,240 @@ fn install_stubs() {
         "setDestination:" => no_op, c"v24@0:8q16";
         "outputURL" => nil, c"@16@0:8";
         "setOutputURL:" => no_op, c"v24@0:8@16";
+    });
+
+    #[derive(Clone, Copy)]
+    struct CounterSampleBufferDescriptor {
+        counter_set: Id,
+        label: Id,
+        storage_mode: u64,
+        sample_count: u64,
+    }
+    impl Default for CounterSampleBufferDescriptor {
+        fn default() -> Self {
+            Self {
+                counter_set: std::ptr::null_mut(),
+                label: std::ptr::null_mut(),
+                storage_mode: MTL_STORAGE_MODE_SHARED,
+                sample_count: 0,
+            }
+        }
+    }
+    unsafe extern "C" fn csb_init(receiver: Id, _sel: Sel) -> Id {
+        unsafe { object::init(receiver, CounterSampleBufferDescriptor::default()) };
+        receiver
+    }
+    unsafe extern "C" fn csb_dealloc(receiver: Id, _sel: Sel) {
+        let body = unsafe { object::body::<CounterSampleBufferDescriptor>(receiver) };
+        objc::arc::release(std::mem::replace(&mut body.counter_set, std::ptr::null_mut()));
+        objc::arc::release(std::mem::replace(&mut body.label, std::ptr::null_mut()));
+        objc::arc::finalize(receiver);
+    }
+    unsafe extern "C" fn csb_copy(receiver: Id, _sel: Sel, _zone: *mut std::ffi::c_void) -> Id {
+        let body = unsafe { *object::body_ref::<CounterSampleBufferDescriptor>(receiver) };
+        object::make(
+            c"MTLCounterSampleBufferDescriptor",
+            CounterSampleBufferDescriptor {
+                counter_set: objc::arc::retain(body.counter_set),
+                label: objc::arc::retain(body.label),
+                storage_mode: body.storage_mode,
+                sample_count: body.sample_count,
+            },
+        )
+    }
+    unsafe extern "C" fn csb_counter_set(receiver: Id, _sel: Sel) -> Id {
+        unsafe { object::body_ref::<CounterSampleBufferDescriptor>(receiver) }.counter_set
+    }
+    unsafe extern "C" fn csb_set_counter_set(receiver: Id, _sel: Sel, value: Id) {
+        let body = unsafe { object::body::<CounterSampleBufferDescriptor>(receiver) };
+        if body.counter_set != value {
+            let old = body.counter_set;
+            body.counter_set = objc::arc::retain(value);
+            objc::arc::release(old);
+        }
+    }
+    unsafe extern "C" fn csb_label(receiver: Id, _sel: Sel) -> Id {
+        unsafe { object::body_ref::<CounterSampleBufferDescriptor>(receiver) }.label
+    }
+    unsafe extern "C" fn csb_set_label(receiver: Id, _sel: Sel, value: Id) {
+        let body = unsafe { object::body::<CounterSampleBufferDescriptor>(receiver) };
+        if body.label != value {
+            let old = body.label;
+            body.label = objc::arc::retain(value);
+            objc::arc::release(old);
+        }
+    }
+    unsafe extern "C" fn csb_storage_mode(receiver: Id, _sel: Sel) -> u64 {
+        unsafe { object::body_ref::<CounterSampleBufferDescriptor>(receiver) }.storage_mode
+    }
+    unsafe extern "C" fn csb_set_storage_mode(receiver: Id, _sel: Sel, value: u64) {
+        unsafe { object::body::<CounterSampleBufferDescriptor>(receiver) }.storage_mode = value;
+    }
+    unsafe extern "C" fn csb_sample_count(receiver: Id, _sel: Sel) -> u64 {
+        unsafe { object::body_ref::<CounterSampleBufferDescriptor>(receiver) }.sample_count
+    }
+    unsafe extern "C" fn csb_set_sample_count(receiver: Id, _sel: Sel, value: u64) {
+        unsafe { object::body::<CounterSampleBufferDescriptor>(receiver) }.sample_count = value;
+    }
+
+    let counter_sample_buffer =
+        object::register::<CounterSampleBufferDescriptor>(c"MTLCounterSampleBufferDescriptor");
+    methods!(counter_sample_buffer, {
+        "init" => csb_init, c"@16@0:8";
+        "dealloc" => csb_dealloc, c"v16@0:8";
+        "copyWithZone:" => csb_copy, c"@24@0:8^{_NSZone=}16";
+        "counterSet" => csb_counter_set, c"@16@0:8";
+        "setCounterSet:" => csb_set_counter_set, c"v24@0:8@16";
+        "label" => csb_label, c"@16@0:8";
+        "setLabel:" => csb_set_label, c"v24@0:8@16";
+        "storageMode" => csb_storage_mode, c"Q16@0:8";
+        "setStorageMode:" => csb_set_storage_mode, c"v24@0:8Q16";
+        "sampleCount" => csb_sample_count, c"Q16@0:8";
+        "setSampleCount:" => csb_set_sample_count, c"v24@0:8Q16";
+    });
+
+    #[derive(Clone, Copy, Default)]
+    struct IndirectCommandBufferDescriptor {
+        command_types: u64,
+        inherit_pipeline_state: u8,
+        inherit_buffers: u8,
+        support_ray_tracing: u8,
+        support_dynamic_attribute_stride: u8,
+        support_color_attachment_mapping: u8,
+        max_vertex_buffer_bind_count: u64,
+        max_fragment_buffer_bind_count: u64,
+        max_kernel_buffer_bind_count: u64,
+        max_kernel_threadgroup_memory_bind_count: u64,
+        max_object_buffer_bind_count: u64,
+        max_mesh_buffer_bind_count: u64,
+        max_object_threadgroup_memory_bind_count: u64,
+    }
+    unsafe extern "C" fn icb_init(receiver: Id, _sel: Sel) -> Id {
+        unsafe {
+            object::init(
+                receiver,
+                IndirectCommandBufferDescriptor {
+                    inherit_buffers: 1,
+                    ..Default::default()
+                },
+            )
+        };
+        receiver
+    }
+    unsafe extern "C" fn icb_copy(receiver: Id, _sel: Sel, _zone: *mut std::ffi::c_void) -> Id {
+        let body = unsafe { *object::body_ref::<IndirectCommandBufferDescriptor>(receiver) };
+        object::make(c"MTLIndirectCommandBufferDescriptor", body)
+    }
+    macro_rules! icb_u64_prop {
+        ($get:ident, $set:ident, $field:ident) => {
+            unsafe extern "C" fn $get(receiver: Id, _sel: Sel) -> u64 {
+                unsafe { object::body_ref::<IndirectCommandBufferDescriptor>(receiver) }.$field
+            }
+            unsafe extern "C" fn $set(receiver: Id, _sel: Sel, value: u64) {
+                unsafe { object::body::<IndirectCommandBufferDescriptor>(receiver) }.$field = value;
+            }
+        };
+    }
+    macro_rules! icb_bool_prop {
+        ($get:ident, $set:ident, $field:ident) => {
+            unsafe extern "C" fn $get(receiver: Id, _sel: Sel) -> u8 {
+                unsafe { object::body_ref::<IndirectCommandBufferDescriptor>(receiver) }.$field
+            }
+            unsafe extern "C" fn $set(receiver: Id, _sel: Sel, value: u8) {
+                unsafe { object::body::<IndirectCommandBufferDescriptor>(receiver) }.$field =
+                    u8::from(value != 0);
+            }
+        };
+    }
+    icb_u64_prop!(icb_command_types, icb_set_command_types, command_types);
+    icb_bool_prop!(
+        icb_inherit_pipeline_state,
+        icb_set_inherit_pipeline_state,
+        inherit_pipeline_state
+    );
+    icb_bool_prop!(icb_inherit_buffers, icb_set_inherit_buffers, inherit_buffers);
+    icb_bool_prop!(
+        icb_support_ray_tracing,
+        icb_set_support_ray_tracing,
+        support_ray_tracing
+    );
+    icb_bool_prop!(
+        icb_support_dynamic_attribute_stride,
+        icb_set_support_dynamic_attribute_stride,
+        support_dynamic_attribute_stride
+    );
+    icb_bool_prop!(
+        icb_support_color_attachment_mapping,
+        icb_set_support_color_attachment_mapping,
+        support_color_attachment_mapping
+    );
+    icb_u64_prop!(
+        icb_max_vertex_buffer_bind_count,
+        icb_set_max_vertex_buffer_bind_count,
+        max_vertex_buffer_bind_count
+    );
+    icb_u64_prop!(
+        icb_max_fragment_buffer_bind_count,
+        icb_set_max_fragment_buffer_bind_count,
+        max_fragment_buffer_bind_count
+    );
+    icb_u64_prop!(
+        icb_max_kernel_buffer_bind_count,
+        icb_set_max_kernel_buffer_bind_count,
+        max_kernel_buffer_bind_count
+    );
+    icb_u64_prop!(
+        icb_max_kernel_tg_bind_count,
+        icb_set_max_kernel_tg_bind_count,
+        max_kernel_threadgroup_memory_bind_count
+    );
+    icb_u64_prop!(
+        icb_max_object_buffer_bind_count,
+        icb_set_max_object_buffer_bind_count,
+        max_object_buffer_bind_count
+    );
+    icb_u64_prop!(
+        icb_max_mesh_buffer_bind_count,
+        icb_set_max_mesh_buffer_bind_count,
+        max_mesh_buffer_bind_count
+    );
+    icb_u64_prop!(
+        icb_max_object_tg_bind_count,
+        icb_set_max_object_tg_bind_count,
+        max_object_threadgroup_memory_bind_count
+    );
+
+    let indirect_cmd_buffer =
+        object::register::<IndirectCommandBufferDescriptor>(c"MTLIndirectCommandBufferDescriptor");
+    methods!(indirect_cmd_buffer, {
+        "init" => icb_init, c"@16@0:8";
+        "copyWithZone:" => icb_copy, c"@24@0:8^{_NSZone=}16";
+        "commandTypes" => icb_command_types, c"Q16@0:8";
+        "setCommandTypes:" => icb_set_command_types, c"v24@0:8Q16";
+        "inheritPipelineState" => icb_inherit_pipeline_state, c"B16@0:8";
+        "setInheritPipelineState:" => icb_set_inherit_pipeline_state, c"v20@0:8B16";
+        "inheritBuffers" => icb_inherit_buffers, c"B16@0:8";
+        "setInheritBuffers:" => icb_set_inherit_buffers, c"v20@0:8B16";
+        "maxVertexBufferBindCount" => icb_max_vertex_buffer_bind_count, c"Q16@0:8";
+        "setMaxVertexBufferBindCount:" => icb_set_max_vertex_buffer_bind_count, c"v24@0:8Q16";
+        "maxFragmentBufferBindCount" => icb_max_fragment_buffer_bind_count, c"Q16@0:8";
+        "setMaxFragmentBufferBindCount:" => icb_set_max_fragment_buffer_bind_count, c"v24@0:8Q16";
+        "maxKernelBufferBindCount" => icb_max_kernel_buffer_bind_count, c"Q16@0:8";
+        "setMaxKernelBufferBindCount:" => icb_set_max_kernel_buffer_bind_count, c"v24@0:8Q16";
+        "maxKernelThreadgroupMemoryBindCount" => icb_max_kernel_tg_bind_count, c"Q16@0:8";
+        "setMaxKernelThreadgroupMemoryBindCount:" => icb_set_max_kernel_tg_bind_count, c"v24@0:8Q16";
+        "maxObjectBufferBindCount" => icb_max_object_buffer_bind_count, c"Q16@0:8";
+        "setMaxObjectBufferBindCount:" => icb_set_max_object_buffer_bind_count, c"v24@0:8Q16";
+        "maxMeshBufferBindCount" => icb_max_mesh_buffer_bind_count, c"Q16@0:8";
+        "setMaxMeshBufferBindCount:" => icb_set_max_mesh_buffer_bind_count, c"v24@0:8Q16";
+        "maxObjectThreadgroupMemoryBindCount" => icb_max_object_tg_bind_count, c"Q16@0:8";
+        "setMaxObjectThreadgroupMemoryBindCount:" => icb_set_max_object_tg_bind_count, c"v24@0:8Q16";
+        "supportRayTracing" => icb_support_ray_tracing, c"B16@0:8";
+        "setSupportRayTracing:" => icb_set_support_ray_tracing, c"v20@0:8B16";
+        "supportDynamicAttributeStride" => icb_support_dynamic_attribute_stride, c"B16@0:8";
+        "setSupportDynamicAttributeStride:" => icb_set_support_dynamic_attribute_stride, c"v20@0:8B16";
+        "supportColorAttachmentMapping" => icb_support_color_attachment_mapping, c"B16@0:8";
+        "setSupportColorAttachmentMapping:" => icb_set_support_color_attachment_mapping, c"v20@0:8B16";
     });
 }
 

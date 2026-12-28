@@ -1138,6 +1138,9 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
     ("_kCVImageBufferColorPrimaries_ITU_R_709_2", "ITU_R_709_2"),
     ("_kCVImageBufferColorPrimaries_EBU_3213", "EBU_3213"),
     ("_kCVImageBufferColorPrimaries_SMPTE_C", "SMPTE_C"),
+    ("_kCVImageBufferColorPrimaries_P22", "P22"),
+    ("_kCVImageBufferColorPrimaries_DCI_P3", "DCI_P3"),
+    ("_kCVImageBufferColorPrimaries_P3_D65", "P3_D65"),
     ("_kCVImageBufferColorPrimaries_ITU_R_2020", "ITU_R_2020"),
     (
         "_kCVImageBufferTransferFunctionKey",
@@ -1148,11 +1151,19 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "_kCVImageBufferTransferFunction_SMPTE_240M_1995",
         "SMPTE_240M_1995",
     ),
+    ("_kCVImageBufferTransferFunction_UseGamma", "UseGamma"),
+    ("_kCVImageBufferTransferFunction_EBU_3213", "EBU_3213"),
+    ("_kCVImageBufferTransferFunction_SMPTE_C", "SMPTE_C"),
     ("_kCVImageBufferTransferFunction_ITU_R_2020", "ITU_R_2020"),
     ("_kCVImageBufferTransferFunction_sRGB", "IEC_sRGB"),
+    ("_kCVImageBufferTransferFunction_Linear", "Linear"),
     (
         "_kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ",
         "SMPTE_ST_2084_PQ",
+    ),
+    (
+        "_kCVImageBufferTransferFunction_SMPTE_ST_428_1",
+        "SMPTE_ST_428_1",
     ),
     (
         "_kCVImageBufferTransferFunction_ITU_R_2100_HLG",
