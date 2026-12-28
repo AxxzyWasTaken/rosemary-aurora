@@ -63,6 +63,41 @@ pub struct DscExportsTrieLoc {
     pub size: usize,
 }
 
+/// Initializer section encoding found inside a DSC Mach-O image.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DscInitKind {
+    /// `S_INIT_FUNC_OFFSETS` (`__TEXT.__init_offsets`): `u32` offsets from `__TEXT` base.
+    InitOffsets,
+    /// `S_MOD_INIT_FUNC_POINTERS` (`__DATA*.__mod_init_func`): `u64` function pointers.
+    ModInitFuncPointers,
+}
+
+/// One initializer section (`S_INIT_FUNC_OFFSETS` or `S_MOD_INIT_FUNC_POINTERS`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DscInitSection {
+    pub kind: DscInitKind,
+    pub vmaddr: u64,
+    pub size: u64,
+}
+
+/// Thread-local variable layout parsed from a DSC image's Mach-O sections
+/// (`S_THREAD_LOCAL_REGULAR`, `S_THREAD_LOCAL_ZEROFILL`,
+/// `S_THREAD_LOCAL_VARIABLES`, `S_THREAD_LOCAL_INIT_FUNCTION_POINTERS`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DscTlvInfo {
+    /// `(vmaddr, size)` of every `S_THREAD_LOCAL_VARIABLES` (`__thread_vars`) section.
+    pub thread_vars: Vec<(u64, u64)>,
+    /// `(vmaddr, size)` of `S_THREAD_LOCAL_REGULAR` (`__thread_data`), if any.
+    pub initial_va: u64,
+    pub initial_size: u64,
+    /// Total TLS block size (`__thread_data` + `__thread_bss` with alignment).
+    pub total_size: u64,
+    /// Alignment exponent (`1 << align`).
+    pub align: u32,
+    /// `(vmaddr, size)` of `S_THREAD_LOCAL_INIT_FUNCTION_POINTERS` (`__thread_init`), if any.
+    pub init_sections: Vec<(u64, u64)>,
+}
+
 /// Load-command summary parsed directly from a mapped DSC Mach-O header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DscMachOInfo {
@@ -78,6 +113,8 @@ pub struct DscMachOInfo {
     pub linkedit_vmsize: u64,
     pub linkedit_fileoff: u64,
     pub segments: Vec<DscImageSegment>,
+    pub init_sections: Vec<DscInitSection>,
+    pub tlv: DscTlvInfo,
     pub dependencies: Vec<DscImageDep>,
     pub reexports: Vec<String>,
     pub exports_trie: Option<DscExportsTrieLoc>,
@@ -123,6 +160,10 @@ impl DscMachOInfo {
         let mut text_vmsize = 0u64;
         let mut linkedit: Option<(u64, u64, u64)> = None;
         let mut segments = Vec::new();
+        let mut init_sections = Vec::new();
+        let mut tlv = DscTlvInfo::default();
+        let mut tlv_data: Option<(u64, u64, u32)> = None;
+        let mut tlv_bss: Option<(u64, u64, u32)> = None;
         let mut dependencies = Vec::new();
         let mut reexports = Vec::new();
         let mut exports_trie_cmd: Option<(u32, u32)> = None;
@@ -158,12 +199,56 @@ impl DscMachOInfo {
                     let filesize = view.u64(off + 48)?;
                     let maxprot = view.u32(off + 56)?;
                     let initprot = view.u32(off + 60)?;
+                    let nsects = view.u32(off + 64)? as usize;
 
                     if name == "__TEXT" {
                         text_vmaddr = vmaddr;
                         text_vmsize = vmsize;
                     } else if name == "__LINKEDIT" {
                         linkedit = Some((vmaddr, vmsize, fileoff));
+                    }
+                    let mut sec_off = off + c::SEGMENT_COMMAND_64_SIZE;
+                    for _ in 0..nsects {
+                        if sec_off + c::SECTION_64_SIZE > off + cmdsize {
+                            break;
+                        }
+                        let sec_addr = view.u64(sec_off + 32)?;
+                        let sec_size = view.u64(sec_off + 40)?;
+                        let sec_align = view.u32(sec_off + 52)?;
+                        let sec_flags = view.u32(sec_off + 64)?;
+                        let sec_type = (sec_flags & c::SECTION_TYPE) as u8;
+                        if sec_size > 0 {
+                            match sec_type {
+                                c::S_INIT_FUNC_OFFSETS => {
+                                    init_sections.push(DscInitSection {
+                                        kind: DscInitKind::InitOffsets,
+                                        vmaddr: sec_addr,
+                                        size: sec_size,
+                                    });
+                                }
+                                c::S_MOD_INIT_FUNC_POINTERS => {
+                                    init_sections.push(DscInitSection {
+                                        kind: DscInitKind::ModInitFuncPointers,
+                                        vmaddr: sec_addr,
+                                        size: sec_size,
+                                    });
+                                }
+                                c::S_THREAD_LOCAL_VARIABLES => {
+                                    tlv.thread_vars.push((sec_addr, sec_size));
+                                }
+                                c::S_THREAD_LOCAL_REGULAR => {
+                                    tlv_data = Some((sec_addr, sec_size, sec_align));
+                                }
+                                c::S_THREAD_LOCAL_ZEROFILL => {
+                                    tlv_bss = Some((sec_addr, sec_size, sec_align));
+                                }
+                                c::S_THREAD_LOCAL_INIT_FUNCTION_POINTERS => {
+                                    tlv.init_sections.push((sec_addr, sec_size));
+                                }
+                                _ => {}
+                            }
+                        }
+                        sec_off += c::SECTION_64_SIZE;
                     }
                     segments.push(DscImageSegment {
                         name,
@@ -218,6 +303,27 @@ impl DscMachOInfo {
             off += cmdsize;
         }
 
+        match (tlv_data, tlv_bss) {
+            (Some((d_va, d_sz, d_al)), Some((b_va, b_sz, b_al))) => {
+                tlv.initial_va = d_va;
+                tlv.initial_size = d_sz;
+                let end = b_va.saturating_add(b_sz);
+                tlv.total_size = end.saturating_sub(d_va).max(d_sz.saturating_add(b_sz));
+                tlv.align = d_al.max(b_al);
+            }
+            (Some((d_va, d_sz, d_al)), None) => {
+                tlv.initial_va = d_va;
+                tlv.initial_size = d_sz;
+                tlv.total_size = d_sz;
+                tlv.align = d_al;
+            }
+            (None, Some((_b_va, b_sz, b_al))) => {
+                tlv.total_size = b_sz;
+                tlv.align = b_al;
+            }
+            (None, None) => {}
+        }
+
         let (linkedit_vmaddr, linkedit_vmsize, linkedit_fileoff) = linkedit.unwrap_or((0, 0, 0));
         let slide = load_address.wrapping_sub(text_vmaddr);
         let exports_trie = exports_trie_cmd.or(dyld_info_exports).and_then(|(dataoff, datasize)| {
@@ -245,6 +351,8 @@ impl DscMachOInfo {
             linkedit_vmsize,
             linkedit_fileoff,
             segments,
+            init_sections,
+            tlv,
             dependencies,
             reexports,
             exports_trie,

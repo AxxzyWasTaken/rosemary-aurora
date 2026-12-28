@@ -372,6 +372,13 @@ impl Execution for Native {
         darwin::pthread::register_current();
         #[cfg(target_os = "macos")]
         crate::gui::install();
+        if crate::dsc::is_active() {
+            // Stock macOS DSC mode: bootstrap stock `libobjc.A.dylib::_objc_init`
+            // and activated framework initializers (`CoreFoundation`, etc.)
+            // instead of Rosemary's built-in Rust ObjC runtime.
+            crate::dsc::bootstrap_stock_runtime(self)?;
+            return Ok(());
+        }
         if crate::frameworks::using_builtin() {
             return self.realize_objc();
         }

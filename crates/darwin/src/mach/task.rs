@@ -68,6 +68,23 @@ pub extern "C" fn task_set_special_port(_task: Name, _which: i32, _port: Name) -
     KERN_NOT_RECEIVER
 }
 
+/// `kern_return_t task_restartable_ranges_register(task_t, task_restartable_range_array_t, mach_msg_type_number_t)`
+///
+/// Used by stock `libobjc.A.dylib::_objc_init()` to register lockless
+/// `objc_msgSend` restartable PC ranges with XNU. Succeeds as a no-op on Linux.
+pub extern "C" fn task_restartable_ranges_register(
+    _task: Name,
+    _ranges: *const core::ffi::c_void,
+    _count: u32,
+) -> i32 {
+    KERN_SUCCESS
+}
+
+/// `kern_return_t task_restartable_ranges_synchronize(task_t)`
+pub extern "C" fn task_restartable_ranges_synchronize(_task: Name) -> i32 {
+    KERN_SUCCESS
+}
+
 /// What a `..._set_exception_ports` call asked for.
 ///
 /// Kept so that the matching `..._get_exception_ports` answers with what the

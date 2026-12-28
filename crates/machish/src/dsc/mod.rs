@@ -19,8 +19,8 @@ pub use header::{
     DscSubCacheEntry, SubCacheEntryVersion,
 };
 pub use image::{
-    DscExportsTrieLoc, DscImageDep, DscImageIndex, DscImageSegment, DscMachOInfo,
-    lookup_export_trie,
+    DscExportsTrieLoc, DscImageDep, DscImageIndex, DscImageSegment, DscInitKind, DscInitSection,
+    DscMachOInfo, DscTlvInfo, lookup_export_trie,
 };
 pub use patch::{
     PatchApplyStats, PatchExport, PatchKind, PatchLocation, PatchMetadata, PatchTable,
@@ -32,7 +32,7 @@ pub use slide::{
 };
 
 #[cfg(feature = "std")]
-pub use mapping::{DscDiagnostics, DscMapping, DscResolvedSymbol};
+pub use mapping::{DscDiagnostics, DscMapping, DscObjcOpts, DscResolvedSymbol};
 
 /// Standard magic prefix for all `dyld_shared_cache` headers.
 pub const DSC_MAGIC_PREFIX: &[u8; 7] = b"dyld_v1";

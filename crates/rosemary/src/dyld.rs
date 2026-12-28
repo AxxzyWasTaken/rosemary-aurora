@@ -2795,6 +2795,12 @@ fn with_guest_image_at<R>(va: u64, f: impl FnOnce(u64, u64, &str) -> R) -> Optio
     }) {
         return Some(f(found.header, found.slide, &found.path));
     }
+    if crate::dsc::is_active()
+        && let Some(rt) = crate::dsc::runtime()
+        && let Some((_, img)) = rt.mapping().image_containing_va(va)
+    {
+        return Some(f(img.load_address, 0, &img.path));
+    }
     let vm = crate::thunk::current()?;
     containing(&vm.program.report, va).map(|i| f(i.base, i.slide, &i.path))
 }
@@ -3144,6 +3150,14 @@ pub(crate) mod entry {
         super::indexed_image(index).map_or(0, |(_, slide, _)| slide)
     }
 
+    /// `intptr_t _dyld_get_image_slide(const struct mach_header *mh)`
+    pub extern "C" fn dyld_get_image_slide(mh: u64) -> u64 {
+        if mh == 0 {
+            return 0;
+        }
+        super::with_guest_image_at(mh, |_, slide, _| slide).unwrap_or(0)
+    }
+
     /// `const char *_dyld_get_image_name(uint32_t)`
     pub extern "C" fn dyld_get_image_name(index: u32) -> u64 {
         super::indexed_image(index).map_or(0, |(_, _, path)| super::path_cstr(&path))
@@ -3195,6 +3209,12 @@ pub(crate) mod entry {
         }
         // SAFETY: the caller's NUL-terminated string.
         let text = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+            && rt.mapping().index().find_index(&text).is_some()
+        {
+            return true;
+        }
         if text.starts_with('/') && super::synthetic::provides_path(&text) {
             return true;
         }
@@ -3216,6 +3236,16 @@ pub(crate) mod entry {
     ///
     /// `length` is null or writable.
     pub unsafe extern "C" fn dyld_get_shared_cache_range(length: *mut u64) -> u64 {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            let hdr = rt.mapping().header();
+            if !length.is_null() {
+                // SAFETY: the caller's writable word.
+                unsafe { length.write_unaligned(hdr.shared_region_size) };
+            }
+            return hdr.shared_region_start;
+        }
         if !length.is_null() {
             // SAFETY: the caller's writable word.
             unsafe { length.write_unaligned(0) };
@@ -3225,14 +3255,710 @@ pub(crate) mod entry {
 
     /// `bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageID)`: an
     /// image ID numbers an image in the shared cache's Objective-C tables.
-    pub extern "C" fn dyld_is_preoptimized_objc_image_loaded(_image: u16) -> bool {
+    pub extern "C" fn dyld_is_preoptimized_objc_image_loaded(image: u16) -> bool {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            return rt.is_objc_image_id_loaded(image);
+        }
         false
+    }
+
+    /// `const void *_dyld_for_objc_header_opt_ro(void)`
+    pub extern "C" fn dyld_for_objc_header_opt_ro() -> u64 {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+            && let Some(opts) = rt.objc_opts()
+        {
+            return opts.header_info_ro_va;
+        }
+        0
+    }
+
+    /// `void *_dyld_for_objc_header_opt_rw(void)`
+    pub extern "C" fn dyld_for_objc_header_opt_rw() -> u64 {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+            && let Some(opts) = rt.objc_opts()
+        {
+            return opts.header_info_rw_va;
+        }
+        0
+    }
+
+    /// `bool _dyld_objc_uses_large_shared_cache(void)`
+    pub extern "C" fn dyld_objc_uses_large_shared_cache() -> bool {
+        crate::dsc::is_active()
+    }
+
+    /// `bool _dyld_shared_cache_optimized(void)`
+    pub extern "C" fn dyld_shared_cache_optimized() -> bool {
+        crate::dsc::is_active()
+    }
+
+    /// `bool _dyld_shared_cache_is_locally_built(void)`
+    pub extern "C" fn dyld_shared_cache_is_locally_built() -> bool {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            return rt.mapping().header().flags.locally_built_cache;
+        }
+        false
+    }
+
+    /// `uint64_t _dyld_shared_cache_get_base_address(void)`
+    pub extern "C" fn dyld_shared_cache_get_base_address() -> u64 {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            return rt.mapping().header().shared_region_start;
+        }
+        0
+    }
+
+    /// `const char *_dyld_shared_cache_real_path(const char *path)`
+    pub extern "C" fn dyld_shared_cache_real_path(path: u64) -> u64 {
+        path
+    }
+
+    /// `const char *_dyld_get_objc_selector(const char *selName)`
+    ///
+    /// # Safety
+    ///
+    /// `sel_name` is null or a NUL-terminated C string.
+    pub unsafe extern "C" fn dyld_get_objc_selector(sel_name: *const c_char) -> u64 {
+        if sel_name.is_null() {
+            return 0;
+        }
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            // SAFETY: caller passed a NUL-terminated selector name string.
+            let name = unsafe { CStr::from_ptr(sel_name) }.to_bytes();
+            if let Some(va) = rt.mapping().lookup_objc_selector(name) {
+                return va;
+            }
+        }
+        0
+    }
+
+    /// Invoke an Objective-C `void (^block)(void *obj, bool isLoaded, bool *stop)`
+    /// for every preoptimized DSC match `(obj_va, header_id)`.
+    fn invoke_objc_lookup_block(
+        rt: &crate::dsc::DscRuntime,
+        block: u64,
+        matches: &[(u64, u16)],
+    ) {
+        if block == 0 || matches.is_empty() {
+            return;
+        }
+        let Some(exec) = crate::exec::active() else {
+            return;
+        };
+        // SAFETY: `block` is a valid Objective-C Block_literal whose `invoke`
+        // function pointer sits at offset +16. Strip any arm64e PAC signature
+        // bits in the upper 16 bits before calling.
+        let raw_invoke = unsafe { ((block as usize + 16) as *const u64).read_unaligned() };
+        let invoke = raw_invoke & 0x0000_ffff_ffff_ffff;
+        if invoke == 0 {
+            return;
+        }
+        let mut stop: u8 = 0;
+        for &(obj_va, header_id) in matches {
+            let is_loaded = rt.is_objc_image_id_loaded(header_id);
+            let _ = exec.call(
+                invoke,
+                &[
+                    block,
+                    obj_va,
+                    u64::from(is_loaded),
+                    &raw mut stop as usize as u64,
+                ],
+            );
+            if stop != 0 {
+                break;
+            }
+        }
+    }
+
+    /// `void _dyld_for_each_objc_class(const char *className, void (^block)(...))`
+    ///
+    /// # Safety
+    ///
+    /// `name` is null or a NUL-terminated C string; `block` is null or a valid
+    /// Objective-C block literal.
+    pub unsafe extern "C" fn dyld_for_each_objc_class(name: *const c_char, block: u64) {
+        if name.is_null() || block == 0 {
+            return;
+        }
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            // SAFETY: caller passed a NUL-terminated class name string.
+            let cname = unsafe { CStr::from_ptr(name) }.to_bytes();
+            let matches = rt.mapping().lookup_objc_classes(cname);
+            invoke_objc_lookup_block(rt, block, &matches);
+        }
+    }
+
+    /// `void _dyld_for_each_objc_protocol(const char *protocolName, void (^block)(...))`
+    ///
+    /// # Safety
+    ///
+    /// `name` is null or a NUL-terminated C string; `block` is null or a valid
+    /// Objective-C block literal.
+    pub unsafe extern "C" fn dyld_for_each_objc_protocol(name: *const c_char, block: u64) {
+        if name.is_null() || block == 0 {
+            return;
+        }
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            // SAFETY: caller passed a NUL-terminated protocol name string.
+            let pname = unsafe { CStr::from_ptr(name) }.to_bytes();
+            let matches = rt.mapping().lookup_objc_protocols(pname);
+            invoke_objc_lookup_block(rt, block, &matches);
+        }
+    }
+
+    /// `uint32_t _dyld_objc_class_count(void)`
+    pub extern "C" fn dyld_objc_class_count() -> u32 {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            return rt.mapping().objc_class_count();
+        }
+        0
+    }
+
+    /// Minimal Objective-C block literal passed as the 3rd argument (`makeWritable`)
+    /// to `libobjc`'s `_dyld_objc_callbacks_v4::mapped` callback.
+    ///
+    /// Our mapped DSC `__DATA_CONST` / `__AUTH_CONST` pages are already
+    /// copy-on-write writable (`MAP_PRIVATE`), so `makeWritable(block, index)`
+    /// is a fast no-op returning `1`.
+    #[repr(C)]
+    struct DyldMakeWritableBlock {
+        isa: u64,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*const DyldMakeWritableBlock, u32) -> u32,
+        descriptor: u64,
+    }
+
+    extern "C" fn dyld_make_writable_noop(_block: *const DyldMakeWritableBlock, _index: u32) -> u32 {
+        1
+    }
+
+    static DYLD_MAKE_WRITABLE_BLOCK: DyldMakeWritableBlock = DyldMakeWritableBlock {
+        isa: 0,
+        flags: 0,
+        reserved: 0,
+        invoke: dyld_make_writable_noop,
+        descriptor: 0,
+    };
+
+    /// Exact 32-byte `_dyld_objc_notify_mapped_info` passed to `libobjc`'s
+    /// `mapped` callback (`_dyld_objc_callbacks_v2/v3/v4`).
+    #[repr(C)]
+    struct DyldObjcMappedInfo {
+        mh: u64,
+        path: u64,
+        section_location_metadata: u64,
+        flags: u64,
+    }
+
+    static OBJC_MAPPED_CB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OBJC_INIT_CB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OBJC_CALLBACKS_VERSION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    /// Notify stock `libobjc.A.dylib`'s registered `init` (`load_images`)
+    /// callback for a single DSC image right before its C++ initializers run.
+    /// This runs Objective-C `+load` methods (including `Foundation`'s
+    /// CoreFoundation <-> NSString/NSArray/NSDictionary toll-free bridge).
+    pub(crate) fn notify_dsc_image_init(mh: u64, path: &str) {
+        let init_cb = OBJC_INIT_CB.load(Ordering::Acquire);
+        if init_cb == 0 || mh == 0 {
+            return;
+        }
+        let version = OBJC_CALLBACKS_VERSION.load(Ordering::Acquire);
+        let Some(exec) = crate::exec::active() else {
+            return;
+        };
+        let path_ptr = super::path_cstr(path);
+        if version >= 3 {
+            let info = DyldObjcMappedInfo {
+                mh,
+                path: path_ptr,
+                section_location_metadata: 0,
+                flags: 0,
+            };
+            let _ = exec.call(init_cb, &[&raw const info as usize as u64]);
+        } else {
+            let _ = exec.call(init_cb, &[path_ptr, mh]);
+        }
+    }
+
+    /// Notify stock `libobjc.A.dylib`'s registered `mapped` callback about newly
+    /// opened DSC images (e.g. from `dlopen("Foundation.framework/Foundation")`).
+    pub(crate) fn notify_dsc_images_mapped(images: &[(u64, String)]) {
+        if images.is_empty() {
+            return;
+        }
+        let mapped = OBJC_MAPPED_CB.load(Ordering::Acquire);
+        if mapped == 0 {
+            return;
+        }
+        let version = OBJC_CALLBACKS_VERSION.load(Ordering::Acquire);
+        let Some(exec) = crate::exec::active() else {
+            return;
+        };
+        let infos: Vec<DyldObjcMappedInfo> = images
+            .iter()
+            .map(|(mh, path)| DyldObjcMappedInfo {
+                mh: *mh,
+                path: super::path_cstr(path),
+                section_location_metadata: 0,
+                flags: 0,
+            })
+            .collect();
+        if crate::dsc::diag_enabled() {
+            eprintln!(
+                "rosemary: dsc: notifying libobjc map_images with {} newly opened DSC image(s)",
+                infos.len()
+            );
+        }
+        if version <= 1 {
+            let paths: Vec<u64> = infos.iter().map(|i| i.path).collect();
+            let mhs: Vec<u64> = infos.iter().map(|i| i.mh).collect();
+            let _ = exec.call(
+                mapped,
+                &[
+                    infos.len() as u64,
+                    paths.as_ptr() as usize as u64,
+                    mhs.as_ptr() as usize as u64,
+                ],
+            );
+        } else {
+            let block_ptr = &raw const DYLD_MAKE_WRITABLE_BLOCK as usize as u64;
+            let _ = exec.call(
+                mapped,
+                &[infos.len() as u64, infos.as_ptr() as usize as u64, block_ptr],
+            );
+        }
+    }
+
+    /// `void _dyld_objc_register_callbacks(const _dyld_objc_callbacks *callbacks)`
+    ///
+    /// Called by stock `libobjc.A.dylib::_objc_init()` with a versioned callback
+    /// table (`v1..v4`). Invokes the `mapped` notifier immediately with all
+    /// currently activated DSC images so `libobjc` enters `_read_images`,
+    /// allocates `gdb_objc_realized_classes`, and links the preoptimized
+    /// `header_info_ro/rw` entries.
+    ///
+    /// # Safety
+    ///
+    /// `callbacks` is null or points to a valid `_dyld_objc_callbacks` struct.
+    pub unsafe extern "C" fn dyld_objc_register_callbacks(callbacks: *const u64) {
+        if callbacks.is_null() {
+            return;
+        }
+        // SAFETY: `callbacks` is a valid versioned `_dyld_objc_callbacks` struct.
+        let version = unsafe { callbacks.read_unaligned() };
+        let mapped = unsafe { callbacks.add(1).read_unaligned() };
+        let init_cb = unsafe { callbacks.add(2).read_unaligned() };
+        OBJC_CALLBACKS_VERSION.store(version, Ordering::Release);
+        OBJC_MAPPED_CB.store(mapped, Ordering::Release);
+        OBJC_INIT_CB.store(init_cb, Ordering::Release);
+        if crate::dsc::diag_enabled() {
+            eprintln!(
+                "rosemary: dsc: _dyld_objc_register_callbacks(version={version}, mapped={mapped:#x}, init={init_cb:#x})"
+            );
+        }
+        if mapped == 0 {
+            return;
+        }
+        let Some(exec) = crate::exec::active() else {
+            return;
+        };
+
+        let mut infos: Vec<DyldObjcMappedInfo> = Vec::new();
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            for (mh, path) in rt.activated_image_headers() {
+                infos.push(DyldObjcMappedInfo {
+                    mh,
+                    path: super::path_cstr(&path),
+                    section_location_metadata: 0,
+                    flags: 0,
+                });
+            }
+        }
+        if crate::dsc::diag_enabled() {
+            eprintln!(
+                "rosemary: dsc: notifying libobjc map_images with {} activated DSC image(s)",
+                infos.len()
+            );
+        }
+        if version <= 1 {
+            let paths: Vec<u64> = infos.iter().map(|i| i.path).collect();
+            let mhs: Vec<u64> = infos.iter().map(|i| i.mh).collect();
+            let _ = exec.call(
+                mapped,
+                &[
+                    infos.len() as u64,
+                    paths.as_ptr() as usize as u64,
+                    mhs.as_ptr() as usize as u64,
+                ],
+            );
+        } else {
+            let block_ptr = &raw const DYLD_MAKE_WRITABLE_BLOCK as usize as u64;
+            let _ = exec.call(
+                mapped,
+                &[infos.len() as u64, infos.as_ptr() as usize as u64, block_ptr],
+            );
+        }
+    }
+
+    /// `void _dyld_objc_notify_register(mapped, init, unmapped)`
+    pub extern "C" fn dyld_objc_notify_register(mapped: u64, _init: u64, _unmapped: u64) {
+        if mapped == 0 {
+            return;
+        }
+        if let Some(exec) = crate::exec::active() {
+            let _ = exec.call(mapped, &[0, 0, 0]);
+        }
+    }
+
+    /// `void _dyld_register_for_image_loads(void (*func)(const struct mach_header *, const char *, bool))`
+    pub extern "C" fn dyld_register_for_image_loads(_func: u64) {}
+
+    /// `void _dyld_register_for_bulk_image_loads(void (*func)(unsigned, const struct mach_header *[], const char *[]))`
+    pub extern "C" fn dyld_register_for_bulk_image_loads(_func: u64) {}
+
+    /// Two-register return struct `{ ptr, count }` matching AAPCS64 `(x0, x1)`.
+    #[repr(C)]
+    pub struct MsgSendOffsets {
+        pub ptr: u64,
+        pub count: u64,
+    }
+
+    /// `struct { const void *ptr; size_t count; } _dyld_get_lib_msg_send_offsets(void)`
+    ///
+    /// Returning `{ 0, 0 }` tells `libobjc.A.dylib::_objc_init()` to use the
+    /// default built-in `objc_msgSend` offset table cleanly.
+    pub extern "C" fn dyld_get_lib_msg_send_offsets() -> MsgSendOffsets {
+        MsgSendOffsets { ptr: 0, count: 0 }
+    }
+
+    /// `const struct mach_header *_dyld_get_prog_image_header(void)`
+    pub extern "C" fn dyld_get_prog_image_header() -> u64 {
+        super::MAIN_HEADER.load(Ordering::Acquire) as usize as u64
+    }
+
+    /// `bool _dyld_is_memory_immutable(const void *addr, size_t length)`
+    pub extern "C" fn dyld_is_memory_immutable(addr: u64, len: u64) -> bool {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+            && let Ok(n) = usize::try_from(len)
+            && let Some(seg) = rt.mapping().segment_containing(addr, n.max(1))
+        {
+            return !seg.writable;
+        }
+        false
+    }
+
+    /// `bool _dyld_get_shared_cache_uuid(uuid_t uuid_out)`
+    ///
+    /// # Safety
+    ///
+    /// `uuid_out` is null or points to 16 writable bytes.
+    pub unsafe extern "C" fn dyld_get_shared_cache_uuid(uuid_out: *mut u8) -> bool {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            if !uuid_out.is_null() {
+                // SAFETY: caller provided 16 writable bytes for `uuid_t`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        rt.mapping().header().uuid.as_ptr(),
+                        uuid_out,
+                        16,
+                    );
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// `bool _dyld_is_pseudodylib(const struct mach_header *mh)`
+    pub extern "C" fn dyld_is_pseudodylib(_mh: u64) -> bool {
+        false
+    }
+
+    /// `bool _dyld_has_preoptimized_swift_protocol_conformances(void)`
+    pub extern "C" fn dyld_has_preoptimized_swift_protocol_conformances() -> bool {
+        false
+    }
+
+    /// `const void *_dyld_find_protocol_conformance(...)`
+    pub extern "C" fn dyld_find_protocol_conformance(_a: u64, _b: u64, _c: u64) -> u64 {
+        0
+    }
+
+    /// `const void *_dyld_find_foreign_type_protocol_conformance(...)`
+    pub extern "C" fn dyld_find_foreign_type_protocol_conformance(
+        _a: u64,
+        _b: u64,
+        _c: u64,
+        _d: u64,
+    ) -> u64 {
+        0
+    }
+
+    /// `const void *_dyld_find_protocol_conformance_on_disk(...)`
+    pub extern "C" fn dyld_find_protocol_conformance_on_disk(_a: u64, _b: u64, _c: u64) -> u64 {
+        0
+    }
+
+    /// Two-register return struct `{ buffer, buffer_size }` matching AAPCS64 `(x0, x1)`
+    /// for `_dyld_lookup_section_info`.
+    #[repr(C)]
+    pub struct SectionLocationResult {
+        pub buffer: u64,
+        pub buffer_size: u64,
+    }
+
+    /// `_dyld_section_location_info_result _dyld_lookup_section_info(const struct mach_header *mh, dyld_section_location_info_t location_info, enum _dyld_section_location_kind kind)`
+    pub extern "C" fn dyld_lookup_section_info(
+        mh: u64,
+        _location_info: u64,
+        kind: u32,
+    ) -> SectionLocationResult {
+        if mh == 0 {
+            return SectionLocationResult {
+                buffer: 0,
+                buffer_size: 0,
+            };
+        }
+        let Some(sect_name) = (match kind {
+            0 => Some("__swift5_protos"),
+            1 => Some("__swift5_proto"),
+            2 => Some("__swift5_types"),
+            3 => Some("__swift5_replace"),
+            4 => Some("__swift5_replac2"),
+            5 => Some("__swift5_acfuncs"),
+            6 => Some("__objc_imageinfo"),
+            7 => Some("__objc_selrefs"),
+            8 => Some("__objc_msgrefs"),
+            9 => Some("__objc_classrefs"),
+            10 => Some("__objc_superrefs"),
+            11 => Some("__objc_protorefs"),
+            12 => Some("__objc_classlist"),
+            13 => Some("__objc_nlclslist"),
+            14 => Some("__objc_stublist"),
+            15 => Some("__objc_catlist"),
+            16 => Some("__objc_catlist2"),
+            17 => Some("__objc_nlcatlist"),
+            18 => Some("__objc_protolist"),
+            19 => Some("__objc_fork_ok"),
+            20 => Some("__objc_rawisa"),
+            _ => None,
+        }) else {
+            return SectionLocationResult {
+                buffer: 0,
+                buffer_size: 0,
+            };
+        };
+        let slide = super::with_guest_image_at(mh, |_, s, _| s).unwrap_or(0);
+        match super::section_in(mh, sect_name) {
+            Some((addr, size)) if size > 0 => SectionLocationResult {
+                buffer: addr.wrapping_add(slide),
+                buffer_size: size,
+            },
+            _ => SectionLocationResult {
+                buffer: 0,
+                buffer_size: 0,
+            },
+        }
+    }
+
+    /// `bool _dyld_has_fix_for_radar(const char *rdar)`
+    pub extern "C" fn dyld_has_fix_for_radar(_rdar: u64) -> bool {
+        true
+    }
+
+    /// `uint32_t _dyld_swift_optimizations_version(void)`
+    pub extern "C" fn dyld_swift_optimizations_version() -> u32 {
+        1
+    }
+
+    /// `void _dyld_visit_objc_classes(void (^callback)(const void *classPtr))`
+    pub extern "C" fn dyld_visit_objc_classes(_callback: u64) {}
+
+    /// `bool _dyld_shared_cache_will_check_for_image_overrides(void)`
+    pub extern "C" fn dyld_shared_cache_will_check_for_image_overrides() -> bool {
+        false
+    }
+
+    /// `const struct mach_header *_dyld_get_dyld_header(void)`
+    pub extern "C" fn dyld_get_dyld_header() -> u64 {
+        if crate::dsc::is_active()
+            && let Some(rt) = crate::dsc::runtime()
+        {
+            return rt.mapping().header().dyld_in_cache_mh;
+        }
+        0
+    }
+
+    /// `const void *_dyld_find_foreign_type_protocol_conformance_on_disk(...)`
+    pub extern "C" fn dyld_find_foreign_type_protocol_conformance_on_disk(
+        _a: u64,
+        _b: u64,
+        _c: u64,
+        _d: u64,
+    ) -> u64 {
+        0
     }
 
     /// `const void *_dyld_get_swift_prespecialized_data(void)`: the shared
     /// cache's table of prebuilt generic metadata.
     pub extern "C" fn dyld_get_swift_prespecialized_data() -> u64 {
         0
+    }
+
+    /// `void _dyld_stack_range(void **low, void **high)`
+    ///
+    /// Returns the low (limit) and high (base) bounds of the current thread's
+    /// stack. `libsystem_c.dylib`'s stack-frame validator calls this during
+    /// `libswift_Concurrency` initialization and verifies `low <= fp <= high`.
+    ///
+    /// # Safety
+    ///
+    /// `low` and `high` are either null or valid writable `u64` pointers.
+    pub unsafe extern "C" fn dyld_stack_range(low: *mut u64, high: *mut u64) {
+        let mut lo: u64 = 0;
+        let mut hi: u64 = 0;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let mut attr: libc::pthread_attr_t = core::mem::zeroed();
+            if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {
+                let mut addr: *mut libc::c_void = core::ptr::null_mut();
+                let mut size: libc::size_t = 0;
+                if libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0 {
+                    lo = addr as u64;
+                    hi = lo.wrapping_add(size as u64);
+                }
+                libc::pthread_attr_destroy(&mut attr);
+            }
+        }
+        if lo == 0 && hi == 0 {
+            let sp = &lo as *const u64 as u64;
+            lo = sp.saturating_sub(8 * 1024 * 1024);
+            hi = sp.saturating_add(64 * 1024);
+        }
+        if !low.is_null() {
+            unsafe { *low = lo };
+        }
+        if !high.is_null() {
+            unsafe { *high = hi };
+        }
+    }
+
+    /// Helper called by `dyld_lazy_load` to ensure a lazily-referenced DSC image
+    /// is activated and initialized, then mark its guard byte non-zero.
+    #[cfg(target_arch = "aarch64")]
+    extern "C" fn dyld_lazy_load_impl(flag_ptr: *mut u8, mh: u64) {
+        if crate::dsc::is_active()
+            && mh != 0
+            && let Some(rt) = crate::dsc::runtime()
+            && let Some(exec) = crate::exec::active()
+            && let Some(idx) = rt.mapping().index().find_by_load_address(mh)
+        {
+            let _ = rt.bootstrap_roots(&[idx], exec);
+        }
+        if !flag_ptr.is_null() {
+            // SAFETY: macOS 27.2 `__dyld_lazy_load` passes a writable guard slot
+            // in `__DATA` (zero-initialized). Writing byte 0 = 1 satisfies both
+            // `ldrb` and little-endian `ldr` fast-path checks without touching
+            // neighboring bytes.
+            unsafe { flag_ptr.write_volatile(1) };
+        }
+    }
+
+    /// `void _dyld_lazy_load(void *guard, const struct mach_header *mh)`
+    ///
+    /// macOS 27.2 lazy-load trampoline (`__dyld_lazy_load`) with a preserve-most
+    /// calling convention that preserves `x2..x15` and `q0..q31`.
+    #[cfg(target_arch = "aarch64")]
+    #[unsafe(naked)]
+    pub unsafe extern "C" fn dyld_lazy_load(_flag_ptr: *mut u8, _mh: u64) {
+        core::arch::naked_asm!(
+            "stp x14, x15, [sp, #-16]!",
+            "stp x12, x13, [sp, #-16]!",
+            "stp x10, x11, [sp, #-16]!",
+            "stp x8, x9, [sp, #-16]!",
+            "stp x6, x7, [sp, #-16]!",
+            "stp x4, x5, [sp, #-16]!",
+            "stp x2, x3, [sp, #-16]!",
+            "stp x29, x30, [sp, #-16]!",
+            "mov x29, sp",
+            "sub sp, sp, #0x200",
+            "stp q31, q30, [sp, #0]",
+            "stp q29, q28, [sp, #32]",
+            "stp q27, q26, [sp, #64]",
+            "stp q25, q24, [sp, #96]",
+            "stp q23, q22, [sp, #128]",
+            "stp q21, q20, [sp, #160]",
+            "stp q19, q18, [sp, #192]",
+            "stp q17, q16, [sp, #224]",
+            "stp q15, q14, [sp, #256]",
+            "stp q13, q12, [sp, #288]",
+            "stp q11, q10, [sp, #320]",
+            "stp q9, q8, [sp, #352]",
+            "stp q7, q6, [sp, #384]",
+            "stp q5, q4, [sp, #416]",
+            "stp q3, q2, [sp, #448]",
+            "stp q1, q0, [sp, #480]",
+            "bl {impl_fn}",
+            "ldp q1, q0, [sp, #480]",
+            "ldp q3, q2, [sp, #448]",
+            "ldp q5, q4, [sp, #416]",
+            "ldp q7, q6, [sp, #384]",
+            "ldp q9, q8, [sp, #352]",
+            "ldp q11, q10, [sp, #320]",
+            "ldp q13, q12, [sp, #288]",
+            "ldp q15, q14, [sp, #256]",
+            "ldp q17, q16, [sp, #224]",
+            "ldp q19, q18, [sp, #192]",
+            "ldp q21, q20, [sp, #160]",
+            "ldp q23, q22, [sp, #128]",
+            "ldp q25, q24, [sp, #96]",
+            "ldp q27, q26, [sp, #64]",
+            "ldp q29, q28, [sp, #32]",
+            "ldp q31, q30, [sp, #0]",
+            "add sp, sp, #0x200",
+            "ldp x29, x30, [sp], #16",
+            "ldp x2, x3, [sp], #16",
+            "ldp x4, x5, [sp], #16",
+            "ldp x6, x7, [sp], #16",
+            "ldp x8, x9, [sp], #16",
+            "ldp x10, x11, [sp], #16",
+            "ldp x12, x13, [sp], #16",
+            "ldp x14, x15, [sp], #16",
+            "ret",
+            impl_fn = sym dyld_lazy_load_impl,
+        );
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    pub unsafe extern "C" fn dyld_lazy_load(flag_ptr: *mut u8, _mh: u64) {
+        if !flag_ptr.is_null() {
+            unsafe { flag_ptr.write_volatile(1) };
+        }
     }
 
     /// `const void *_dyld_find_pointer_hash_table_entry(const void *table,
@@ -3822,7 +4548,7 @@ pub(crate) mod entry {
 
 /// Every name [`provider`] defines, the library that really exports it, and
 /// the function it binds to.
-fn entries() -> [(&'static str, &'static str, *const ()); 35] {
+fn entries() -> [(&'static str, &'static str, *const ()); 69] {
     [
         (
             "_NSAddImage",
@@ -3880,6 +4606,11 @@ fn entries() -> [(&'static str, &'static str, *const ()); 35] {
             entry::dyld_get_image_vmaddr_slide as *const (),
         ),
         (
+            "__dyld_get_image_slide",
+            library::DYLD,
+            entry::dyld_get_image_slide as *const (),
+        ),
+        (
             "__dyld_get_image_name",
             library::DYLD,
             entry::dyld_get_image_name as *const (),
@@ -3920,9 +4651,174 @@ fn entries() -> [(&'static str, &'static str, *const ()); 35] {
             entry::dyld_is_preoptimized_objc_image_loaded as *const (),
         ),
         (
+            "__dyld_for_objc_header_opt_ro",
+            library::DYLD,
+            entry::dyld_for_objc_header_opt_ro as *const (),
+        ),
+        (
+            "__dyld_for_objc_header_opt_rw",
+            library::DYLD,
+            entry::dyld_for_objc_header_opt_rw as *const (),
+        ),
+        (
+            "__dyld_objc_uses_large_shared_cache",
+            library::DYLD,
+            entry::dyld_objc_uses_large_shared_cache as *const (),
+        ),
+        (
+            "__dyld_shared_cache_optimized",
+            library::DYLD,
+            entry::dyld_shared_cache_optimized as *const (),
+        ),
+        (
+            "__dyld_shared_cache_is_locally_built",
+            library::DYLD,
+            entry::dyld_shared_cache_is_locally_built as *const (),
+        ),
+        (
+            "__dyld_shared_cache_get_base_address",
+            library::DYLD,
+            entry::dyld_shared_cache_get_base_address as *const (),
+        ),
+        (
+            "__dyld_shared_cache_real_path",
+            library::DYLD,
+            entry::dyld_shared_cache_real_path as *const (),
+        ),
+        (
+            "__dyld_get_objc_selector",
+            library::DYLD,
+            entry::dyld_get_objc_selector as *const (),
+        ),
+        (
+            "__dyld_for_each_objc_class",
+            library::DYLD,
+            entry::dyld_for_each_objc_class as *const (),
+        ),
+        (
+            "__dyld_for_each_objc_protocol",
+            library::DYLD,
+            entry::dyld_for_each_objc_protocol as *const (),
+        ),
+        (
+            "__dyld_objc_class_count",
+            library::DYLD,
+            entry::dyld_objc_class_count as *const (),
+        ),
+        (
+            "__dyld_objc_register_callbacks",
+            library::DYLD,
+            entry::dyld_objc_register_callbacks as *const (),
+        ),
+        (
+            "__dyld_objc_notify_register",
+            library::DYLD,
+            entry::dyld_objc_notify_register as *const (),
+        ),
+        (
+            "__dyld_register_for_image_loads",
+            library::DYLD,
+            entry::dyld_register_for_image_loads as *const (),
+        ),
+        (
+            "__dyld_register_for_bulk_image_loads",
+            library::DYLD,
+            entry::dyld_register_for_bulk_image_loads as *const (),
+        ),
+        (
+            "__dyld_get_lib_msg_send_offsets",
+            library::DYLD,
+            entry::dyld_get_lib_msg_send_offsets as *const (),
+        ),
+        (
+            "__dyld_get_prog_image_header",
+            library::DYLD,
+            entry::dyld_get_prog_image_header as *const (),
+        ),
+        (
+            "__dyld_is_memory_immutable",
+            library::DYLD,
+            entry::dyld_is_memory_immutable as *const (),
+        ),
+        (
+            "__dyld_get_shared_cache_uuid",
+            library::DYLD,
+            entry::dyld_get_shared_cache_uuid as *const (),
+        ),
+        (
+            "__dyld_is_pseudodylib",
+            library::DYLD,
+            entry::dyld_is_pseudodylib as *const (),
+        ),
+        (
+            "__dyld_has_preoptimized_swift_protocol_conformances",
+            library::DYLD,
+            entry::dyld_has_preoptimized_swift_protocol_conformances as *const (),
+        ),
+        (
+            "__dyld_find_protocol_conformance",
+            library::DYLD,
+            entry::dyld_find_protocol_conformance as *const (),
+        ),
+        (
+            "__dyld_find_foreign_type_protocol_conformance",
+            library::DYLD,
+            entry::dyld_find_foreign_type_protocol_conformance as *const (),
+        ),
+        (
+            "__dyld_find_protocol_conformance_on_disk",
+            library::DYLD,
+            entry::dyld_find_protocol_conformance_on_disk as *const (),
+        ),
+        (
+            "__dyld_find_foreign_type_protocol_conformance_on_disk",
+            library::DYLD,
+            entry::dyld_find_foreign_type_protocol_conformance_on_disk as *const (),
+        ),
+        (
+            "__dyld_lookup_section_info",
+            library::DYLD,
+            entry::dyld_lookup_section_info as *const (),
+        ),
+        (
+            "__dyld_has_fix_for_radar",
+            library::DYLD,
+            entry::dyld_has_fix_for_radar as *const (),
+        ),
+        (
+            "__dyld_swift_optimizations_version",
+            library::DYLD,
+            entry::dyld_swift_optimizations_version as *const (),
+        ),
+        (
+            "__dyld_visit_objc_classes",
+            library::DYLD,
+            entry::dyld_visit_objc_classes as *const (),
+        ),
+        (
+            "__dyld_shared_cache_will_check_for_image_overrides",
+            library::DYLD,
+            entry::dyld_shared_cache_will_check_for_image_overrides as *const (),
+        ),
+        (
+            "__dyld_get_dyld_header",
+            library::DYLD,
+            entry::dyld_get_dyld_header as *const (),
+        ),
+        (
             "__dyld_get_swift_prespecialized_data",
             library::DYLD,
             entry::dyld_get_swift_prespecialized_data as *const (),
+        ),
+        (
+            "__dyld_stack_range",
+            library::DYLD,
+            entry::dyld_stack_range as *const (),
+        ),
+        (
+            "__dyld_lazy_load",
+            library::DYLD,
+            entry::dyld_lazy_load as *const (),
         ),
         (
             "__dyld_find_pointer_hash_table_entry",

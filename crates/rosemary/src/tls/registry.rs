@@ -54,6 +54,33 @@ pub(super) fn add(image: &ImageReport, t: TlvTemplate) -> Result<Key, i32> {
     Ok(key)
 }
 
+/// Record a DSC image's thread-local block under a fresh Darwin key.
+pub(super) fn add_raw(
+    initial_va: u64,
+    initial_size: u64,
+    total_size: u64,
+    align: u32,
+    init_funcs: Vec<u64>,
+) -> Result<Key, i32> {
+    if total_size == 0 || total_size > MAX_BLOCK {
+        return Err(libc::EINVAL);
+    }
+    let key = Key::create(Some(free_block))?;
+    let entry = Image {
+        key,
+        initial_va,
+        initial_size: initial_size.min(total_size) as usize,
+        total_size: total_size as usize,
+        align: 1usize << align.min(16),
+        init_funcs: init_funcs.into(),
+    };
+    IMAGES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(entry);
+    Ok(key)
+}
+
 /// The image whose blocks hang off `key`.
 pub(super) fn by_key(key: u32) -> Option<Image> {
     IMAGES

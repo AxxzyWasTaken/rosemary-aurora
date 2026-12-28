@@ -2386,7 +2386,7 @@ fn typed_entry_points(t: &mut T) {
             String::new,
         );
         m::malloc_type_zone_free(zone, p, id);
-        let p = m::malloc_type_zone_malloc_with_options(zone, 64, 128, OPTION_CLEAR, id);
+        let p = m::malloc_type_zone_malloc_with_options(zone, 64, 128, id, OPTION_CLEAR);
         t.expect(
             (p as usize).is_multiple_of(64) && all_bytes(p, 128, 0),
             "malloc_type_zone_malloc_with_options",

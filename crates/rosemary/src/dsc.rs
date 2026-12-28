@@ -19,11 +19,12 @@
 //!   mapped DSC to guest binaries and `dlopen`/`dlsym`.
 //! - Logs concise startup and patching diagnostics when `ROSEMARY_DSC_DIAG=1`.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use machish::dsc::image::unversioned_framework_path;
-use machish::dsc::{DscMapping, PatchApplyStats};
+use machish::dsc::{DscMapping, DscObjcOpts, PatchApplyStats};
 use machish::exports::ExportKind;
 use machish::fixups::{LibraryRef, SymbolRef};
 use machish::resolve::{Resolved, SymbolKind, SymbolProvider};
@@ -92,6 +93,16 @@ pub struct DscRuntime {
     /// Image indices whose writable segments have been Slide-v5-rebased and
     /// made visible to flat lookups.
     activated: Mutex<Vec<u32>>,
+    /// Image indices whose Mach-O `__thread_vars` TLV descriptors have been
+    /// registered with Rosemary's TLS runtime.
+    tls_registered: Mutex<HashSet<u32>>,
+    /// Image indices already reported to stock `libobjc`'s `map_images` callback.
+    objc_mapped: Mutex<HashSet<u32>>,
+    /// Image indices whose static initializers (`__init_offsets` /
+    /// `__mod_init_func`) have already run in this process.
+    initialized: Mutex<HashSet<u32>>,
+    /// Whether stock `libobjc.A.dylib::_objc_init()` has been executed.
+    objc_initialized: AtomicBool,
     /// One-shot bottom-floor Patch Info application result.
     bottom_floor_patched: OnceLock<BottomFloorPatchSummary>,
 }
@@ -103,6 +114,10 @@ impl DscRuntime {
         Ok(Self {
             mapping,
             activated: Mutex::new(Vec::new()),
+            tls_registered: Mutex::new(HashSet::new()),
+            objc_mapped: Mutex::new(HashSet::new()),
+            initialized: Mutex::new(HashSet::new()),
+            objc_initialized: AtomicBool::new(false),
             bottom_floor_patched: OnceLock::new(),
         })
     }
@@ -157,6 +172,12 @@ impl DscRuntime {
                 "rosemary: dsc: dlopen {path} -> {} ({:#x})",
                 img.path, img.load_address
             );
+        }
+        if let Some(exec) = crate::exec::active()
+            && let Err(err) = self.bootstrap_roots(&[idx], exec)
+            && diag_enabled()
+        {
+            eprintln!("rosemary: dsc: dlopen bootstrap for {path} failed: {err}");
         }
         Some(img.load_address)
     }
@@ -255,6 +276,16 @@ impl DscRuntime {
                 let img_idx = i as u32;
                 let path = img.path.as_str();
                 let res = self.mapping.apply_image_patches(img_idx, |sym_name| {
+                    // Never overwrite stock Objective-C class/metaclass/ivar/ehtype
+                    // or block ISA symbols with Rosemary's built-in Rust `objc`
+                    // structs when stock `libobjc.A.dylib` is running: Apple's
+                    // `libobjc` expects its own macOS 27.2 `objc_class` layout.
+                    if sym_name.starts_with("_OBJC_")
+                        || sym_name.starts_with("__NSConcrete")
+                        || sym_name.starts_with("_NSConcrete")
+                    {
+                        return None;
+                    }
                     let two_level = SymbolRef {
                         name: sym_name,
                         library: LibraryRef::InstallName(path),
@@ -302,6 +333,292 @@ impl DscRuntime {
 
     pub fn locate(&self, va: u64) -> Option<String> {
         self.mapping.locate(va)
+    }
+
+    pub fn objc_opts(&self) -> Option<DscObjcOpts> {
+        self.mapping.objc_opts()
+    }
+
+    /// True if the preoptimized Objective-C `header_info_ro` entry `header_id`
+    /// corresponds to a DSC image that Rosemary has already finished mapping
+    /// into `libobjc`.
+    ///
+    /// Checking `objc_mapped` (updated right after `map_images` returns) rather
+    /// than `header_info_rw` bit 0 avoids false "Class X is implemented in both"
+    /// warnings while `libobjc`'s `_read_images` is still registering the batch
+    /// whose `header_info_rw` bits it just set.
+    pub fn is_objc_image_id_loaded(&self, header_id: u16) -> bool {
+        let Some(mh) = self.mapping.objc_header_info_ro_mh(header_id) else {
+            return false;
+        };
+        let Some(idx) = self.mapping.index().find_by_load_address(mh) else {
+            return false;
+        };
+        self.objc_mapped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&idx)
+    }
+
+    /// Bootstrap stock `libobjc.A.dylib::_objc_init()` and run Mach-O
+    /// initializers (`__TEXT.__init_offsets`, `__DATA*.__mod_init_func`) for
+    /// all currently activated non-bottom-floor DSC images in topological
+    /// dependency order.
+    pub fn bootstrap_stock_runtime(
+        &self,
+        exec: &dyn crate::exec::Execution,
+    ) -> Result<usize, crate::vm::VmError> {
+        let roots: Vec<u32> = self
+            .activated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.bootstrap_roots(&roots, exec)
+    }
+
+    /// Register TLS descriptors, notify `libobjc`, and run static initializers
+    /// for `roots` and all of their non-bottom-floor downward DSC dependencies
+    /// in topological post-order.
+    pub fn bootstrap_roots(
+        &self,
+        roots: &[u32],
+        exec: &dyn crate::exec::Execution,
+    ) -> Result<usize, crate::vm::VmError> {
+        if roots.is_empty() {
+            return Ok(0);
+        }
+
+        // Collect topological post-order of roots + non-bottom-floor downward deps.
+        let mut order = Vec::new();
+        let mut visiting = HashSet::new();
+        let mut visited = HashSet::new();
+        // `libSystem.B.dylib` (bottom-floor) re-exports `libsystem_blocks.dylib`,
+        // which defines the six stock `_NSConcrete*Block` / `__NSStackBlock__`
+        // Objective-C classes. Ensure it is mapped into `libobjc` before
+        // `CoreFoundation` initializes, otherwise `CoreFoundation` falls back
+        // to legacy 256-byte `objc_initializeClassPair(cls, cls + 0x80)` and
+        // corrupts `_Block_release_object` / `_Block_retain_object`.
+        if let Some(blocks_idx) = self
+            .mapping
+            .index()
+            .find_index("/usr/lib/system/libsystem_blocks.dylib")
+        {
+            self.collect_topo_deps(blocks_idx, &mut visiting, &mut visited, &mut order);
+        }
+        for &idx in roots {
+            self.collect_topo_deps(idx, &mut visiting, &mut visited, &mut order);
+        }
+        // `CoreFoundation`'s toll-free bridged classes (`__NSCFString`, etc.)
+        // inherit directly from `Foundation` (`NSMutableString` -> `NSString`)
+        // in the shared cache. Ensuring `Foundation` is mapped into `libobjc`
+        // alongside `CoreFoundation` guarantees `NSString`'s preoptimized
+        // `relative_list_list_t` base methods are marked loaded before
+        // `NSString` is ever realized.
+        if let Some(cf_idx) = self
+            .mapping
+            .index()
+            .find_index("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation")
+            && order.contains(&cf_idx)
+            && let Some(fnd_idx) = self
+                .mapping
+                .index()
+                .find_index("/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation")
+        {
+            self.collect_topo_deps(fnd_idx, &mut visiting, &mut visited, &mut order);
+        }
+
+        // 0. Rebase and register Mach-O thread-local variables (`__thread_vars`)
+        //    for every image in `order` before any code executes (needed by
+        //    `libc++abi` eh_globals, `Foundation`, Swift runtime, etc.).
+        let engine = exec.engine();
+        for &idx in &order {
+            let need_tls = {
+                let mut reg = self.tls_registered.lock().unwrap_or_else(|e| e.into_inner());
+                reg.insert(idx)
+            };
+            if !need_tls {
+                continue;
+            }
+            self.activate_image(idx);
+            if let Ok(info) = self.mapping.macho_info(idx)
+                && !info.tlv.thread_vars.is_empty()
+            {
+                let count = crate::tls::register_dsc_image(&info.tlv, &self.mapping, engine);
+                if diag_enabled()
+                    && let Some(img) = self.mapping.index().get(idx)
+                {
+                    eprintln!(
+                        "rosemary: dsc: TLV {} -> registered={count} vars={:?} init={:#x}+{} total={}",
+                        img.path,
+                        info.tlv.thread_vars,
+                        info.tlv.initial_va,
+                        info.tlv.initial_size,
+                        info.tlv.total_size
+                    );
+                }
+            }
+        }
+
+        let objc_idx = self.mapping.index().find_index("/usr/lib/libobjc.A.dylib");
+        let needs_objc = objc_idx.is_some_and(|oi| order.contains(&oi));
+
+        // 1. Initialize stock `libobjc.A.dylib::_objc_init()` once whenever any
+        //    activated framework depends on libobjc, or notify its already-
+        //    registered `map_images` callback about newly opened images.
+        if needs_objc && !self.objc_initialized.swap(true, Ordering::AcqRel) {
+            if let Some(oi) = objc_idx {
+                self.activate_image(oi);
+                if let Ok(Some(sym)) =
+                    self.mapping
+                        .lookup_symbol(oi, "__objc_init", &|p| !is_bottom_floor(p))
+                {
+                    if diag_enabled() {
+                        eprintln!(
+                            "rosemary: dsc: calling libobjc.A.dylib::_objc_init ({:#x})",
+                            sym.addr
+                        );
+                    }
+                    exec.call(sym.addr, &[])?;
+                }
+            }
+            {
+                let mut mapped = self.objc_mapped.lock().unwrap_or_else(|e| e.into_inner());
+                for &idx in &order {
+                    mapped.insert(idx);
+                }
+            }
+        } else if self.objc_initialized.load(Ordering::Acquire) {
+            let mut newly_mapped = Vec::new();
+            let mut newly_mapped_indices = Vec::new();
+            {
+                let mapped = self.objc_mapped.lock().unwrap_or_else(|e| e.into_inner());
+                for &idx in &order {
+                    if !mapped.contains(&idx)
+                        && let Some(img) = self.mapping.index().get(idx)
+                    {
+                        newly_mapped.push((img.load_address, img.path.clone()));
+                        newly_mapped_indices.push(idx);
+                    }
+                }
+            }
+            if !newly_mapped.is_empty() {
+                crate::dyld::entry::notify_dsc_images_mapped(&newly_mapped);
+                let mut mapped = self.objc_mapped.lock().unwrap_or_else(|e| e.into_inner());
+                for idx in newly_mapped_indices {
+                    mapped.insert(idx);
+                }
+            }
+        }
+
+        // 2. Run static initializers in topological dependency order.
+        let (argc, argv, envp, apple) = exec.main_args();
+        let mut ran = 0usize;
+        for idx in order {
+            let should_run = {
+                let mut init = self.initialized.lock().unwrap_or_else(|e| e.into_inner());
+                init.insert(idx)
+            };
+            if !should_run {
+                continue;
+            }
+            self.activate_image(idx);
+            if self.objc_initialized.load(Ordering::Acquire)
+                && let Some(img) = self.mapping.index().get(idx)
+            {
+                crate::dyld::entry::notify_dsc_image_init(img.load_address, &img.path);
+            }
+            let Ok(inits) = self.mapping.image_initializers(idx) else {
+                continue;
+            };
+            if inits.is_empty() {
+                continue;
+            }
+            if diag_enabled()
+                && let Some(img) = self.mapping.index().get(idx)
+            {
+                eprintln!(
+                    "rosemary: dsc: running {} initializer(s) for {}",
+                    inits.len(),
+                    img.path
+                );
+            }
+            for func in inits {
+                exec.call(func, &[argc, argv, envp, apple])?;
+                ran += 1;
+            }
+        }
+        Ok(ran)
+    }
+
+    /// Return `(load_address, path)` for all currently activated non-bottom-floor
+    /// DSC images (plus their transitive downward `Load`/`Reexport` DSC deps,
+    /// including `libobjc.A.dylib`), for `_dyld_objc_register_callbacks`.
+    pub fn activated_image_headers(&self) -> Vec<(u64, String)> {
+        let roots: Vec<u32> = self
+            .activated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut order = Vec::new();
+        let mut visiting = HashSet::new();
+        let mut visited = HashSet::new();
+        if let Some(blocks_idx) = self
+            .mapping
+            .index()
+            .find_index("/usr/lib/system/libsystem_blocks.dylib")
+        {
+            self.collect_topo_deps(blocks_idx, &mut visiting, &mut visited, &mut order);
+        }
+        for idx in roots {
+            self.collect_topo_deps(idx, &mut visiting, &mut visited, &mut order);
+        }
+        order
+            .into_iter()
+            .filter_map(|idx| {
+                let img = self.mapping.index().get(idx)?;
+                Some((img.load_address, img.path.clone()))
+            })
+            .collect()
+    }
+
+    fn collect_topo_deps(
+        &self,
+        idx: u32,
+        visiting: &mut HashSet<u32>,
+        visited: &mut HashSet<u32>,
+        order: &mut Vec<u32>,
+    ) {
+        if visited.contains(&idx) || !visiting.insert(idx) {
+            return;
+        }
+        let Some(img) = self.mapping.index().get(idx) else {
+            return;
+        };
+        if is_bottom_floor(&img.path) {
+            visited.insert(idx);
+            return;
+        }
+        if let Ok(info) = self.mapping.macho_info(idx) {
+            for dep in &info.dependencies {
+                // Upward dylibs are higher-level frameworks that link back to us;
+                // weak dylibs are optional and loaded lazily when actually used.
+                if matches!(
+                    dep.kind,
+                    machish::image::DependencyKind::Upward | machish::image::DependencyKind::Weak
+                ) {
+                    continue;
+                }
+                if is_bottom_floor(&dep.install_name) {
+                    continue;
+                }
+                if let Some(dep_idx) = self.mapping.index().find_index(&dep.install_name) {
+                    self.collect_topo_deps(dep_idx, visiting, visited, order);
+                }
+            }
+        }
+        visiting.remove(&idx);
+        visited.insert(idx);
+        order.push(idx);
     }
 }
 
@@ -448,6 +765,12 @@ fn log_diagnostics(rt: &DscRuntime) {
 /// MUST stay routed to Rosemary's Rust shims rather than raw DSC code.
 pub fn is_bottom_floor(install_name: &str) -> bool {
     let normalized = install_name.trim();
+    // `libsystem_blocks.dylib` is pure userspace C/ObjC defining the six
+    // `_NSConcrete*Block` classes that stock `libobjc` and `CoreFoundation`
+    // register into the class hierarchy (`_Block_use_RR2` / `NSBlock`).
+    if normalized == "/usr/lib/system/libsystem_blocks.dylib" {
+        return false;
+    }
     if normalized.starts_with("/usr/lib/system/") {
         return true;
     }
@@ -500,6 +823,23 @@ pub fn on_fault(signal: i32, info: *mut libc::siginfo_t) -> bool {
     // SAFETY: `si_addr` is defined for `SIGSEGV` and `SIGBUS`.
     let addr = unsafe { darwin::signal::fault_address(info) };
     rt.mapping().handle_fault(addr)
+}
+
+/// True if the DSC has been loaded and activated in this process.
+#[inline]
+pub fn is_active() -> bool {
+    DSC_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Bootstrap stock `libobjc.A.dylib::_objc_init()` and framework initializers
+/// when the DSC is active.
+pub fn bootstrap_stock_runtime(
+    exec: &dyn crate::exec::Execution,
+) -> Result<usize, crate::vm::VmError> {
+    let Some(rt) = RUNTIME.get().and_then(|o| o.as_ref()) else {
+        return Ok(0);
+    };
+    rt.bootstrap_stock_runtime(exec)
 }
 
 /// True if `va` lies inside a mapped DSC segment. Zero-cost when DSC is inactive.

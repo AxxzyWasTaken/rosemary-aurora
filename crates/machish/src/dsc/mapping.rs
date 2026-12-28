@@ -206,6 +206,20 @@ impl SlideRegion {
     }
 }
 
+/// Preoptimized Objective-C tables published by the shared cache's
+/// `objc_optimization_header` (`dyld_cache_header::objcOptsOffset`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DscObjcOpts {
+    pub version: u32,
+    pub flags: u32,
+    pub header_info_ro_va: u64,
+    pub header_info_rw_va: u64,
+    pub selector_hash_table_va: u64,
+    pub class_hash_table_va: u64,
+    pub protocol_hash_table_va: u64,
+    pub relative_method_selector_base_va: u64,
+}
+
 /// Result of resolving a symbol inside a mapped DSC image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DscResolvedSymbol {
@@ -647,6 +661,278 @@ impl DscMapping {
         Ok(parsed)
     }
 
+    /// Parse the cache's `ObjCOptimizationHeader` (`objcOptsOffset`), returning
+    /// the mapped VAs of `header_info_ro`, `header_info_rw`, and the prebuilt
+    /// Objective-C selector/class/protocol hash tables.
+    pub fn objc_opts(&self) -> Option<DscObjcOpts> {
+        if self.header.objc_opts_offset == 0 || self.header.objc_opts_size < 0x38 {
+            return None;
+        }
+        let base = self.header.shared_region_start;
+        let opts_va = base.checked_add(self.header.objc_opts_offset)?;
+        let bytes = self.slice_at(opts_va, 0x38).ok()?;
+        let version = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+        let flags = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        let addr_of = |off: usize| -> u64 {
+            let rel = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            if rel == 0 { 0 } else { base.wrapping_add(rel) }
+        };
+        Some(DscObjcOpts {
+            version,
+            flags,
+            header_info_ro_va: addr_of(0x08),
+            header_info_rw_va: addr_of(0x10),
+            selector_hash_table_va: addr_of(0x18),
+            class_hash_table_va: addr_of(0x20),
+            protocol_hash_table_va: addr_of(0x28),
+            relative_method_selector_base_va: addr_of(0x30),
+        })
+    }
+
+    /// Collect all initializer function VAs (`S_INIT_FUNC_OFFSETS` and
+    /// `S_MOD_INIT_FUNC_POINTERS`) declared by `image_index`.
+    pub fn image_initializers(&self, image_index: u32) -> Result<Vec<u64>> {
+        use crate::dsc::image::DscInitKind;
+        let info = self.macho_info(image_index)?;
+        let mut out = Vec::new();
+        for sec in &info.init_sections {
+            match sec.kind {
+                DscInitKind::InitOffsets => {
+                    let len = usize::try_from(sec.size).unwrap_or(0);
+                    let bytes = self.slice_at(sec.vmaddr, len)?;
+                    for chunk in bytes.chunks_exact(4) {
+                        let rel = u32::from_le_bytes(chunk.try_into().unwrap());
+                        if rel != 0 {
+                            out.push(info.text_vmaddr.wrapping_add(u64::from(rel)));
+                        }
+                    }
+                }
+                DscInitKind::ModInitFuncPointers => {
+                    self.rebase_va_range(sec.vmaddr, sec.size)?;
+                    let len = usize::try_from(sec.size).unwrap_or(0);
+                    let bytes = self.slice_at(sec.vmaddr, len)?;
+                    for chunk in bytes.chunks_exact(8) {
+                        let ptr = u64::from_le_bytes(chunk.try_into().unwrap());
+                        if ptr != 0 {
+                            out.push(ptr);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Locate the DSC image whose `__TEXT` segment contains `va`.
+    pub fn image_containing_va(&self, va: u64) -> Option<(u32, &DscImageTextInfo)> {
+        if !self.contains(va) {
+            return None;
+        }
+        for (i, img) in self.index.images().iter().enumerate() {
+            let end = img.load_address.wrapping_add(u64::from(img.text_segment_size));
+            if va >= img.load_address && va < end {
+                return Some((i as u32, img));
+            }
+        }
+        None
+    }
+
+    /// O(1) lookup of a canonical preoptimized Objective-C selector in the
+    /// shared cache's `ObjCStringHashTable` (`selector_hash_table_va`).
+    ///
+    /// Returns the canonical mapped VA of the NUL-terminated selector string
+    /// inside `__OBJC_RO`, matching Apple's `_dyld_get_objc_selector`.
+    pub fn lookup_objc_selector(&self, name: &[u8]) -> Option<u64> {
+        let opts = self.objc_opts()?;
+        let table_va = opts.selector_hash_table_va;
+        if table_va == 0 {
+            return None;
+        }
+        let hdr = self.slice_at(table_va, 0x420).ok()?;
+        let capacity = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+        let shift = u32::from_le_bytes(hdr[12..16].try_into().ok()?);
+        let mask = u32::from_le_bytes(hdr[16..20].try_into().ok()?) as usize;
+        let salt = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+        if capacity == 0 || shift >= 64 {
+            return None;
+        }
+
+        let val = objc_lookup8(name, salt);
+        let tab_idx = (val as usize) & mask;
+        let tab_va = table_va.checked_add(0x420)?;
+        let t = self.slice_at(tab_va.checked_add(tab_idx as u64)?, 1).ok()?[0] as usize;
+        let scramble_off = 0x20 + t * 4;
+        let scramble = u32::from_le_bytes(hdr[scramble_off..scramble_off + 4].try_into().ok()?);
+        let h = ((val >> shift) as u32 ^ scramble) as usize;
+        if h >= capacity {
+            return None;
+        }
+
+        let off_va = tab_va
+            .checked_add((mask + 1) as u64)?
+            .checked_add(capacity as u64)?
+            .checked_add((h * 4) as u64)?;
+        let rel = i32::from_le_bytes(self.slice_at(off_va, 4).ok()?.try_into().ok()?);
+        if rel == 0 {
+            return None;
+        }
+        let target_va = table_va.wrapping_add(rel as i64 as u64);
+        let candidate = self.slice_at(target_va, name.len() + 1).ok()?;
+        if &candidate[..name.len()] == name && candidate[name.len()] == 0 {
+            Some(target_va)
+        } else {
+            None
+        }
+    }
+
+    /// Look up the mapped Mach-O header VA for a preoptimized Objective-C
+    /// `header_info_ro` index (`dylibObjCIndex`).
+    pub fn objc_header_info_ro_mh(&self, header_index: u16) -> Option<u64> {
+        let opts = self.objc_opts()?;
+        let ro_va = opts.header_info_ro_va;
+        if ro_va == 0 {
+            return None;
+        }
+        let hdr = self.slice_at(ro_va, 8).ok()?;
+        let count = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
+        let entsize = u32::from_le_bytes(hdr[4..8].try_into().ok()?);
+        if u32::from(header_index) >= count || entsize < 8 {
+            return None;
+        }
+        let entry_va = ro_va
+            .checked_add(8)?
+            .checked_add(u64::from(header_index) * u64::from(entsize))?;
+        let mhdr_off = i64::from_le_bytes(self.slice_at(entry_va, 8).ok()?.try_into().ok()?);
+        Some(entry_va.wrapping_add(mhdr_off as u64))
+    }
+
+    /// Return the total count of preoptimized Objective-C classes in the cache.
+    pub fn objc_class_count(&self) -> u32 {
+        let Some(opts) = self.objc_opts() else {
+            return 0;
+        };
+        if opts.class_hash_table_va == 0 {
+            return 0;
+        }
+        self.slice_at(opts.class_hash_table_va + 8, 4)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
+    }
+
+    /// Look up all `(object_va, header_index)` pairs matching `name` in a
+    /// dyld4 Objective-C object hash table (`class_hash_table_va` or
+    /// `protocol_hash_table_va`).
+    fn lookup_objc_objects(&self, table_va: u64, name: &[u8]) -> Vec<(u64, u16)> {
+        let mut out = Vec::new();
+        if table_va == 0 || name.is_empty() {
+            return out;
+        }
+        let Ok(hdr) = self.slice_at(table_va, 0x420) else {
+            return out;
+        };
+        let capacity = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let shift = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let mask = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+        let salt = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        if capacity == 0 || shift >= 64 {
+            return out;
+        }
+
+        let val = objc_lookup8(name, salt);
+        let tab_idx = (val as usize) & mask;
+        let Some(tab_va) = table_va.checked_add(0x420) else {
+            return out;
+        };
+        let Ok(t_byte) = self.slice_at(tab_va.wrapping_add(tab_idx as u64), 1) else {
+            return out;
+        };
+        let scramble_off = 0x20 + (t_byte[0] as usize) * 4;
+        let scramble = u32::from_le_bytes(hdr[scramble_off..scramble_off + 4].try_into().unwrap());
+        let h = ((val >> shift) as u32 ^ scramble) as usize;
+        if h >= capacity {
+            return out;
+        }
+
+        let off_base = tab_va
+            .wrapping_add((mask + 1) as u64)
+            .wrapping_add(capacity as u64);
+        let Ok(rel_bytes) = self.slice_at(off_base.wrapping_add((h * 4) as u64), 4) else {
+            return out;
+        };
+        let rel = i32::from_le_bytes(rel_bytes.try_into().unwrap());
+        if rel == 0 {
+            return out;
+        }
+        let name_va = table_va.wrapping_add(rel as i64 as u64);
+        let Ok(cand) = self.slice_at(name_va, name.len() + 1) else {
+            return out;
+        };
+        if &cand[..name.len()] != name || cand[name.len()] != 0 {
+            return out;
+        }
+
+        let obj_base = off_base.wrapping_add((capacity * 4) as u64);
+        let Ok(entry_bytes) = self.slice_at(obj_base.wrapping_add((h * 8) as u64), 8) else {
+            return out;
+        };
+        let entry = u64::from_le_bytes(entry_bytes.try_into().unwrap());
+        let cache_base = self.header.shared_region_start;
+        if (entry & 1) == 0 {
+            let obj_off = (entry >> 1) & ((1u64 << 47) - 1);
+            let hdr_idx = (entry >> 48) as u16;
+            if obj_off != 0 {
+                out.push((cache_base.wrapping_add(obj_off), hdr_idx));
+            }
+        } else {
+            let dup_idx = (entry >> 1) & ((1u64 << 47) - 1);
+            let dup_cnt = (entry >> 48) as usize;
+            let dup_base = obj_base.wrapping_add((capacity * 8) as u64);
+            let dup_count_total = self
+                .slice_at(dup_base, 4)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0) as u64;
+            let dup_array_va = dup_base.wrapping_add(4);
+            for i in 0..dup_cnt {
+                let idx = dup_idx.saturating_add(i as u64);
+                if idx >= dup_count_total {
+                    break;
+                }
+                let Ok(db) = self.slice_at(dup_array_va.wrapping_add(idx * 8), 8) else {
+                    break;
+                };
+                let de = u64::from_le_bytes(db.try_into().unwrap());
+                let obj_off = (de >> 1) & ((1u64 << 47) - 1);
+                let hdr_idx = (de >> 48) as u16;
+                if obj_off != 0 {
+                    out.push((cache_base.wrapping_add(obj_off), hdr_idx));
+                }
+            }
+        }
+        out
+    }
+
+    /// Look up all preoptimized Objective-C classes named `name`, returning
+    /// `(class_va, header_index)` pairs.
+    pub fn lookup_objc_classes(&self, name: &[u8]) -> Vec<(u64, u16)> {
+        let Some(opts) = self.objc_opts() else {
+            return Vec::new();
+        };
+        self.lookup_objc_objects(opts.class_hash_table_va, name)
+    }
+
+    /// Look up all preoptimized Objective-C protocols named `name`, returning
+    /// `(protocol_va, header_index)` pairs.
+    pub fn lookup_objc_protocols(&self, name: &[u8]) -> Vec<(u64, u16)> {
+        let Some(opts) = self.objc_opts() else {
+            return Vec::new();
+        };
+        self.lookup_objc_objects(opts.protocol_hash_table_va, name)
+    }
+
     /// Look up `symbol` (with leading underscore, e.g. `"_objc_msgSend"`) in
     /// `image_index`, following both export-trie re-exports and `LC_REEXPORT_DYLIB`
     /// edges within the shared cache.
@@ -960,6 +1246,55 @@ fn unmap_all(segments: &[MappedSegment]) {
             libc::munmap(seg.va as usize as *mut c_void, seg.len);
         }
     }
+}
+
+/// Bob Jenkins `lookup8` 64-bit hash used by Apple's `ObjCStringHashTable`
+/// (`selector_hash_table`, `class_hash_table`, `protocol_hash_table`).
+fn objc_lookup8(k: &[u8], level: u64) -> u64 {
+    #[inline(always)]
+    fn mix(mut a: u64, mut b: u64, mut c: u64) -> (u64, u64, u64) {
+        a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 43);
+        b = b.wrapping_sub(c).wrapping_sub(a) ^ (a << 9);
+        c = c.wrapping_sub(a).wrapping_sub(b) ^ (b >> 8);
+        a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 38);
+        b = b.wrapping_sub(c).wrapping_sub(a) ^ (a << 23);
+        c = c.wrapping_sub(a).wrapping_sub(b) ^ (b >> 5);
+        a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 35);
+        b = b.wrapping_sub(c).wrapping_sub(a) ^ (a << 49);
+        c = c.wrapping_sub(a).wrapping_sub(b) ^ (b >> 11);
+        a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 12);
+        b = b.wrapping_sub(c).wrapping_sub(a) ^ (a << 18);
+        c = c.wrapping_sub(a).wrapping_sub(b) ^ (b >> 22);
+        (a, b, c)
+    }
+
+    let mut a = level;
+    let mut b = level;
+    let mut c: u64 = 0x9e37_79b9_7f4a_7c13;
+    let mut pos = 0usize;
+    let mut rem = k.len();
+    while rem >= 24 {
+        a = a.wrapping_add(u64::from_le_bytes(k[pos..pos + 8].try_into().unwrap()));
+        b = b.wrapping_add(u64::from_le_bytes(k[pos + 8..pos + 16].try_into().unwrap()));
+        c = c.wrapping_add(u64::from_le_bytes(k[pos + 16..pos + 24].try_into().unwrap()));
+        (a, b, c) = mix(a, b, c);
+        pos += 24;
+        rem -= 24;
+    }
+    c = c.wrapping_add(k.len() as u64);
+    let tail = &k[pos..];
+    for (i, &byte) in tail.iter().enumerate() {
+        let v = u64::from(byte);
+        if i >= 16 {
+            c = c.wrapping_add(v << ((i - 15) * 8));
+        } else if i >= 8 {
+            b = b.wrapping_add(v << ((i - 8) * 8));
+        } else {
+            a = a.wrapping_add(v << (i * 8));
+        }
+    }
+    let (_, _, c) = mix(a, b, c);
+    c
 }
 
 #[cfg(test)]

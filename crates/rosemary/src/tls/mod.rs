@@ -74,6 +74,67 @@ pub fn register(report: &LinkReport, engine: Engine) -> usize {
     registered
 }
 
+/// Register one activated DSC image's thread-local variables (`__thread_vars`)
+/// so every descriptor `{thunk, key, offset}` points at Rosemary's `tlv_get_addr`
+/// with a fresh Darwin pthread key and per-thread block layout.
+pub fn register_dsc_image(
+    tlv: &machish::dsc::DscTlvInfo,
+    mapping: &machish::dsc::DscMapping,
+    engine: Engine,
+) -> usize {
+    if tlv.thread_vars.is_empty() || tlv.total_size == 0 {
+        return 0;
+    }
+    let _ = state::key();
+    let mut init_funcs = Vec::new();
+    for &(sec_va, sec_sz) in &tlv.init_sections {
+        let _ = mapping.rebase_va_range(sec_va, sec_sz);
+        if let Ok(bytes) = mapping.slice_at(sec_va, usize::try_from(sec_sz).unwrap_or(0)) {
+            for chunk in bytes.chunks_exact(8) {
+                let ptr = u64::from_le_bytes(chunk.try_into().unwrap());
+                if ptr != 0 {
+                    init_funcs.push(ptr);
+                }
+            }
+        }
+    }
+    let Ok(key) = registry::add_raw(
+        tlv.initial_va,
+        tlv.initial_size,
+        tlv.total_size,
+        tlv.align,
+        init_funcs,
+    ) else {
+        return 0;
+    };
+    let thunk = thunk::entry(engine);
+    let mut registered = 0usize;
+    for &(sec_va, sec_sz) in &tlv.thread_vars {
+        let _ = mapping.rebase_va_range(sec_va, sec_sz);
+        let count = sec_sz / 24;
+        for i in 0..count {
+            let desc_va = sec_va.wrapping_add(i * 24);
+            // SAFETY: `__thread_vars` is mapped writable (`MAP_PRIVATE`) and
+            // rebased above; each entry is a 24-byte `{thunk, key, offset}`.
+            // On macOS 15+/27.2 (`NewFormatTLVs=true`), word 2 packs
+            // `(size_u32 << 32) | offset_u32`; normalize it to plain 64-bit
+            // `offset` so Rosemary's `tlv_get_addr` indexes cleanly.
+            unsafe {
+                let words = desc_va as usize as *mut u64;
+                let raw_offset = words.add(2).read_unaligned();
+                let offset = raw_offset & 0xffff_ffff;
+                if offset < tlv.total_size {
+                    words.write_unaligned(thunk);
+                    words.add(1).write_unaligned(u64::from(key.index()));
+                    words.add(2).write_unaligned(offset);
+                    registered += 1;
+                }
+            }
+        }
+    }
+    registered
+}
+
 /// Run the calling thread's `_tlv_atexit` terminators, as dyld's `_tlv_exit` does
 /// when the process exits.
 pub fn exit() {

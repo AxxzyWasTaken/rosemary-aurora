@@ -102,7 +102,7 @@ pub type TypedReallocFn =
 pub type TypedMemalignFn =
     unsafe extern "C" fn(*mut MallocZone, usize, usize, TypeId) -> *mut c_void;
 pub type TypedMallocWithOptionsFn =
-    unsafe extern "C" fn(*mut MallocZone, usize, usize, u64, TypeId) -> *mut c_void;
+    unsafe extern "C" fn(*mut MallocZone, usize, usize, TypeId, u64) -> *mut c_void;
 
 /// `malloc_zone_t`. Every field past `introspect` exists only from the
 /// version noted beside it, and a guest's zone may simply end before it - so
@@ -2672,8 +2672,8 @@ pub unsafe extern "C" fn malloc_type_zone_malloc_with_options(
     zone: *mut MallocZone,
     align: usize,
     size: usize,
-    options: u64,
     _: TypeId,
+    options: u64,
 ) -> *mut c_void {
     unsafe { malloc_zone_malloc_with_options(zone, align, size, options) }
 }

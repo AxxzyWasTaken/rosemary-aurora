@@ -198,6 +198,8 @@ exports::exports! {
         "task_suspend" => tasks::task_suspend,
         "task_resume" => tasks::task_resume,
         "task_set_special_port" => task::task_set_special_port,
+        "task_restartable_ranges_register" => task::task_restartable_ranges_register,
+        "task_restartable_ranges_synchronize" => task::task_restartable_ranges_synchronize,
 
         // The exception-port family. `task`, `host` and `thread` are the same
         // three calls with a different first argument, and nothing here
