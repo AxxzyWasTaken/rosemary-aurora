@@ -1,0 +1,13 @@
+[package]
+name = "accelerate"
+description = "Reimplementation of Apple Accelerate.framework (vDSP, cblas, vForce, vImage)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+exports.workspace = true
+half.workspace = true
+
+[lints]
+workspace = true

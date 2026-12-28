@@ -1,0 +1,17 @@
+[package]
+name = "appframeworks"
+description = "Thin compatibility shims for macOS application frameworks (ScreenCaptureKit, MediaPlayer, QuickLookThumbnailing, CoreDisplay, PIP, SafariServices, JavaScriptCore)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+exports.workspace = true
+objc.workspace = true
+corefoundation.workspace = true
+foundation.workspace = true
+appkit.workspace = true
+darwin.workspace = true
+
+[lints]
+workspace = true

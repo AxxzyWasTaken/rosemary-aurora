@@ -71,6 +71,10 @@ exports::exports! {
         "CFAllocatorGetTypeID" => api::CFAllocatorGetTypeID,
         "CFAllocatorGetDefault" => api::CFAllocatorGetDefault,
         "CFAllocatorCreate" => api::CFAllocatorCreate,
+        "CFAllocatorAllocate" => api::CFAllocatorAllocate,
+        "CFAllocatorReallocate" => api::CFAllocatorReallocate,
+        "CFAllocatorDeallocate" => api::CFAllocatorDeallocate,
+        "CFAllocatorGetPreferredSizeForSize" => api::CFAllocatorGetPreferredSizeForSize,
         "CFStringCreateWithFileSystemRepresentation" => api::CFStringCreateWithFileSystemRepresentation,
         "CFStringCreateWithCStringNoCopy" => api::CFStringCreateWithCStringNoCopy,
         "CFStringCreateWithBytes" => api::CFStringCreateWithBytes,
@@ -334,8 +338,16 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             base::global_cell("___NSArray0__", empty_array as u64),
         ),
         (
+            "___NSArray0__struct".to_string(),
+            empty_array as u64,
+        ),
+        (
             "___NSDictionary0__".to_string(),
             base::global_cell("___NSDictionary0__", empty_dictionary as u64),
+        ),
+        (
+            "___NSDictionary0__struct".to_string(),
+            empty_dictionary as u64,
         ),
         (
             "___CFConstantStringClassReference".to_string(),

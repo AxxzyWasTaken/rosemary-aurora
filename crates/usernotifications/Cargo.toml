@@ -1,0 +1,15 @@
+[package]
+name = "usernotifications"
+description = "Minimal reimplementation of the UserNotifications framework"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+objc.workspace = true
+corefoundation.workspace = true
+foundation.workspace = true
+darwin.workspace = true
+
+[lints]
+workspace = true

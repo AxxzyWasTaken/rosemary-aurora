@@ -503,6 +503,61 @@ pub unsafe extern "C" fn CMSampleBufferGetSampleSize(handle: *const c_void, inde
     }
 }
 
+/// `size_t CMSampleBufferGetTotalSampleSize(CMSampleBufferRef)`
+pub unsafe extern "C" fn CMSampleBufferGetTotalSampleSize(handle: *const c_void) -> usize {
+    let Some(contents) = (unsafe { sample(handle) }) else {
+        return 0;
+    };
+    if contents.count <= 0 {
+        return 0;
+    }
+    if contents.sizes.len() == 1 {
+        contents.sizes[0].saturating_mul(contents.count as usize)
+    } else if !contents.sizes.is_empty() {
+        contents
+            .sizes
+            .iter()
+            .copied()
+            .fold(0usize, usize::saturating_add)
+    } else if !contents.data.is_null() {
+        unsafe { crate::block_buffer::CMBlockBufferGetDataLength(contents.data) }
+    } else {
+        0
+    }
+}
+
+/// `OSStatus CMSampleBufferGetOutputSampleTimingInfoArray(CMSampleBufferRef,
+/// CMItemCount timingArrayEntries, CMSampleTimingInfo *timingArrayOut,
+/// CMItemCount *timingArrayEntriesNeededOut)`
+pub unsafe extern "C" fn CMSampleBufferGetOutputSampleTimingInfoArray(
+    handle: *const c_void,
+    timing_entries: isize,
+    timing_out: *mut CMSampleTimingInfo,
+    entries_needed_out: *mut isize,
+) -> i32 {
+    let Some(contents) = (unsafe { sample(handle) }) else {
+        return REQUIRED_PARAMETER;
+    };
+    let needed = contents.timing.len() as isize;
+    if !entries_needed_out.is_null() {
+        // SAFETY: caller-provided writable pointer.
+        unsafe { *entries_needed_out = needed };
+    }
+    if timing_out.is_null() {
+        return 0;
+    }
+    if timing_entries < needed {
+        return INVALID_ENTRY_COUNT;
+    }
+    if needed > 0 {
+        // SAFETY: validated buffer capacity and non-null timing_out.
+        unsafe {
+            core::ptr::copy_nonoverlapping(contents.timing.as_ptr(), timing_out, needed as usize);
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1577,6 +1632,8 @@ exports::exports! {
         "CMSampleBufferGetNumSamples" => CMSampleBufferGetNumSamples,
         "CMSampleBufferGetSampleAttachmentsArray" => CMSampleBufferGetSampleAttachmentsArray,
         "CMSampleBufferGetSampleSize" => CMSampleBufferGetSampleSize,
+        "CMSampleBufferGetTotalSampleSize" => CMSampleBufferGetTotalSampleSize,
+        "CMSampleBufferGetOutputSampleTimingInfoArray" => CMSampleBufferGetOutputSampleTimingInfoArray,
         "CMSampleBufferGetPresentationTimeStamp" => CMSampleBufferGetPresentationTimeStamp,
         "CMSampleBufferGetDecodeTimeStamp" => CMSampleBufferGetDecodeTimeStamp,
         "CMSampleBufferGetDuration" => CMSampleBufferGetDuration,

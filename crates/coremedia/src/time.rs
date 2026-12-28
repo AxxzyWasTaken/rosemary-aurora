@@ -229,6 +229,175 @@ pub extern "C" fn CMTimeGetSeconds(time: CMTime) -> f64 {
     time.value as f64 / f64::from(time.timescale)
 }
 
+pub extern "C" fn CMTimeCompare(a: CMTime, b: CMTime) -> i32 {
+    if let Some(ord) = compare_numeric(a, b) {
+        return match ord {
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+            Ordering::Greater => 1,
+        };
+    }
+    // Non-numeric ordering matches CoreMedia: -inf < numeric < +inf < indefinite < invalid.
+    fn rank(t: CMTime) -> u8 {
+        if t.flags & VALID == 0 {
+            return 4;
+        }
+        if t.flags & NEGATIVE_INFINITY != 0 {
+            return 0;
+        }
+        if t.flags & POSITIVE_INFINITY != 0 {
+            return 2;
+        }
+        if t.flags & INDEFINITE != 0 {
+            return 3;
+        }
+        if t.timescale <= 0 {
+            return 4;
+        }
+        1
+    }
+    match rank(a).cmp(&rank(b)) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+pub extern "C" fn CMTimeConvertScale(time: CMTime, new_timescale: i32, method: u32) -> CMTime {
+    if new_timescale <= 0 || time.flags & VALID == 0 {
+        return CMTime::INVALID;
+    }
+    if time.flags & (POSITIVE_INFINITY | NEGATIVE_INFINITY | INDEFINITE) != 0 {
+        return time;
+    }
+    if !time.is_numeric() {
+        return CMTime::INVALID;
+    }
+    if time.timescale == new_timescale {
+        return time;
+    }
+    let num = i128::from(time.value) * i128::from(new_timescale);
+    let den = i128::from(time.timescale);
+    let rem = num % den;
+    let mut quot = num / den;
+    let rounded = rem != 0;
+    // CMTimeRoundingMethod: 1 = RoundHalfAwayFromZero, 2 = RoundTowardZero,
+    // 3 = RoundAwayFromZero, 4 = QuickTime, 5 = RoundTowardPositiveInfinity,
+    // 6 = RoundTowardNegativeInfinity.
+    match method {
+        2 => {} // toward zero
+        3 => {
+            if rem != 0 {
+                quot += num.signum();
+            }
+        }
+        5 => {
+            if rem > 0 {
+                quot += 1;
+            }
+        }
+        6 => {
+            if rem < 0 {
+                quot -= 1;
+            }
+        }
+        _ => {
+            if rem.abs() * 2 >= den {
+                quot += num.signum();
+            }
+        }
+    }
+    match i64::try_from(quot) {
+        Ok(value) => CMTime {
+            value,
+            timescale: new_timescale,
+            flags: time.flags | if rounded { HAS_BEEN_ROUNDED } else { 0 },
+            epoch: time.epoch,
+        },
+        Err(_) => special(if quot < 0 {
+            NEGATIVE_INFINITY
+        } else {
+            POSITIVE_INFINITY
+        }),
+    }
+}
+
+pub extern "C" fn CMTimeAdd(lhs: CMTime, rhs: CMTime) -> CMTime {
+    add_time(lhs, rhs)
+}
+
+pub extern "C" fn CMTimeSubtract(lhs: CMTime, rhs: CMTime) -> CMTime {
+    let neg_rhs = if rhs.is_numeric() {
+        match rhs.value.checked_neg() {
+            Some(v) => CMTime { value: v, ..rhs },
+            None => special(POSITIVE_INFINITY),
+        }
+    } else if rhs.flags & POSITIVE_INFINITY != 0 {
+        special(NEGATIVE_INFINITY)
+    } else if rhs.flags & NEGATIVE_INFINITY != 0 {
+        special(POSITIVE_INFINITY)
+    } else {
+        rhs
+    };
+    add_time(lhs, neg_rhs)
+}
+
+pub extern "C" fn CMTimeMultiply(time: CMTime, multiplier: i32) -> CMTime {
+    if multiplier < 0 {
+        let abs_m = multiplier.unsigned_abs() as isize;
+        let scaled = multiply_time(time, abs_m);
+        return CMTimeSubtract(CMTimeMake(0, 1), scaled);
+    }
+    multiply_time(time, multiplier as isize)
+}
+
+pub extern "C" fn CMTimeMakeWithSeconds(seconds: f64, preferred_timescale: i32) -> CMTime {
+    if preferred_timescale <= 0 || seconds.is_nan() {
+        return CMTime::INVALID;
+    }
+    if seconds.is_infinite() {
+        return special(if seconds.is_sign_positive() {
+            POSITIVE_INFINITY
+        } else {
+            NEGATIVE_INFINITY
+        });
+    }
+    let scaled = (seconds * f64::from(preferred_timescale)).round();
+    if scaled >= i64::MAX as f64 {
+        return special(POSITIVE_INFINITY);
+    }
+    if scaled <= i64::MIN as f64 {
+        return special(NEGATIVE_INFINITY);
+    }
+    CMTime {
+        value: scaled as i64,
+        timescale: preferred_timescale,
+        flags: VALID,
+        epoch: 0,
+    }
+}
+
+pub extern "C" fn CMTimeAbsoluteValue(time: CMTime) -> CMTime {
+    if time.flags & NEGATIVE_INFINITY != 0 {
+        return special(POSITIVE_INFINITY);
+    }
+    if time.is_numeric() && time.value < 0 {
+        return CMTime {
+            value: time.value.saturating_neg(),
+            ..time
+        };
+    }
+    time
+}
+
+pub extern "C" fn CMTimeMaximum(a: CMTime, b: CMTime) -> CMTime {
+    if CMTimeCompare(a, b) >= 0 { a } else { b }
+}
+
+pub extern "C" fn CMTimeMinimum(a: CMTime, b: CMTime) -> CMTime {
+    if CMTimeCompare(a, b) <= 0 { a } else { b }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,6 +787,15 @@ mod tests {
 exports::exports! {
     functions {
         "CMTimeMake" => CMTimeMake,
+        "CMTimeMakeWithSeconds" => CMTimeMakeWithSeconds,
         "CMTimeGetSeconds" => CMTimeGetSeconds,
+        "CMTimeCompare" => CMTimeCompare,
+        "CMTimeConvertScale" => CMTimeConvertScale,
+        "CMTimeAdd" => CMTimeAdd,
+        "CMTimeSubtract" => CMTimeSubtract,
+        "CMTimeMultiply" => CMTimeMultiply,
+        "CMTimeAbsoluteValue" => CMTimeAbsoluteValue,
+        "CMTimeMaximum" => CMTimeMaximum,
+        "CMTimeMinimum" => CMTimeMinimum,
     }
 }

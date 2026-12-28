@@ -50,6 +50,12 @@ opengl = { path = "crates/opengl" }
 metal_translate = { path = "crates/metal_translate" }
 metal = { path = "crates/metal" }
 videotoolbox = { path = "crates/videotoolbox" }
+accelerate = { path = "crates/accelerate" }
+coreimage = { path = "crates/coreimage" }
+usernotifications = { path = "crates/usernotifications" }
+localauthentication = { path = "crates/localauthentication" }
+metalkit = { path = "crates/metalkit" }
+appframeworks = { path = "crates/appframeworks" }
 ash = "0.38"
 libc = "0.2.190"
 half = "2.7.1"

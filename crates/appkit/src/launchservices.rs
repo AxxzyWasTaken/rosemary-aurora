@@ -525,6 +525,52 @@ unsafe extern "C" fn LSSharedFileListItemCopyResolvedURL(
     std::ptr::null()
 }
 
+/// `OSStatus LSSharedFileListItemResolve(LSSharedFileListItemRef, UInt32,
+/// CFURLRef *, FSRef *)`
+unsafe extern "C" fn LSSharedFileListItemResolve(
+    _item: CFTypeRef,
+    _flags: u32,
+    out_url: *mut CFTypeRef,
+    _out_ref: *mut c_void,
+) -> OSStatus {
+    if !out_url.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { out_url.write(std::ptr::null()) };
+    }
+    PARAM_ERR
+}
+
+/// `LSSharedFileListItemRef LSSharedFileListInsertItemURL(...)`
+unsafe extern "C" fn LSSharedFileListInsertItemURL(
+    _list: CFTypeRef,
+    _insert_after: CFTypeRef,
+    _display_name: CFTypeRef,
+    _icon_ref: *const c_void,
+    _url: CFTypeRef,
+    _properties_to_set: CFTypeRef,
+    _properties_to_clear: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CFTypeID LSSharedFileListGetTypeID(void)`
+unsafe extern "C" fn LSSharedFileListGetTypeID() -> usize {
+    corefoundation::base::type_id(shared_file_list_class())
+}
+
+/// `CFTypeID LSSharedFileListItemGetTypeID(void)`
+unsafe extern "C" fn LSSharedFileListItemGetTypeID() -> usize {
+    corefoundation::base::type_id(shared_file_list_class())
+}
+
+/// `CFTypeRef LSSharedFileListItemCopyProperty(LSSharedFileListItemRef, CFStringRef)`
+unsafe extern "C" fn LSSharedFileListItemCopyProperty(
+    _item: CFTypeRef,
+    _property_name: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
 exports::exports! {
     functions {
         "LSCopyAllRoleHandlersForContentType" => LSCopyAllRoleHandlersForContentType,
@@ -535,6 +581,11 @@ exports::exports! {
         "LSSharedFileListItemRemove" => LSSharedFileListItemRemove,
         "LSSharedFileListItemCopyDisplayName" => LSSharedFileListItemCopyDisplayName,
         "LSSharedFileListItemCopyResolvedURL" => LSSharedFileListItemCopyResolvedURL,
+        "LSSharedFileListItemResolve" => LSSharedFileListItemResolve,
+        "LSSharedFileListInsertItemURL" => LSSharedFileListInsertItemURL,
+        "LSSharedFileListGetTypeID" => LSSharedFileListGetTypeID,
+        "LSSharedFileListItemGetTypeID" => LSSharedFileListItemGetTypeID,
+        "LSSharedFileListItemCopyProperty" => LSSharedFileListItemCopyProperty,
         "LSCopyDefaultHandlerForURLScheme" => LSCopyDefaultHandlerForURLScheme,
         "LSCopyAllHandlersForURLScheme" => LSCopyAllHandlersForURLScheme,
         "LSSetDefaultHandlerForURLScheme" => LSSetDefaultHandlerForURLScheme,

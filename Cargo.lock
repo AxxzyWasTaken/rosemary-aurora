@@ -9,6 +9,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
+name = "accelerate"
+version = "0.6.1-quadra.3"
+dependencies = [
+ "exports",
+ "half",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,6 +162,18 @@ name = "appendlist"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e149dc73cd30538307e7ffa2acd3d2221148eaeed4871f246657b1c3eaa1cbd2"
+
+[[package]]
+name = "appframeworks"
+version = "0.6.1-quadra.3"
+dependencies = [
+ "appkit",
+ "corefoundation",
+ "darwin",
+ "exports",
+ "foundation",
+ "objc",
+]
 
 [[package]]
 name = "appkit"
@@ -832,6 +852,15 @@ dependencies = [
  "sdl3",
  "starnix",
  "static_init",
+]
+
+[[package]]
+name = "coreimage"
+version = "0.6.1-quadra.3"
+dependencies = [
+ "corefoundation",
+ "foundation",
+ "objc",
 ]
 
 [[package]]
@@ -2313,6 +2342,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "localauthentication"
+version = "0.6.1-quadra.3"
+dependencies = [
+ "corefoundation",
+ "darwin",
+ "foundation",
+ "objc",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2416,6 +2455,16 @@ dependencies = [
  "llvm-bitcode",
  "rspirv",
  "sha2 0.11.3",
+]
+
+[[package]]
+name = "metalkit"
+version = "0.6.1-quadra.3"
+dependencies = [
+ "appkit",
+ "corefoundation",
+ "foundation",
+ "objc",
 ]
 
 [[package]]
@@ -3039,6 +3088,8 @@ dependencies = [
 name = "rosemary"
 version = "0.6.1-quadra.3"
 dependencies = [
+ "accelerate",
+ "appframeworks",
  "appkit",
  "applicationservices",
  "audiotoolbox",
@@ -3048,6 +3099,7 @@ dependencies = [
  "coreanalytics",
  "coreaudio",
  "corefoundation",
+ "coreimage",
  "coremedia",
  "coremidi",
  "coreservices",
@@ -3063,8 +3115,10 @@ dependencies = [
  "iokit",
  "iosurface",
  "libc",
+ "localauthentication",
  "machish",
  "metal",
+ "metalkit",
  "microlift",
  "mimalloc",
  "network",
@@ -3079,6 +3133,7 @@ dependencies = [
  "sha2 0.11.3",
  "starnix",
  "static_init",
+ "usernotifications",
  "videotoolbox",
  "webkit",
 ]
@@ -3915,6 +3970,16 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+]
+
+[[package]]
+name = "usernotifications"
+version = "0.6.1-quadra.3"
+dependencies = [
+ "corefoundation",
+ "darwin",
+ "foundation",
+ "objc",
 ]
 
 [[package]]

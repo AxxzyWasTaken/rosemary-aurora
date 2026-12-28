@@ -101,6 +101,31 @@ pub unsafe extern "C" fn AudioFormatGetProperty(
     SUCCESS
 }
 
+/// `OSStatus AudioFormatGetPropertyInfo(AudioFormatPropertyID, UInt32, const
+/// void *, UInt32 *)`
+pub unsafe extern "C" fn AudioFormatGetPropertyInfo(
+    property: u32,
+    _specifier_size: u32,
+    _specifier: *const c_void,
+    out_size: *mut u32,
+) -> i32 {
+    if out_size.is_null() {
+        return PARAM_ERROR;
+    }
+    match property {
+        FORMAT_INFO => {
+            // SAFETY: caller-provided writable pointer.
+            unsafe { *out_size = size_of::<Format>() as u32 };
+            SUCCESS
+        }
+        _ => {
+            // SAFETY: caller-provided writable pointer.
+            unsafe { *out_size = 0 };
+            UNKNOWN_FORMAT
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

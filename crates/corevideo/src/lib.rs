@@ -7,10 +7,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// `CVReturn`. Zero is success, and the one failure this reports is
-/// `kCVReturnInvalidArgument`.
+/// `CVReturn`. Zero is success, and the failures this reports are
+/// `kCVReturnInvalidArgument` and `kCVReturnUnsupported`.
 const SUCCESS: i32 = 0;
 const INVALID_ARGUMENT: i32 = -6661;
+const UNSUPPORTED: i32 = -6662;
 
 /// `CVTimeStamp`, which the callback receives twice - "now" and "when this frame
 /// will be shown".
@@ -370,8 +371,113 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
     unsafe { callback(info, &now, &output, 0, &mut flags_out, context) };
 }
 
+/// `uint64_t CVGetCurrentHostTime(void)`
+pub unsafe extern "C" fn CVGetCurrentHostTime() -> u64 {
+    darwin::mach::absolute_time_nanos()
+}
+
+/// `double CVGetHostClockFrequency(void)`
+pub unsafe extern "C" fn CVGetHostClockFrequency() -> f64 {
+    1_000_000_000.0
+}
+
+/// `uint32_t CVGetHostClockMinimumTimeDelta(void)`
+pub unsafe extern "C" fn CVGetHostClockMinimumTimeDelta() -> u32 {
+    1
+}
+
+/// `CVMetalTextureCache` clean stubs (no Metal-CoreVideo interop texture cache yet).
+pub unsafe extern "C" fn CVMetalTextureCacheGetTypeID() -> usize {
+    0x4356_4D43
+}
+
+pub unsafe extern "C" fn CVMetalTextureCacheCreate(
+    _allocator: *const c_void,
+    _cache_attributes: *const c_void,
+    _metal_device: *mut c_void,
+    _texture_attributes: *const c_void,
+    cache_out: *mut *mut c_void,
+) -> i32 {
+    if !cache_out.is_null() {
+        // SAFETY: caller-provided writable pointer.
+        unsafe { *cache_out = std::ptr::null_mut() };
+    }
+    UNSUPPORTED
+}
+
+pub unsafe extern "C" fn CVMetalTextureCacheCreateTextureFromImage(
+    _allocator: *const c_void,
+    _texture_cache: *mut c_void,
+    _source_image: *mut c_void,
+    _texture_attributes: *const c_void,
+    _pixel_format: usize,
+    _width: usize,
+    _height: usize,
+    _plane_index: usize,
+    texture_out: *mut *mut c_void,
+) -> i32 {
+    if !texture_out.is_null() {
+        // SAFETY: caller-provided writable pointer.
+        unsafe { *texture_out = std::ptr::null_mut() };
+    }
+    UNSUPPORTED
+}
+
+pub unsafe extern "C" fn CVMetalTextureCacheFlush(_texture_cache: *mut c_void, _options: u64) {}
+
+pub unsafe extern "C" fn CVMetalTextureGetTypeID() -> usize {
+    0x4356_4D54
+}
+
+pub unsafe extern "C" fn CVMetalTextureGetTexture(_image: *mut c_void) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+pub unsafe extern "C" fn CVMetalTextureIsFlipped(_image: *mut c_void) -> u8 {
+    0
+}
+
+pub unsafe extern "C" fn CVMetalTextureGetCleanTexCoords(
+    _image: *mut c_void,
+    lower_left: *mut f32,
+    lower_right: *mut f32,
+    upper_right: *mut f32,
+    upper_left: *mut f32,
+) {
+    // SAFETY: if caller provided writable [f32; 2] slots, write unit square.
+    unsafe {
+        if !lower_left.is_null() {
+            *lower_left = 0.0;
+            *lower_left.add(1) = 0.0;
+        }
+        if !lower_right.is_null() {
+            *lower_right = 1.0;
+            *lower_right.add(1) = 0.0;
+        }
+        if !upper_right.is_null() {
+            *upper_right = 1.0;
+            *upper_right.add(1) = 1.0;
+        }
+        if !upper_left.is_null() {
+            *upper_left = 0.0;
+            *upper_left.add(1) = 1.0;
+        }
+    }
+}
+
 exports::exports! {
     functions {
+        "CVGetCurrentHostTime" => CVGetCurrentHostTime,
+        "CVGetHostClockFrequency" => CVGetHostClockFrequency,
+        "CVGetHostClockMinimumTimeDelta" => CVGetHostClockMinimumTimeDelta,
+        "CVMetalTextureCacheGetTypeID" => CVMetalTextureCacheGetTypeID,
+        "CVMetalTextureCacheCreate" => CVMetalTextureCacheCreate,
+        "CVMetalTextureCacheCreateTextureFromImage" => CVMetalTextureCacheCreateTextureFromImage,
+        "CVMetalTextureCacheFlush" => CVMetalTextureCacheFlush,
+        "CVMetalTextureGetTypeID" => CVMetalTextureGetTypeID,
+        "CVMetalTextureGetTexture" => CVMetalTextureGetTexture,
+        "CVMetalTextureIsFlipped" => CVMetalTextureIsFlipped,
+        "CVMetalTextureGetCleanTexCoords" => CVMetalTextureGetCleanTexCoords,
         "CVDisplayLinkCreateWithCGDisplay" => CVDisplayLinkCreateWithCGDisplay,
         "CVDisplayLinkCreateWithActiveCGDisplays" => CVDisplayLinkCreateWithActiveCGDisplays,
         "CVDisplayLinkSetOutputCallback" => CVDisplayLinkSetOutputCallback,

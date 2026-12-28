@@ -106,6 +106,8 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSTableCellView", Some("NSView"), 0),
     ("NSTableRowView", Some("NSView"), 0),
     ("NSVisualEffectView", Some("NSView"), 0),
+    ("NSGlassEffectView", Some("NSView"), 0),
+    ("NSShadow", None, 0),
     // The window's root view, above the content view.
     ("NSThemeFrame", Some("NSView"), 0),
     ("NSTableColumn", None, 0),
