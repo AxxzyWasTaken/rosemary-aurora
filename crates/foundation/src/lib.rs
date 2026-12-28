@@ -541,6 +541,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSGlobalDomain", "NSGlobalDomain"),
     ("_NSFileSize", "NSFileSize"),
     ("_NSFileType", "NSFileType"),
+    ("_NSKeyedArchiveRootObjectKey", "root"),
     ("_NSFileModificationDate", "NSFileModificationDate"),
     ("_NSFileOwnerAccountID", "NSFileOwnerAccountID"),
     ("_NSFileGroupOwnerAccountID", "NSFileGroupOwnerAccountID"),
