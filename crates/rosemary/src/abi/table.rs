@@ -2231,7 +2231,20 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // _availability_version_check(uint32_t count, dyld_build_version_t *)`.
     sig!("_availability_version_check", BOOL, U32, P),
     // `dyld_build_version_t` is two words, packed into one register.
+    sig!("dyld_get_active_platform", U32),
+    sig!("dyld_get_base_platform", U32, U32),
+    sig!("dyld_is_simulator_platform", BOOL, U32),
+    sig!("dyld_sdk_at_least", BOOL, P, U64),
+    sig!("dyld_minos_at_least", BOOL, P, U64),
     sig!("dyld_program_sdk_at_least", BOOL, U64),
+    sig!("dyld_program_minos_at_least", BOOL, U64),
+    sig!("dyld_get_program_sdk_version", U32),
+    sig!("dyld_get_program_min_os_version", U32),
+    sig!("dyld_get_sdk_version", U32, P),
+    sig!("dyld_get_min_os_version", U32, P),
+    sig!("dyld_process_is_restricted", BOOL),
+    sig!("dyld_has_inserted_or_interposing_libraries", BOOL),
+    sig!("_dyld_is_objc_constant", BOOL, P),
     // Its compiler-rt wrappers, which newer clangs emit for `@available`.
     sig!("__isPlatformVersionAtLeast", I32, U32, U32, U32, U32),
     sig!(

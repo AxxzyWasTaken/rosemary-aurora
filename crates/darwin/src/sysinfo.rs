@@ -675,7 +675,87 @@ const MACOS_VERSION_SETS: &[(u32, u32)] = &[
     (0x07e8_0901, 0x000f_0000), // fall 2024: 15.0
     (0x07e9_0301, 0x000f_0400), // spring 2025: 15.4
     (0x07e9_0901, 0x001a_0000), // fall 2025: 26.0
+    (0x07ea_0901, 0x001b_0000), // fall 2026: 27.0
 ];
+
+/// `dyld_platform_t dyld_get_active_platform(void)` -> `PLATFORM_MACOS` (1).
+extern "C" fn dyld_get_active_platform() -> u32 {
+    PLATFORM_MACOS
+}
+
+/// `dyld_platform_t dyld_get_base_platform(dyld_platform_t platform)`.
+extern "C" fn dyld_get_base_platform(platform: u32) -> u32 {
+    match platform {
+        // PLATFORM_MACCATALYST (6) -> PLATFORM_IOS (2), simulators -> base.
+        6 => 2,
+        7 => 2,
+        8 => 3,
+        9 => 4,
+        12 => 11,
+        other => other,
+    }
+}
+
+/// `bool dyld_is_simulator_platform(dyld_platform_t platform)`.
+extern "C" fn dyld_is_simulator_platform(_platform: u32) -> bool {
+    false
+}
+
+/// `bool dyld_sdk_at_least(const struct mach_header *mh, dyld_build_version_t version)`.
+extern "C" fn dyld_sdk_at_least(_mh: *const std::ffi::c_void, version: u64) -> bool {
+    program_sdk_at_least(version)
+}
+
+/// `bool dyld_minos_at_least(const struct mach_header *mh, dyld_build_version_t version)`.
+extern "C" fn dyld_minos_at_least(_mh: *const std::ffi::c_void, version: u64) -> bool {
+    program_minos_at_least(version)
+}
+
+/// `bool dyld_program_minos_at_least(dyld_build_version_t version)`.
+extern "C" fn program_minos_at_least(version: u64) -> bool {
+    let (platform, version) = (version as u32, (version >> 32) as u32);
+    let sdk = crate::images::program_sdk().unwrap_or(0x001b_0200);
+    match platform {
+        PLATFORM_MACOS => sdk >= version,
+        VERSION_SET => sdk_at_least_set(sdk, version),
+        _ => false,
+    }
+}
+
+/// `uint32_t dyld_get_program_sdk_version(void)`.
+extern "C" fn dyld_get_program_sdk_version() -> u32 {
+    crate::images::program_sdk().unwrap_or(0x001b_0200)
+}
+
+/// `uint32_t dyld_get_program_min_os_version(void)`.
+extern "C" fn dyld_get_program_min_os_version() -> u32 {
+    0x000f_0000
+}
+
+/// `uint32_t dyld_get_sdk_version(const struct mach_header *mh)`.
+extern "C" fn dyld_get_sdk_version(_mh: *const std::ffi::c_void) -> u32 {
+    dyld_get_program_sdk_version()
+}
+
+/// `uint32_t dyld_get_min_os_version(const struct mach_header *mh)`.
+extern "C" fn dyld_get_min_os_version(_mh: *const std::ffi::c_void) -> u32 {
+    dyld_get_program_min_os_version()
+}
+
+/// `bool dyld_process_is_restricted(void)`.
+extern "C" fn dyld_process_is_restricted() -> bool {
+    false
+}
+
+/// `bool dyld_has_inserted_or_interposing_libraries(void)`.
+extern "C" fn dyld_has_inserted_or_interposing_libraries() -> bool {
+    false
+}
+
+/// `bool _dyld_is_objc_constant(const void *addr)`.
+extern "C" fn dyld_is_objc_constant(_addr: *const std::ffi::c_void) -> bool {
+    false
+}
 
 /// `bool dyld_program_sdk_at_least(dyld_build_version_t)`: whether the main
 /// program was linked against at least `version`'s SDK, which is how a library
@@ -852,7 +932,20 @@ exports::exports! {
         "_availability_version_check" => availability_version_check,
     }
     functions in crate::library::DYLD {
+        "dyld_get_active_platform" => dyld_get_active_platform,
+        "dyld_get_base_platform" => dyld_get_base_platform,
+        "dyld_is_simulator_platform" => dyld_is_simulator_platform,
+        "dyld_sdk_at_least" => dyld_sdk_at_least,
+        "dyld_minos_at_least" => dyld_minos_at_least,
         "dyld_program_sdk_at_least" => program_sdk_at_least,
+        "dyld_program_minos_at_least" => program_minos_at_least,
+        "dyld_get_program_sdk_version" => dyld_get_program_sdk_version,
+        "dyld_get_program_min_os_version" => dyld_get_program_min_os_version,
+        "dyld_get_sdk_version" => dyld_get_sdk_version,
+        "dyld_get_min_os_version" => dyld_get_min_os_version,
+        "dyld_process_is_restricted" => dyld_process_is_restricted,
+        "dyld_has_inserted_or_interposing_libraries" => dyld_has_inserted_or_interposing_libraries,
+        "_dyld_is_objc_constant" => dyld_is_objc_constant,
         "dyld_get_image_versions" => dyld_get_image_versions,
     }
     functions in crate::library::SYSTEM_KERNEL {
