@@ -44,6 +44,42 @@ pub(super) unsafe extern "C" fn set_buffer<const STAGE: usize>(
     unsafe { EncoderHandle::of(receiver) }.set_buffer(STAGE, index, buffer, offset);
 }
 
+pub(super) unsafe extern "C" fn set_acceleration_structure(
+    receiver: Id,
+    _sel: Sel,
+    accel: Id,
+    index: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }.set_buffer(COMPUTE, index, accel, 0);
+}
+
+pub(super) unsafe extern "C" fn set_intersection_function_table(
+    receiver: Id,
+    _sel: Sel,
+    table: Id,
+    index: u64,
+) {
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }.set_buffer(COMPUTE, index, table, 0);
+}
+
+pub(super) unsafe extern "C" fn set_intersection_function_tables(
+    receiver: Id,
+    sel: Sel,
+    tables: *const Id,
+    range: NsRange,
+) {
+    if tables.is_null() {
+        return;
+    }
+    for at in 0..range.length as usize {
+        // SAFETY: the guest passed `range.length` function table pointers.
+        let table = unsafe { *tables.add(at) };
+        unsafe { set_intersection_function_table(receiver, sel, table, range.location + at as u64) };
+    }
+}
+
 /// `-setBytes:length:atIndex:` and its per-stage spellings.
 ///
 /// Metal's small inline constants, which have no `MTLBuffer` of their own. The
@@ -433,8 +469,8 @@ impl Encoder {
         self.dirty.insert(Table::Buffers, stage, index);
         self.buffers[stage][index] = if buffer.is_null() {
             BufferBinding::default()
-        } else {
-            // SAFETY: only a buffer of this crate's is ever bound.
+        } else if object::is_kind(buffer, c"RosemaryMTLBuffer") {
+            // SAFETY: checked `RosemaryMTLBuffer`.
             let body = unsafe { object::body_ref::<Buffer>(buffer) };
             BufferBinding {
                 buffer: body.device_buffer(),
@@ -444,6 +480,19 @@ impl Encoder {
                 uploaded: false,
                 object: buffer,
             }
+        } else if object::is_kind(buffer, c"RosemaryMTLAccelerationStructure")
+            || object::is_kind(buffer, c"RosemaryMTLIntersectionFunctionTable")
+        {
+            BufferBinding {
+                buffer: vk::Buffer::null(),
+                offset: 0,
+                end: 0,
+                range: 0,
+                uploaded: false,
+                object: buffer,
+            }
+        } else {
+            BufferBinding::default()
         };
     }
 

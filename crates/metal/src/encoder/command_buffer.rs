@@ -175,6 +175,20 @@ pub(super) unsafe extern "C" fn command_buffer_queue(receiver: Id, _sel: Sel) ->
     unsafe { CommandHandle::of(receiver) }.queue
 }
 
+pub(super) unsafe extern "C" fn command_buffer_device(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a command buffer of this crate's.
+    let gpu = unsafe { CommandHandle::of(receiver) }.gpu;
+    crate::device_of_gpu(gpu)
+}
+
+pub(super) unsafe extern "C" fn command_buffer_retained_references(_receiver: Id, _sel: Sel) -> bool {
+    true
+}
+
+pub(super) unsafe extern "C" fn command_buffer_error_options(_receiver: Id, _sel: Sel) -> u64 {
+    0
+}
+
 pub(super) unsafe extern "C" fn command_buffer_status(receiver: Id, _sel: Sel) -> u64 {
     unsafe { CommandHandle::of(receiver) }.completion.get()
 }

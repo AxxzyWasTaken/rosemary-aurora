@@ -155,12 +155,29 @@ impl Encoder {
         let buffers = std::array::from_fn(|slot| {
             let binding = self.buffers[COMPUTE][slot];
             if !binding.object.is_null() {
-                // SAFETY: only an `MTLBuffer` of this crate's is bound here,
-                // retained by the command buffer's handle.
-                let body = unsafe { object::body_ref::<Buffer>(binding.object) };
-                let base = body.gpu_address();
-                if base != 0 {
-                    base.wrapping_add(binding.offset)
+                if object::is_kind(binding.object, c"RosemaryMTLBuffer") {
+                    // SAFETY: checked `RosemaryMTLBuffer`, retained by the command buffer.
+                    let body = unsafe { object::body_ref::<Buffer>(binding.object) };
+                    let base = body.gpu_address();
+                    if base != 0 {
+                        base.wrapping_add(binding.offset)
+                    } else {
+                        0
+                    }
+                } else if object::is_kind(binding.object, c"RosemaryMTLAccelerationStructure") {
+                    // SAFETY: checked `RosemaryMTLAccelerationStructure`, retained by the command buffer.
+                    let body = unsafe {
+                        object::body_ref::<crate::accel::AccelerationStructure>(binding.object)
+                    };
+                    body.gpu_resource_id()
+                } else if object::is_kind(binding.object, c"RosemaryMTLIntersectionFunctionTable") {
+                    // SAFETY: checked `RosemaryMTLIntersectionFunctionTable`, retained by the command buffer.
+                    let body = unsafe {
+                        object::body_ref::<crate::pipeline::raytracing::IntersectionFunctionTable>(
+                            binding.object,
+                        )
+                    };
+                    body.gpu_address
                 } else {
                     0
                 }

@@ -939,13 +939,23 @@ pub(crate) fn install() {
         "addResidencySets:count:" => crate::no_op, c"v32@0:8r^@16Q24";
         "removeResidencySet:" => crate::no_op, c"v24@0:8@16";
         "removeResidencySets:count:" => crate::no_op, c"v32@0:8r^@16Q24";
+        "label" => crate::nil, c"@16@0:8";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
+        "insertDebugCaptureBoundary" => crate::no_op, c"v16@0:8";
     });
 
     let command = objc::class::lookup(c"RosemaryMTLCommandBuffer").expect("just registered");
     methods!(command, {
+        "device" => command_buffer_device, c"@16@0:8";
         "commandQueue" => command_buffer_queue, c"@16@0:8";
+        "retainedReferences" => command_buffer_retained_references, c"B16@0:8";
+        "errorOptions" => command_buffer_error_options, c"Q16@0:8";
+        "error" => crate::nil, c"@16@0:8";
+        "logs" => crate::nil, c"@16@0:8";
+        "label" => crate::nil, c"@16@0:8";
         "status" => command_buffer_status, c"Q16@0:8";
+        "kernelStartTime" => command_buffer_gpu_start_time, c"d16@0:8";
+        "kernelEndTime" => command_buffer_gpu_end_time, c"d16@0:8";
         "GPUStartTime" => command_buffer_gpu_start_time, c"d16@0:8";
         "GPUEndTime" => command_buffer_gpu_end_time, c"d16@0:8";
         "addScheduledHandler:" => add_handler, c"v24@0:8@?16";
@@ -964,12 +974,22 @@ pub(crate) fn install() {
         "pushDebugGroup:" => crate::no_op, c"v24@0:8@16";
         "popDebugGroup" => crate::no_op, c"v16@0:8";
         "useResidencySet:" => crate::no_op, c"v24@0:8@16";
+        "useResidencySets:count:" => crate::no_op, c"v32@0:8r^@16Q24";
     });
 
     let encoder = objc::class::lookup(c"RosemaryMTLCommandEncoder").expect("just registered");
     methods!(encoder, {
+        "device" => encoder_device, c"@16@0:8";
+        "label" => crate::nil, c"@16@0:8";
         "endEncoding" => end_encoding, c"v16@0:8";
         "dealloc" => encoder_dealloc, c"v16@0:8";
+        "setAccelerationStructure:atBufferIndex:" => set_acceleration_structure, c"v32@0:8@16Q24";
+        "setIntersectionFunctionTable:atBufferIndex:" => set_intersection_function_table,
+            c"v32@0:8@16Q24";
+        "setIntersectionFunctionTables:withBufferRange:" => set_intersection_function_tables,
+            c"v40@0:8r^@16{_NSRange=QQ}24";
+        "setVisibleFunctionTable:atBufferIndex:" => crate::no_op, c"v32@0:8@16Q24";
+        "setVisibleFunctionTables:withBufferRange:" => crate::no_op, c"v40@0:8r^@16{_NSRange=QQ}24";
         "setComputePipelineState:" => set_compute_pipeline, c"v24@0:8@16";
         "setRenderPipelineState:" => set_render_pipeline, c"v24@0:8@16";
         "setDepthStencilState:" => set_depth_stencil_state, c"v24@0:8@16";
@@ -1115,7 +1135,10 @@ pub(crate) fn install() {
         "computeCommandEncoderWithDescriptor:" => new_compute_encoder_with_descriptor,
             c"@24@0:8@16";
         "blitCommandEncoder" => new_blit_encoder, c"@16@0:8";
+        "blitCommandEncoderWithDescriptor:" => new_blit_encoder, c"@24@0:8@16";
         "accelerationStructureCommandEncoder" => accel::new_accel_encoder, c"@16@0:8";
+        "accelerationStructureCommandEncoderWithDescriptor:" => accel::new_accel_encoder,
+            c"@24@0:8@16";
         "renderCommandEncoderWithDescriptor:" => new_render_encoder, c"@24@0:8@16";
         "parallelRenderCommandEncoderWithDescriptor:" => new_parallel_encoder,
             c"@24@0:8@16";

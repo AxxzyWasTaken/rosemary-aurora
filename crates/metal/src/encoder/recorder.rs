@@ -837,6 +837,13 @@ impl EncoderHandle {
 /// An encoder binds nothing of its own: the command buffer keeps every
 /// resource bound through it, because that is the object whose recording still
 /// refers to them. What is left is the reference to that command buffer.
+pub(super) unsafe extern "C" fn encoder_device(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an encoder of this crate's with a retained command buffer.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    let gpu = unsafe { CommandHandle::of(encoder.command) }.gpu;
+    crate::device_of_gpu(gpu)
+}
+
 pub(super) unsafe extern "C" fn encoder_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
