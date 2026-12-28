@@ -977,3 +977,190 @@ fn argument_buffer_load_uses_a_descriptor_instead_of_a_pointer_in_memory() {
         }
     );
 }
+
+#[test]
+fn decodes_poison_and_addrspacecast_constants() {
+    let f32_ty = DecodedType::Float(32);
+    let vec_ty = DecodedType::Vector {
+        element: 0,
+        lanes: 2,
+    };
+    let ptr_ty = DecodedType::Pointer {
+        pointee: 0,
+        address_space: 0,
+    };
+    assert_eq!(decode_constant(26, &[], &f32_ty).unwrap(), Constant::Undef);
+    assert_eq!(decode_constant(26, &[], &vec_ty).unwrap(), Constant::Undef);
+    assert_eq!(
+        decode_constant(11, &[CAST_ADDRSPACECAST, 1, 7], &ptr_ty).unwrap(),
+        Constant::Bitcast(7)
+    );
+}
+
+#[test]
+fn lowers_llvm_unop_fneg_without_splitting_block() {
+    assert!(!is_terminator(55));
+    assert!(!is_terminator(56));
+    assert!(is_terminator(57));
+
+    let types = [DecodedType::Float(32)];
+    let table = ValueTable {
+        relative: false,
+        globals: Vec::new(),
+        argument_start: 0,
+        values: vec![Value {
+            ty: 0,
+            constant: None,
+        }],
+    };
+    // DECLAREBLOCKS 1; UNOP (operand 0, opcode 0 = fneg, fmf = 94); RET 1.
+    let body = records_block(12, &[(1, &[1]), (56, &[0, 0, 94]), (10, &[1])]);
+    let f = table
+        .lower_body(
+            &body,
+            &types,
+            &Signature {
+                names: &HashMap::new(),
+                name: "negate".into(),
+                parameter_types: &[0],
+                result_type: 0,
+                opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(f.blocks.len(), 1);
+    assert_eq!(f.blocks[0].instructions.len(), 1);
+    assert_eq!(
+        f.blocks[0].instructions[0].kind,
+        InstructionKind::FloatUnary {
+            op: FloatUnaryOp::Negate,
+            value: Operand::Value(f.parameters[0].value),
+        }
+    );
+}
+
+#[test]
+fn widens_narrow_integer_builtin_input_to_32bit_in_spirv() {
+    use crate::ir::{
+        Block, BlockId, Builtin, EntryPoint, Function, Instruction, InstructionKind, Module,
+        Operand, Parameter, Stage, StageBinding, StageInput, StageOutput, Terminator, Type,
+        ValueId,
+    };
+    use crate::{TargetProfile, emit_spirv};
+
+    let mut target = TargetProfile::vulkan_1_3();
+    target.shader_int16 = true;
+    let f32_ty = Type::Float { bits: 32 };
+    let vec4_ty = Type::Vector {
+        element: Box::new(f32_ty.clone()),
+        lanes: 4,
+    };
+    let vid = ValueId(0);
+    let pos = ValueId(1);
+    let out = ValueId(2);
+    let f = Function {
+        name: "vs_u16_vid".into(),
+        result: vec4_ty.clone(),
+        parameters: vec![Parameter {
+            value: vid,
+            name: "vid".into(),
+            ty: Type::Int {
+                bits: 16,
+                signed: false,
+            },
+        }],
+        values: vec![
+            Type::Int {
+                bits: 16,
+                signed: false,
+            },
+            f32_ty.clone(),
+            vec4_ty,
+        ],
+        blocks: vec![Block {
+            id: BlockId(0),
+            name: "entry".into(),
+            instructions: vec![
+                Instruction {
+                    result: Some(pos),
+                    kind: InstructionKind::Convert {
+                        op: ConvertOp::UnsignedToFloat,
+                        value: Operand::Value(vid),
+                    },
+                },
+                Instruction {
+                    result: Some(out),
+                    kind: InstructionKind::CompositeInsert {
+                        composite: Operand::Composite {
+                            ty: Type::Vector {
+                                element: Box::new(f32_ty.clone()),
+                                lanes: 4,
+                            },
+                            elements: vec![
+                                Operand::Float {
+                                    ty: f32_ty.clone(),
+                                    bits: 0,
+                                },
+                                Operand::Float {
+                                    ty: f32_ty.clone(),
+                                    bits: 0,
+                                },
+                                Operand::Float {
+                                    ty: f32_ty.clone(),
+                                    bits: 0,
+                                },
+                                Operand::Float {
+                                    ty: f32_ty,
+                                    bits: 1.0f32.to_bits() as u64,
+                                },
+                            ],
+                        },
+                        object: Operand::Value(pos),
+                        index: 0,
+                    },
+                },
+            ],
+            terminator: Terminator::Return(Some(Operand::Value(out))),
+        }],
+    };
+    let module = Module {
+        static_initializers: Vec::new(),
+        globals: Vec::new(),
+        functions: vec![f],
+        entries: vec![EntryPoint {
+            early_fragment_tests: false,
+            function: 0,
+            stage: Stage::Vertex,
+            resources: Vec::new(),
+            inputs: vec![StageInput {
+                argument: 0,
+                binding: StageBinding::Builtin(Builtin::VertexId),
+                name: Some("vid".into()),
+                signed: false,
+            }],
+            outputs: vec![StageOutput {
+                field: None,
+                binding: StageBinding::Builtin(Builtin::Position),
+                name: None,
+                invariant: false,
+            }],
+        }],
+    };
+    let lib = emit_spirv(&module, &target).expect("emits SPIR-V for u16 vertex_id");
+    assert_eq!(lib.entries.len(), 1);
+    let mut loader = rspirv::dr::Loader::new();
+    rspirv::binary::parse_words(&lib.entries[0].words, &mut loader).expect("valid SPIR-V binary");
+    let spv = loader.module();
+    let has_uconvert = spv
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .any(|inst| inst.class.opcode == rspirv::spirv::Op::UConvert);
+    assert!(
+        has_uconvert,
+        "expected OpUConvert narrowing 32-bit VertexIndex to 16-bit parameter"
+    );
+}

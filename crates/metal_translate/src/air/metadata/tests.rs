@@ -323,3 +323,30 @@ fn numbers_generated_varyings_after_explicit_locations() {
         }
     );
 }
+
+#[test]
+fn decodes_fragment_early_fragment_tests_trailing_attribute() {
+    let metadata = Metadata {
+        values: vec![
+            MetadataValue::Value(0),
+            MetadataValue::Node(Vec::new()),
+            MetadataValue::Node(Vec::new()),
+            MetadataValue::String("early_fragment_tests".into()),
+            MetadataValue::Node(vec![
+                Some(MetadataOperand::Metadata(0)),
+                Some(MetadataOperand::Metadata(1)),
+                Some(MetadataOperand::Metadata(2)),
+                Some(MetadataOperand::Metadata(3)),
+            ]),
+        ],
+        named: HashMap::from([("air.fragment".into(), vec![4])]),
+    };
+    let module = bitcode_block(block(8, vec![record(1, &[1])]));
+    let types = [DecodedType::Void];
+    let values = ValueTable::module_values(&module, &types).unwrap();
+    let iface = metadata
+        .stage_interface(Stage::Fragment, &values, &types)
+        .unwrap();
+    assert!(iface.early_fragment_tests);
+    assert_eq!(iface.function, 0);
+}

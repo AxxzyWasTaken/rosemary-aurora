@@ -11,6 +11,7 @@ mod encoder;
 mod event;
 mod exports;
 mod gpu;
+pub mod gpucompiler;
 mod hash;
 mod heap;
 mod library;

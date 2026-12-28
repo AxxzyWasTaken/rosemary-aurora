@@ -339,6 +339,7 @@ pub(super) struct IndirectResource {
 pub(super) struct StageInterface {
     /// LLVM value ID of the entry function.
     pub function: usize,
+    pub early_fragment_tests: bool,
     pub resources: Vec<MetadataResource>,
     pub inputs: Vec<StageInput>,
     pub outputs: Vec<StageOutput>,
@@ -365,7 +366,7 @@ impl Metadata {
         else {
             return Err(semantic("AIR declares more than one entry point"));
         };
-        let [function, outputs, inputs] = self
+        let [function, outputs, inputs, rest @ ..] = self
             .node(*entry)
             .ok_or_else(|| semantic("AIR entry metadata is not a node"))?
         else {
@@ -373,6 +374,21 @@ impl Metadata {
                 "AIR entry metadata does not have a function, output and input list",
             ));
         };
+        let mut early_fragment_tests = false;
+        for flag in rest {
+            match flag {
+                Some(MetadataOperand::Metadata(index))
+                    if self.string(*index) == Some("early_fragment_tests") =>
+                {
+                    early_fragment_tests = true;
+                }
+                _ => {
+                    return Err(semantic(
+                        "AIR entry metadata has an unsupported trailing attribute",
+                    ));
+                }
+            }
+        }
         let function = match function {
             Some(MetadataOperand::Value(function)) => *function,
             Some(MetadataOperand::Metadata(index)) => match self.values.get(*index) {
@@ -394,6 +410,7 @@ impl Metadata {
         };
         let mut interface = StageInterface {
             function,
+            early_fragment_tests,
             resources: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),

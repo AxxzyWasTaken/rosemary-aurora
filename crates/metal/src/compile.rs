@@ -136,13 +136,18 @@ pub(super) unsafe extern "C" fn new_library_with_source(
     handler: Id,
 ) {
     // SAFETY: a guest `NSString`, and an options object or nil.
-    let (source, macros) = unsafe { library::source_inputs(source, options) };
+    let (source, options) = unsafe { library::source_inputs_with_options(source, options) };
     let device = Held::new(receiver);
     // SAFETY: `void (^)(id<MTLLibrary>, NSError *)`.
     unsafe {
         create(handler, false, move |error| {
             // SAFETY: a device, held until the library is made.
-            library::library_from_source(device.get(), source.as_deref(), &macros, error)
+            library::library_from_source_with_options(
+                device.get(),
+                source.as_deref(),
+                &options,
+                error,
+            )
         })
     };
 }

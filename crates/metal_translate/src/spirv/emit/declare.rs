@@ -215,14 +215,41 @@ impl Emitter {
                     .insert(parameter.value, self.global_invocation_id.unwrap());
                 continue;
             }
-            self.storage_type(&parameter.ty, StorageClass::Input)?;
-            let ty = match parameter.ty.signed_integer().filter(|_| input.signed) {
-                Some(signed) => {
-                    let signed = self.type_id(&signed)?;
-                    self.signed_inputs.insert(parameter.value, signed);
-                    signed
+            // Vulkan requires integer scalar BuiltIns (`VertexIndex`,
+            // `InstanceIndex`, etc.) to be 32-bit even when Metal declares a
+            // narrower type such as `ushort vid [[vertex_id]]`.
+            let widen_int_builtin = matches!(
+                input.binding,
+                StageBinding::Builtin(
+                    Builtin::VertexId
+                        | Builtin::InstanceId
+                        | Builtin::BaseVertex
+                        | Builtin::BaseInstance
+                        | Builtin::SampleId
+                        | Builtin::RenderTargetArrayIndex
+                        | Builtin::ViewportArrayIndex
+                        | Builtin::ThreadIndexInThreadgroup
+                )
+            ) && matches!(parameter.ty, Type::Int { bits, .. } if bits != 32);
+            let ty = if widen_int_builtin {
+                let wide = match parameter.ty {
+                    Type::Int { signed: true, .. } => Type::i32(),
+                    _ => Type::u32(),
+                };
+                self.storage_type(&wide, StorageClass::Input)?;
+                let wide_id = self.type_id(&wide)?;
+                self.widened_builtin_inputs.insert(parameter.value, wide_id);
+                wide_id
+            } else {
+                self.storage_type(&parameter.ty, StorageClass::Input)?;
+                match parameter.ty.signed_integer().filter(|_| input.signed) {
+                    Some(signed) => {
+                        let signed = self.type_id(&signed)?;
+                        self.signed_inputs.insert(parameter.value, signed);
+                        signed
+                    }
+                    None => self.type_id(&parameter.ty)?,
                 }
-                None => self.type_id(&parameter.ty)?,
             };
             let pointer = self.pointer_type(StorageClass::Input, ty);
             let variable = self
@@ -705,6 +732,22 @@ impl Emitter {
                 self.builder
                     .composite_extract(ty, Some(result), position, [0])
                     .map_err(build_error)?;
+                continue;
+            }
+            if let Some(widened) = self.widened_builtin_inputs.get(&parameter.value).copied() {
+                let loaded = self
+                    .builder
+                    .load(widened, None, variable, None, [])
+                    .map_err(build_error)?;
+                if matches!(parameter.ty, Type::Int { signed: true, .. }) {
+                    self.builder
+                        .s_convert(ty, Some(result), loaded)
+                        .map_err(build_error)?;
+                } else {
+                    self.builder
+                        .u_convert(ty, Some(result), loaded)
+                        .map_err(build_error)?;
+                }
                 continue;
             }
             match self.signed_inputs.get(&parameter.value).copied() {
