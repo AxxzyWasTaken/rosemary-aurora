@@ -48,6 +48,10 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
         "_kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms",
         "SampleDescriptionExtensionAtoms",
     ),
+    (
+        "_kCMFormatDescriptionExtension_VerbatimSampleDescription",
+        "VerbatimSampleDescription",
+    ),
     ("_kCMFormatDescriptionExtension_FormatName", "FormatName"),
     ("_kCMFormatDescriptionExtension_Depth", "Depth"),
     (
@@ -137,10 +141,11 @@ struct State {
     dimensions: Dimensions,
     /// Owned, or null for a description created without any.
     extensions: CFTypeRef,
-    /// In `avcC` order, sequence sets first, which is the order
-    /// `CMVideoFormatDescriptionGetH264ParameterSetAtIndex` indexes.
+    /// In `avcC` / `hvcC` order, parameter sets stored for indexed lookup.
     parameter_sets: Vec<Vec<u8>>,
     nal_length: i32,
+    /// Optional 40-byte `AudioStreamBasicDescription` for audio format descriptions.
+    asbd: Option<[u8; 40]>,
 }
 
 impl Drop for State {
@@ -355,6 +360,7 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
         extensions,
         parameter_sets: sequence.into_iter().chain(picture).collect(),
         nal_length,
+        asbd: None,
     };
     // SAFETY: the caller's obligation.
     unsafe { publish(state, out) }
@@ -445,6 +451,7 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreate(
         extensions: copy,
         parameter_sets,
         nal_length: nal_length.into(),
+        asbd: None,
     };
     // SAFETY: the caller's obligation.
     unsafe { publish(state, out) }
@@ -558,18 +565,289 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionGetDimensions(
         .map_or(Dimensions::default(), |s| s.dimensions)
 }
 
+const AUDIO: u32 = u32::from_be_bytes(*b"soun");
+const HEVC: u32 = u32::from_be_bytes(*b"hvc1");
+
+/// `OSStatus CMAudioFormatDescriptionCreate(CFAllocatorRef, const
+/// AudioStreamBasicDescription *, size_t layoutSize, const AudioChannelLayout *,
+/// size_t magicCookieSize, const void *magicCookie, CFDictionaryRef extensions,
+/// CMAudioFormatDescriptionRef *formatDescriptionOut)`
+pub unsafe extern "C" fn CMAudioFormatDescriptionCreate(
+    _allocator: CFAllocatorRef,
+    asbd: *const c_void,
+    _layout_size: usize,
+    _layout: *const c_void,
+    _cookie_size: usize,
+    _cookie: *const c_void,
+    extensions: CFTypeRef,
+    out: *mut CFTypeRef,
+) -> i32 {
+    if asbd.is_null() || out.is_null() {
+        return INVALID_PARAMETER;
+    }
+    let mut raw = [0u8; 40];
+    // SAFETY: AudioStreamBasicDescription is 40 bytes POD.
+    unsafe { std::ptr::copy_nonoverlapping(asbd.cast::<u8>(), raw.as_mut_ptr(), 40) };
+    // mFormatID sits at offset 8 (after f64 mSampleRate).
+    let format_id = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
+    let ext = if extensions.is_null() {
+        std::ptr::null()
+    } else {
+        unsafe { corefoundation::api::CFRetain(extensions) }
+    };
+    let state = State {
+        media_type: AUDIO,
+        subtype: format_id,
+        dimensions: Dimensions::default(),
+        extensions: ext,
+        parameter_sets: Vec::new(),
+        nal_length: 0,
+        asbd: Some(raw),
+    };
+    // SAFETY: caller-provided writable pointer.
+    unsafe { publish(state, out) }
+}
+
+/// `const AudioStreamBasicDescription *CMAudioFormatDescriptionGetStreamBasicDescription(CMAudioFormatDescriptionRef)`
+pub unsafe extern "C" fn CMAudioFormatDescriptionGetStreamBasicDescription(
+    description: CFTypeRef,
+) -> *const c_void {
+    state(description)
+        .filter(|s| s.media_type == AUDIO)
+        .and_then(|s| s.asbd.as_ref())
+        .map_or(std::ptr::null(), |raw| raw.as_ptr().cast())
+}
+
+/// `OSStatus CMVideoFormatDescriptionCreateFromHEVCParameterSets(...)`
+pub unsafe extern "C" fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+    _allocator: CFAllocatorRef,
+    parameter_set_count: usize,
+    parameter_set_pointers: *const *const u8,
+    parameter_set_sizes: *const usize,
+    nal_unit_header_length: i32,
+    extensions: CFTypeRef,
+    out: *mut CFTypeRef,
+) -> i32 {
+    if out.is_null()
+        || parameter_set_count < 3
+        || parameter_set_pointers.is_null()
+        || parameter_set_sizes.is_null()
+        || ![1, 2, 4].contains(&nal_unit_header_length)
+    {
+        return INVALID_PARAMETER;
+    }
+    let mut sets = Vec::with_capacity(parameter_set_count);
+    for i in 0..parameter_set_count {
+        // SAFETY: caller provided arrays of length `parameter_set_count`.
+        let ptr = unsafe { *parameter_set_pointers.add(i) };
+        let len = unsafe { *parameter_set_sizes.add(i) };
+        if ptr.is_null() || len == 0 {
+            return INVALID_PARAMETER;
+        }
+        sets.push(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec());
+    }
+    let ext = if extensions.is_null() {
+        std::ptr::null()
+    } else {
+        unsafe { corefoundation::api::CFRetain(extensions) }
+    };
+    let state = State {
+        media_type: VIDEO,
+        subtype: HEVC,
+        dimensions: Dimensions::default(),
+        extensions: ext,
+        parameter_sets: sets,
+        nal_length: nal_unit_header_length,
+        asbd: None,
+    };
+    // SAFETY: caller-provided writable pointer.
+    unsafe { publish(state, out) }
+}
+
+/// `OSStatus CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(...)`
+pub unsafe extern "C" fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+    description: CFTypeRef,
+    index: usize,
+    pointer_out: *mut *const u8,
+    size_out: *mut usize,
+    count_out: *mut usize,
+    nal_length_out: *mut i32,
+) -> i32 {
+    let Some(s) = state(description).filter(|s| s.media_type == VIDEO) else {
+        return INVALID_PARAMETER;
+    };
+    if !count_out.is_null() {
+        unsafe { *count_out = s.parameter_sets.len() };
+    }
+    if !nal_length_out.is_null() {
+        unsafe { *nal_length_out = s.nal_length };
+    }
+    let Some(ps) = s.parameter_sets.get(index) else {
+        return BRIDGE_INVALID_PARAMETER;
+    };
+    if !pointer_out.is_null() {
+        unsafe { *pointer_out = ps.as_ptr() };
+    }
+    if !size_out.is_null() {
+        unsafe { *size_out = ps.len() };
+    }
+    SUCCESS
+}
+
+/// Attachment bearer side-table for `CMSetAttachment` / `CMGetAttachment` /
+/// `CMCopyDictionaryOfAttachments` / `CMRemoveAttachment` / `CMRemoveAllAttachments`.
+static ATTACHMENTS: std::sync::Mutex<Option<std::collections::HashMap<usize, Vec<(usize, usize)>>>> =
+    std::sync::Mutex::new(None);
+
+pub unsafe extern "C" fn CMSetAttachment(
+    target: CFTypeRef,
+    key_ref: CFTypeRef,
+    value: CFTypeRef,
+    _attachment_mode: u32,
+) {
+    if target.is_null() || key_ref.is_null() {
+        return;
+    }
+    let mut guard = ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    let entries = map.entry(target as usize).or_default();
+    if value.is_null() {
+        entries.retain(|&(k, _)| k != key_ref as usize);
+        return;
+    }
+    unsafe {
+        corefoundation::api::CFRetain(key_ref);
+        corefoundation::api::CFRetain(value);
+    }
+    if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == key_ref as usize) {
+        let old = slot.1;
+        slot.1 = value as usize;
+        unsafe {
+            corefoundation::api::CFRelease(key_ref);
+            if old != 0 {
+                corefoundation::api::CFRelease(old as CFTypeRef);
+            }
+        }
+    } else {
+        entries.push((key_ref as usize, value as usize));
+    }
+}
+
+pub unsafe extern "C" fn CMGetAttachment(
+    target: CFTypeRef,
+    key_ref: CFTypeRef,
+    attachment_mode_out: *mut u32,
+) -> CFTypeRef {
+    if target.is_null() || key_ref.is_null() {
+        return std::ptr::null();
+    }
+    let guard = ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let found = guard
+        .as_ref()
+        .and_then(|m| m.get(&(target as usize)))
+        .and_then(|entries| {
+            entries.iter().find_map(|&(k, v)| {
+                let eq = k == key_ref as usize
+                    || unsafe { corefoundation::api::CFEqual(k as CFTypeRef, key_ref) != 0 };
+                eq.then_some(v as CFTypeRef)
+            })
+        });
+    if let Some(v) = found {
+        if !attachment_mode_out.is_null() {
+            unsafe { *attachment_mode_out = 1 };
+        }
+        v
+    } else {
+        std::ptr::null()
+    }
+}
+
+pub unsafe extern "C" fn CMCopyDictionaryOfAttachments(
+    _allocator: CFAllocatorRef,
+    target: CFTypeRef,
+    _attachment_mode: u32,
+) -> CFTypeRef {
+    if target.is_null() {
+        return std::ptr::null();
+    }
+    let guard = ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entries) = guard.as_ref().and_then(|m| m.get(&(target as usize))) else {
+        return std::ptr::null();
+    };
+    if entries.is_empty() {
+        return std::ptr::null();
+    }
+    let pairs: Vec<(CFTypeRef, CFTypeRef)> = entries
+        .iter()
+        .map(|&(k, v)| (k as CFTypeRef, v as CFTypeRef))
+        .collect();
+    collections::new_dictionary(
+        &pairs,
+        Policy::from_key_callbacks(),
+        Policy::from_type_callbacks(),
+        false,
+    )
+}
+
+pub unsafe extern "C" fn CMRemoveAttachment(target: CFTypeRef, key_ref: CFTypeRef) {
+    if target.is_null() || key_ref.is_null() {
+        return;
+    }
+    let mut guard = ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entries) = guard.as_mut().and_then(|m| m.get_mut(&(target as usize))) {
+        entries.retain(|&(k, _)| k != key_ref as usize);
+    }
+}
+
+pub unsafe extern "C" fn CMRemoveAllAttachments(target: CFTypeRef) {
+    if target.is_null() {
+        return;
+    }
+    let mut guard = ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(&(target as usize));
+    }
+}
+
+pub unsafe extern "C" fn CMPropagateAttachments(source: CFTypeRef, destination: CFTypeRef) {
+    if source.is_null() || destination.is_null() {
+        return;
+    }
+    let copy: Vec<(usize, usize)> = {
+        let guard = ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|m| m.get(&(source as usize)))
+            .cloned()
+            .unwrap_or_default()
+    };
+    for (k, v) in copy {
+        unsafe { CMSetAttachment(destination, k as CFTypeRef, v as CFTypeRef, 1) };
+    }
+}
+
 exports::exports! {
     functions {
         "CMVideoFormatDescriptionCreate" => CMVideoFormatDescriptionCreate,
         "CMVideoFormatDescriptionCreateFromH264ParameterSets" => CMVideoFormatDescriptionCreateFromH264ParameterSets,
         "CMVideoFormatDescriptionGetH264ParameterSetAtIndex" => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+        "CMVideoFormatDescriptionCreateFromHEVCParameterSets" => CMVideoFormatDescriptionCreateFromHEVCParameterSets,
+        "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex" => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
         "CMVideoFormatDescriptionGetDimensions" => CMVideoFormatDescriptionGetDimensions,
+        "CMAudioFormatDescriptionCreate" => CMAudioFormatDescriptionCreate,
+        "CMAudioFormatDescriptionGetStreamBasicDescription" => CMAudioFormatDescriptionGetStreamBasicDescription,
         "CMFormatDescriptionGetTypeID" => CMFormatDescriptionGetTypeID,
         "CMFormatDescriptionGetMediaType" => CMFormatDescriptionGetMediaType,
         "CMFormatDescriptionGetMediaSubType" => CMFormatDescriptionGetMediaSubType,
         "CMFormatDescriptionGetExtensions" => CMFormatDescriptionGetExtensions,
         "CMFormatDescriptionGetExtension" => CMFormatDescriptionGetExtension,
         "CMFormatDescriptionEqual" => CMFormatDescriptionEqual,
+        "CMSetAttachment" => CMSetAttachment,
+        "CMGetAttachment" => CMGetAttachment,
+        "CMCopyDictionaryOfAttachments" => CMCopyDictionaryOfAttachments,
+        "CMRemoveAttachment" => CMRemoveAttachment,
+        "CMRemoveAllAttachments" => CMRemoveAllAttachments,
+        "CMPropagateAttachments" => CMPropagateAttachments,
     }
 }
 

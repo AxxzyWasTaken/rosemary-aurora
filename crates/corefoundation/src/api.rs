@@ -163,6 +163,58 @@ pub unsafe extern "C" fn CFAllocatorCreate(
     body as CFAllocatorRef
 }
 
+/// `void *CFAllocatorAllocate(CFAllocatorRef, CFIndex size, CFOptionFlags hint)`
+pub unsafe extern "C" fn CFAllocatorAllocate(
+    allocator: CFAllocatorRef,
+    size: CFIndex,
+    _hint: usize,
+) -> *mut c_void {
+    if size <= 0 || allocator == standard_allocator(StandardAllocator::Null) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: positive allocation size.
+    unsafe { objc::allocator::guest_malloc(size as usize) }
+}
+
+/// `void *CFAllocatorReallocate(CFAllocatorRef, void *ptr, CFIndex newsize, CFOptionFlags hint)`
+pub unsafe extern "C" fn CFAllocatorReallocate(
+    allocator: CFAllocatorRef,
+    ptr: *mut c_void,
+    newsize: CFIndex,
+    _hint: usize,
+) -> *mut c_void {
+    if allocator == standard_allocator(StandardAllocator::Null) {
+        return std::ptr::null_mut();
+    }
+    if ptr.is_null() {
+        return unsafe { CFAllocatorAllocate(allocator, newsize, _hint) };
+    }
+    if newsize <= 0 {
+        unsafe { CFAllocatorDeallocate(allocator, ptr) };
+        return std::ptr::null_mut();
+    }
+    // SAFETY: host libc realloc matches guest_malloc when no custom allocator is set.
+    unsafe { libc::realloc(ptr, newsize as usize) }
+}
+
+/// `void CFAllocatorDeallocate(CFAllocatorRef, void *ptr)`
+pub unsafe extern "C" fn CFAllocatorDeallocate(allocator: CFAllocatorRef, ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: hands the block back through the allocator's deallocate path.
+    unsafe { give_back(allocator, ptr) };
+}
+
+/// `CFIndex CFAllocatorGetPreferredSizeForSize(CFAllocatorRef, CFIndex size, CFOptionFlags hint)`
+pub unsafe extern "C" fn CFAllocatorGetPreferredSizeForSize(
+    _allocator: CFAllocatorRef,
+    size: CFIndex,
+    _hint: usize,
+) -> CFIndex {
+    size.max(0)
+}
+
 /// Give `buffer` to `deallocator`, as an object made by a "no copy" constructor
 /// does once it is done with the buffer.
 ///

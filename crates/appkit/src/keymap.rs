@@ -714,6 +714,24 @@ pub unsafe extern "C" fn GetCurrentKeyModifiers() -> u32 {
     .fold(0, |out, (_, to)| out | to)
 }
 
+/// `UInt32 GetCurrentButtonState(void)` / `GetCurrentEventButtonState(void)`.
+///
+/// Carbon's current mouse button mask: bit 0 is primary, bit 1 is secondary,
+/// bit 2 is middle.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn GetCurrentButtonState() -> u32 {
+    let Some((_, _, mask)) = sdl3::video::mouse_state() else {
+        return 0;
+    };
+    // SDL: bit 0 = left, bit 1 = middle, bit 2 = right.
+    // Carbon: bit 0 = left, bit 1 = right, bit 2 = middle.
+    let left = mask & 1;
+    let right = ((mask >> 2) & 1) << 1;
+    let middle = ((mask >> 1) & 1) << 2;
+    let extra = mask & !0x7;
+    left | right | middle | extra
+}
+
 /// Whether a scancode is a modifier, which AppKit reports as `-flagsChanged:`
 /// and never as a key.
 pub fn is_modifier(scancode: u32) -> bool {

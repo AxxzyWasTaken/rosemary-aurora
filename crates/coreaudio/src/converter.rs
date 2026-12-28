@@ -388,6 +388,107 @@ pub unsafe extern "C" fn AudioConverterFillComplexBuffer(
     SUCCESS
 }
 
+/// `OSStatus AudioConverterConvertComplexBuffer(AudioConverterRef, UInt32
+/// inNumberPCMFrames, const AudioBufferList *inInputData, AudioBufferList
+/// *outOutputData)`
+pub unsafe extern "C" fn AudioConverterConvertComplexBuffer(
+    handle: *mut c_void,
+    in_frames: u32,
+    input: *const AudioBufferList,
+    output: *mut AudioBufferList,
+) -> i32 {
+    if input.is_null() || output.is_null() {
+        return PARAM_ERROR;
+    }
+    let Some(converter) = converter_for(handle) else {
+        return PARAM_ERROR;
+    };
+    let mut converter = converter.lock().unwrap_or_else(|e| e.into_inner());
+    let in_list = unsafe { &*input };
+    let out_list = unsafe { &mut *output };
+
+    let src = converter.source;
+    let dst = converter.destination;
+    let src_channels = src.channels_per_frame.max(1) as usize;
+    let src_planes = match src.non_interleaved() {
+        true => src_channels.min(in_list.count as usize),
+        false => 1,
+    };
+    let src_plane_frame = src.bytes_per_frame.max(1) as usize;
+    if in_list.count == 0 || in_list.count as usize > MAX_BUFFERS || src_planes == 0 {
+        return PARAM_ERROR;
+    }
+    if in_list.buffers[..src_planes].iter().any(|b| b.data.is_null()) {
+        return PARAM_ERROR;
+    }
+    let mut frames = in_frames as usize;
+    for b in &in_list.buffers[..src_planes] {
+        frames = frames.min(b.byte_size as usize / src_plane_frame);
+    }
+
+    let src_stream_frame = match src.non_interleaved() {
+        true => src_plane_frame * src_channels,
+        false => src_plane_frame,
+    };
+    let mut staged = vec![0u8; frames * src_stream_frame];
+    for (plane, b) in in_list.buffers[..src_planes].iter().enumerate() {
+        let slice =
+            unsafe { std::slice::from_raw_parts(b.data.cast::<u8>(), frames * src_plane_frame) };
+        match src.non_interleaved() {
+            true => weave(slice, &mut staged, plane, src_plane_frame, src_stream_frame),
+            false => staged.copy_from_slice(slice),
+        }
+    }
+    if !staged.is_empty() {
+        let _ = unsafe { sdl3::audio::put(converter.stream, &staged) };
+    }
+
+    let dst_channels = dst.channels_per_frame.max(1) as usize;
+    let dst_planes = match dst.non_interleaved() {
+        true => dst_channels.min(out_list.count as usize),
+        false => 1,
+    };
+    let dst_plane_frame = dst.bytes_per_frame.max(1) as usize;
+    if out_list.count == 0 || out_list.count as usize > MAX_BUFFERS || dst_planes == 0 {
+        return PARAM_ERROR;
+    }
+    if out_list.buffers[..dst_planes]
+        .iter()
+        .any(|b| b.data.is_null())
+    {
+        return PARAM_ERROR;
+    }
+    let mut out_room = frames;
+    for b in &out_list.buffers[..dst_planes] {
+        out_room = out_room.min(b.byte_size as usize / dst_plane_frame);
+    }
+    let dst_stream_frame = match dst.non_interleaved() {
+        true => dst_plane_frame * dst_channels,
+        false => dst_plane_frame,
+    };
+    converter.scratch.clear();
+    converter.scratch.resize(out_room * dst_stream_frame, 0);
+    let taken = unsafe { sdl3::audio::get(converter.stream, &mut converter.scratch) };
+    let out_frames = taken / dst_stream_frame;
+    for (plane, b) in out_list.buffers[..dst_planes].iter_mut().enumerate() {
+        let into = unsafe {
+            std::slice::from_raw_parts_mut(b.data.cast::<u8>(), out_frames * dst_plane_frame)
+        };
+        match dst.non_interleaved() {
+            true => unweave(
+                &converter.scratch,
+                into,
+                plane,
+                dst_plane_frame,
+                dst_stream_frame,
+            ),
+            false => into.copy_from_slice(&converter.scratch[..out_frames * dst_plane_frame]),
+        }
+        b.byte_size = (out_frames * dst_plane_frame) as u32;
+    }
+    SUCCESS
+}
+
 /// Lay one channel's own buffer into its place in an interleaved stream.
 ///
 /// `plane_frame` is what one frame takes in the channel's buffer and

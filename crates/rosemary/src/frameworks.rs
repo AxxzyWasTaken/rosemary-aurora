@@ -415,7 +415,7 @@ static FRAMEWORKS: &[Framework] = &[
     Framework {
         leaf: "AVFoundation",
         version: 'A',
-        umbrellas: &[],
+        umbrellas: &["AVFAudio"],
         provide: None,
         data: Some(avfoundation_data),
         symbol: None,
@@ -507,10 +507,216 @@ static FRAMEWORKS: &[Framework] = &[
             ],
         },
     },
+    Framework {
+        leaf: "Accelerate",
+        version: 'A',
+        umbrellas: &[
+            "Accelerate.framework/Versions/A/Frameworks/vecLib",
+            "Accelerate.framework/Versions/A/Frameworks/vImage",
+        ],
+        provide: Some(accelerate::provide),
+        data: None,
+        symbol: Some(accelerate::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[LIBSYSTEM],
+        },
+    },
+    Framework {
+        leaf: "CoreImage",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(coreimage::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                framework!("CoreVideo"),
+                framework!("IOSurface"),
+                framework!("Metal"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "UserNotifications",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(usernotifications::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "LocalAuthentication",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(localauthentication::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                framework!("Security"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "MetalKit",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(metalkit::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("AppKit"),
+                framework!("Metal"),
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "ScreenCaptureKit",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(appframeworks::screencapturekit::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                framework!("CoreMedia"),
+                framework!("CoreVideo"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "MediaPlayer",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(appframeworks::mediaplayer::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "QuickLookThumbnailing",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(appframeworks::quicklook::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "CoreDisplay",
+        version: 'A',
+        umbrellas: &[],
+        provide: Some(appframeworks::coredisplay::provide),
+        data: None,
+        symbol: Some(appframeworks::coredisplay::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[framework!("CoreFoundation"), LIBSYSTEM],
+        },
+    },
+    Framework {
+        leaf: "PIP",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(appframeworks::pip::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("AppKit"),
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "SafariServices",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(appframeworks::safariservices::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "JavaScriptCore",
+        version: 'A',
+        umbrellas: &[],
+        provide: Some(appframeworks::javascriptcore::provide),
+        data: Some(appframeworks::javascriptcore::data_symbols),
+        symbol: Some(appframeworks::javascriptcore::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
 ];
 
 /// Frameworks that macOS keeps in `/System/Library/PrivateFrameworks`.
-const PRIVATE_FRAMEWORKS: &[&str] = &["CoreAnalytics"];
+const PRIVATE_FRAMEWORKS: &[&str] = &["CoreAnalytics", "CoreDisplay", "PIP"];
 
 /// The directory `leaf`'s framework is installed in.
 fn framework_dir(leaf: &str) -> &'static str {
@@ -550,9 +756,36 @@ fn register_dlopen_names() {
             framework.links,
         );
     }
+    register_accelerate_sublibraries();
     register_opengl_framework();
     register_openal_framework();
     register_system_libraries();
+}
+
+fn register_accelerate_sublibraries() {
+    const VECLIB_DYLIBS: &[&str] = &[
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvDSP.dylib",
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBLAS.dylib",
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvMisc.dylib",
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLAPACK.dylib",
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLinearAlgebra.dylib",
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBNNS.dylib",
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libSparse.dylib",
+        "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvForce.dylib",
+        "libvDSP.dylib",
+        "libBLAS.dylib",
+        "libvMisc.dylib",
+        "libLAPACK.dylib",
+        "libvForce.dylib",
+    ];
+    crate::dyld::register_synthetic(
+        VECLIB_DYLIBS,
+        accelerate::symbol,
+        Links {
+            reexports: &[],
+            dependencies: &[LIBSYSTEM],
+        },
+    );
 }
 
 fn register_system_libraries() {
@@ -868,6 +1101,17 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "CVImageBufferCGColorSpace",
     ),
     ("_kCVImageBufferCleanApertureKey", "CVCleanAperture"),
+    ("_kCVImageBufferCleanApertureWidthKey", "Width"),
+    ("_kCVImageBufferCleanApertureHeightKey", "Height"),
+    (
+        "_kCVImageBufferCleanApertureHorizontalOffsetKey",
+        "HorizontalOffset",
+    ),
+    (
+        "_kCVImageBufferCleanApertureVerticalOffsetKey",
+        "VerticalOffset",
+    ),
+    ("_kCVImageBufferGammaLevelKey", "CVImageBufferGammaLevel"),
     ("_kCVImageBufferPixelAspectRatioKey", "CVPixelAspectRatio"),
     (
         "_kCVImageBufferPixelAspectRatioHorizontalSpacingKey",
@@ -905,6 +1149,19 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "SMPTE_240M_1995",
     ),
     ("_kCVImageBufferTransferFunction_ITU_R_2020", "ITU_R_2020"),
+    ("_kCVImageBufferTransferFunction_sRGB", "IEC_sRGB"),
+    (
+        "_kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ",
+        "SMPTE_ST_2084_PQ",
+    ),
+    (
+        "_kCVImageBufferTransferFunction_ITU_R_2100_HLG",
+        "ITU_R_2100_HLG",
+    ),
+    (
+        "_kCVMetalTextureCacheMaximumTextureAgeKey",
+        "MaximumTextureAge",
+    ),
     (
         "_kCVImageBufferChromaLocationTopFieldKey",
         "CVImageBufferChromaLocationTopField",
@@ -944,6 +1201,7 @@ const CF_USER_NOTIFICATION_CONSTANTS: &[(&str, &str)] = &[
 const CM_TIME_VALID: u32 = 1;
 const CM_TIME_POSITIVE_INFINITY: u32 = 1 << 2;
 const CM_TIME_NEGATIVE_INFINITY: u32 = 1 << 3;
+const CM_TIME_INDEFINITE: u32 = 1 << 4;
 
 /// `(symbol, value, timescale, flags)` for the `CMTime` globals, which are
 /// structs rather than objects: the symbol is the struct's own address.
@@ -961,6 +1219,12 @@ const CM_TIME_CONSTANTS: &[(&str, i64, i32, u32)] = &[
         0,
         0,
         CM_TIME_VALID | CM_TIME_NEGATIVE_INFINITY,
+    ),
+    (
+        "_kCMTimeIndefinite",
+        0,
+        0,
+        CM_TIME_VALID | CM_TIME_INDEFINITE,
     ),
 ];
 

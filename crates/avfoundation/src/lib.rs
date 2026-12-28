@@ -1,6 +1,35 @@
 use objc::object::Id;
 use objc::sel::Sel;
 
+/// Additional AVFoundation & AVFAudio Objective-C classes exported as minimal
+/// stubs so media/capture/audio apps bind and instantiate cleanly when no
+/// hardware capture device or audio graph backend is active.
+const EXTRA_CLASSES: &[&std::ffi::CStr] = &[
+    c"AVCaptureSession",
+    c"AVCaptureDeviceInput",
+    c"AVCaptureDeviceDiscoverySession",
+    c"AVCaptureVideoDataOutput",
+    c"AVCaptureAudioDataOutput",
+    c"AVCaptureScreenInput",
+    c"AVSampleBufferAudioRenderer",
+    c"AVSampleBufferRenderSynchronizer",
+    c"AVAsset",
+    c"AVURLAsset",
+    c"AVPlayer",
+    c"AVPlayerItem",
+    c"AVAudioEngine",
+    c"AVAudioFormat",
+    c"AVAudioNode",
+    c"AVAudioIONode",
+    c"AVAudioInputNode",
+    c"AVAudioOutputNode",
+    c"AVAudioMixerNode",
+    c"AVAudioBuffer",
+    c"AVAudioPCMBuffer",
+    c"AVAudioSinkNode",
+    c"AVAudioSourceNode",
+];
+
 /// Install this crate's classes and methods. Idempotent.
 pub fn bootstrap() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -12,6 +41,11 @@ pub fn bootstrap() {
             objc::sel::get("devicesWithMediaType:"),
             devices_with_media_type as *const std::ffi::c_void,
             c"@24@0:8@16",
+        );
+        metaclass.replace_method(
+            objc::sel::get("devices"),
+            empty_array as *const std::ffi::c_void,
+            c"@16@0:8",
         );
         metaclass.replace_method(
             objc::sel::get("defaultDeviceWithMediaType:"),
@@ -28,7 +62,111 @@ pub fn bootstrap() {
             request_access_for_media_type as *const std::ffi::c_void,
             c"v32@0:8@16@?24",
         );
+
+        for &name in EXTRA_CLASSES {
+            corefoundation::base::abstract_class(name, None);
+        }
+
+        if let Some(discovery) = objc::class::lookup(c"AVCaptureDeviceDiscoverySession") {
+            discovery.metaclass().replace_method(
+                objc::sel::get("discoverySessionWithDeviceTypes:mediaType:position:"),
+                discovery_session_factory as *const std::ffi::c_void,
+                c"@40@0:8@16@24q32",
+            );
+            discovery.replace_method(
+                objc::sel::get("devices"),
+                empty_array as *const std::ffi::c_void,
+                c"@16@0:8",
+            );
+        }
+        if let Some(session) = objc::class::lookup(c"AVCaptureSession") {
+            for sel in [
+                "startRunning",
+                "stopRunning",
+                "beginConfiguration",
+                "commitConfiguration",
+            ] {
+                session.replace_method(
+                    objc::sel::get(sel),
+                    noop_void as *const std::ffi::c_void,
+                    c"v16@0:8",
+                );
+            }
+            session.replace_method(
+                objc::sel::get("isRunning"),
+                return_no as *const std::ffi::c_void,
+                c"B16@0:8",
+            );
+            session.replace_method(
+                objc::sel::get("inputs"),
+                empty_array as *const std::ffi::c_void,
+                c"@16@0:8",
+            );
+            session.replace_method(
+                objc::sel::get("outputs"),
+                empty_array as *const std::ffi::c_void,
+                c"@16@0:8",
+            );
+        }
+        if let Some(engine) = objc::class::lookup(c"AVAudioEngine") {
+            engine.replace_method(
+                objc::sel::get("isRunning"),
+                return_no as *const std::ffi::c_void,
+                c"B16@0:8",
+            );
+            for sel in ["stop", "pause", "reset", "prepare"] {
+                engine.replace_method(
+                    objc::sel::get(sel),
+                    noop_void as *const std::ffi::c_void,
+                    c"v16@0:8",
+                );
+            }
+            engine.replace_method(
+                objc::sel::get("startAndReturnError:"),
+                return_no_with_error as *const std::ffi::c_void,
+                c"B24@0:8^@16",
+            );
+        }
     });
+}
+
+unsafe extern "C" fn empty_array(_receiver: Id, _sel: Sel) -> Id {
+    let array = corefoundation::collections::new_array(
+        &[],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    objc::arc::autorelease(array as Id)
+}
+
+unsafe extern "C" fn discovery_session_factory(
+    class: Id,
+    _sel: Sel,
+    _device_types: Id,
+    _media_type: Id,
+    _position: isize,
+) -> Id {
+    let Some(cls) = (unsafe { objc::class::from_ptr(class.cast()) }) else {
+        return std::ptr::null_mut();
+    };
+    let obj: *mut std::ffi::c_void =
+        unsafe { corefoundation::base::allocate::<*const objc::class::Class>(cls).cast() };
+    objc::arc::autorelease(obj as Id)
+}
+
+unsafe extern "C" fn noop_void(_receiver: Id, _sel: Sel) {}
+
+unsafe extern "C" fn return_no(_receiver: Id, _sel: Sel) -> u8 {
+    0
+}
+
+unsafe extern "C" fn return_no_with_error(_receiver: Id, _sel: Sel, out_err: *mut Id) -> u8 {
+    if !out_err.is_null() {
+        let err = foundation::error::make("AVFoundationErrorDomain", -11800, "audio engine unavailable");
+        // SAFETY: caller passed writable NSError** out pointer.
+        unsafe { *out_err = err };
+    }
+    0
 }
 
 /// `+[AVCaptureDevice devicesWithMediaType:]`.
@@ -190,6 +328,12 @@ const NAMED_STRINGS: &[&str] = &[
     "AVOutputSettingsPreset1280x720",
     "AVOutputSettingsPreset1920x1080",
     "AVOutputSettingsPreset3840x2160",
+    "AVCaptureDeviceTypeBuiltInWideAngleCamera",
+    "AVCaptureDeviceTypeBuiltInMicrophone",
+    "AVCaptureDeviceTypeExternalUnknown",
+    "AVSampleBufferAudioRendererOutputConfigurationDidChangeNotification",
+    "AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification",
+    "AVAudioEngineConfigurationChangeNotification",
 ];
 
 /// AVFoundation's string constants whose text differs from their name.
@@ -203,6 +347,7 @@ const STRINGS: &[(&str, &str)] = &[
     ("_AVVideoAverageBitRateKey", "AverageBitRate"),
     ("_AVVideoCodecTypeH264", "avc1"),
     ("_AVVideoExpectedSourceFrameRateKey", "ExpectedFrameRate"),
+    ("_AVMediaTypeMuxed", "muxx"),
 ];
 
 /// The Objective-C class objects and constants exported by AVFoundation.framework.
@@ -221,6 +366,18 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             objc::class::ptr(class.metaclass()) as usize as u64,
         ),
     ]);
+    for &c_name in EXTRA_CLASSES {
+        let name = c_name.to_str().expect("valid UTF-8 class name");
+        let cls = objc::class::lookup(c_name).expect("registered AVFoundation class");
+        out.push((
+            format!("_OBJC_CLASS_$_{name}"),
+            objc::class::ptr(cls) as usize as u64,
+        ));
+        out.push((
+            format!("_OBJC_METACLASS_$_{name}"),
+            objc::class::ptr(cls.metaclass()) as usize as u64,
+        ));
+    }
     out
 }
 

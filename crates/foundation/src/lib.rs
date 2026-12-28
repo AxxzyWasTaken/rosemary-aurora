@@ -267,9 +267,15 @@ fn declare_abstract() {
         c"NSProgress",
         c"NSURLCredential",
         c"NSUnarchiver",
+        c"NSXMLNode",
     ] {
         corefoundation::base::abstract_class(name, None);
     }
+    let xml_node = objc::class::lookup(c"NSXMLNode");
+    corefoundation::base::abstract_class(c"NSXMLElement", xml_node);
+    corefoundation::base::abstract_class(c"NSXMLDocument", xml_node);
+    corefoundation::base::abstract_class(c"NSXMLDTD", xml_node);
+    corefoundation::base::abstract_class(c"NSXMLDTDNode", xml_node);
     let ordered_set = corefoundation::base::abstract_class(c"NSOrderedSet", None);
     corefoundation::base::abstract_class(c"NSMutableOrderedSet", Some(ordered_set));
     corefoundation::base::abstract_class(c"NSISO8601DateFormatter", Some(formatter));
@@ -328,6 +334,11 @@ pub const CLASSES: &[&str] = &[
     "NSDistributedNotificationCenter",
     "NSAutoreleasePool",
     "NSBundle",
+    "NSXMLNode",
+    "NSXMLElement",
+    "NSXMLDocument",
+    "NSXMLDTD",
+    "NSXMLDTDNode",
     "NSDate",
     "NSFileManager",
     "NSLocale",

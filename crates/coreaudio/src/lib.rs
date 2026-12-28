@@ -868,7 +868,9 @@ exports::exports! {
         "AudioConverterGetPropertyInfo" => converter::AudioConverterGetPropertyInfo,
         "AudioConverterSetProperty" => converter::AudioConverterSetProperty,
         "AudioConverterFillComplexBuffer" => converter::AudioConverterFillComplexBuffer,
+        "AudioConverterConvertComplexBuffer" => converter::AudioConverterConvertComplexBuffer,
         "AudioFormatGetProperty" => format::AudioFormatGetProperty,
+        "AudioFormatGetPropertyInfo" => format::AudioFormatGetPropertyInfo,
     }
 }
 

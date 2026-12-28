@@ -510,6 +510,67 @@ pub unsafe extern "C" fn CMBlockBufferReplaceDataBytes(
     unsafe { guard.replace_bytes(offset, length, source.cast()) }
 }
 
+/// `Boolean CMBlockBufferIsRangeContiguous(CMBlockBufferRef, size_t offset, size_t length)`
+pub unsafe extern "C" fn CMBlockBufferIsRangeContiguous(
+    handle: *const c_void,
+    offset: usize,
+    length: usize,
+) -> u8 {
+    let Some(contents) = (unsafe { storage(handle) }) else {
+        return 0;
+    };
+    let guard = contents.lock().unwrap_or_else(|e| e.into_inner());
+    let end = if length == 0 {
+        guard.length
+    } else {
+        match offset.checked_add(length) {
+            Some(e) => e,
+            None => return 0,
+        }
+    };
+    u8::from(offset <= guard.length && end <= guard.length)
+}
+
+#[repr(C)]
+struct MemoryPoolBody {
+    isa: *const Class,
+}
+
+fn memory_pool_class() -> &'static Class {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    let ptr = *CLASS.get_or_init(|| {
+        corefoundation::bootstrap();
+        let class = corefoundation::base::register(
+            c"CMMemoryPool",
+            None,
+            size_of::<MemoryPoolBody>(),
+            true,
+        );
+        objc::class::ptr(class) as usize
+    });
+    // SAFETY: registered for process lifetime.
+    unsafe { objc::class::from_ptr(ptr as *const Class).expect("CMMemoryPool") }
+}
+
+pub unsafe extern "C" fn CMMemoryPoolGetTypeID() -> usize {
+    corefoundation::base::type_id(memory_pool_class())
+}
+
+pub unsafe extern "C" fn CMMemoryPoolCreate(_options: *const c_void) -> *const c_void {
+    // SAFETY: MemoryPoolBody matches registered size.
+    let body: *mut MemoryPoolBody = unsafe { corefoundation::base::allocate(memory_pool_class()) };
+    body.cast()
+}
+
+pub unsafe extern "C" fn CMMemoryPoolGetAllocator(_pool: *const c_void) -> *const c_void {
+    // Return default allocator (malloc-backed).
+    unsafe { corefoundation::api::CFAllocatorGetDefault() }
+}
+
+pub unsafe extern "C" fn CMMemoryPoolFlush(_pool: *const c_void) {}
+
+pub unsafe extern "C" fn CMMemoryPoolInvalidate(_pool: *const c_void) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1554,5 +1615,11 @@ exports::exports! {
         "CMBlockBufferGetDataLength" => CMBlockBufferGetDataLength,
         "CMBlockBufferCopyDataBytes" => CMBlockBufferCopyDataBytes,
         "CMBlockBufferReplaceDataBytes" => CMBlockBufferReplaceDataBytes,
+        "CMBlockBufferIsRangeContiguous" => CMBlockBufferIsRangeContiguous,
+        "CMMemoryPoolGetTypeID" => CMMemoryPoolGetTypeID,
+        "CMMemoryPoolCreate" => CMMemoryPoolCreate,
+        "CMMemoryPoolGetAllocator" => CMMemoryPoolGetAllocator,
+        "CMMemoryPoolFlush" => CMMemoryPoolFlush,
+        "CMMemoryPoolInvalidate" => CMMemoryPoolInvalidate,
     }
 }

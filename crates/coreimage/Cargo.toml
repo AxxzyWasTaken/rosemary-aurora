@@ -1,0 +1,14 @@
+[package]
+name = "coreimage"
+description = "Minimal reimplementation of the CoreImage framework"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+objc.workspace = true
+corefoundation.workspace = true
+foundation.workspace = true
+
+[lints]
+workspace = true

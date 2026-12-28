@@ -1,0 +1,15 @@
+[package]
+name = "metalkit"
+description = "Minimal reimplementation of the MetalKit framework"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+objc.workspace = true
+corefoundation.workspace = true
+foundation.workspace = true
+appkit.workspace = true
+
+[lints]
+workspace = true

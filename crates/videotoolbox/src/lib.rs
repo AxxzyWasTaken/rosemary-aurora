@@ -11,5 +11,6 @@ pub fn data_symbols() -> Vec<(String, u64)> {
 exports::exports! {
     groups {
         compression,
+        property,
     }
 }
