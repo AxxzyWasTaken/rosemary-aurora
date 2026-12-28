@@ -182,19 +182,36 @@ impl Native {
         let steam = crate::steam::provider();
         let opengl = crate::gl::provider();
         let openal = crate::openal::provider();
+        let dsc = crate::dsc::DscProvider::for_cpu_type(HostSpec::CPU_TYPE);
+        if let Some(dsc) = &dsc {
+            let bottom_floor: [&dyn SymbolProvider; 4] =
+                [&runtime, &platform, &dyld, &frameworks];
+            dsc.runtime().patch_bottom_floor_once(&bottom_floor);
+        }
         let mut providers: Vec<&dyn SymbolProvider> = match crate::frameworks::using_builtin() {
-            true => vec![
-                &eager,
-                &runtime,
-                &platform,
-                &objc,
-                &frameworks,
-                &dyld,
-                &steam,
-                &opengl,
-                &openal,
-            ],
-            false => vec![&eager, &runtime, &platform, &libc_lookup, &steam],
+            true => {
+                let mut chain: Vec<&dyn SymbolProvider> =
+                    vec![&eager, &runtime, &platform, &dyld];
+                if let Some(dsc) = &dsc {
+                    chain.push(dsc);
+                }
+                chain.extend([
+                    &objc as &dyn SymbolProvider,
+                    &frameworks,
+                    &steam,
+                    &opengl,
+                    &openal,
+                ]);
+                chain
+            }
+            false => {
+                let mut chain: Vec<&dyn SymbolProvider> = vec![&eager, &runtime, &platform];
+                if let Some(dsc) = &dsc {
+                    chain.push(dsc);
+                }
+                chain.extend([&libc_lookup as &dyn SymbolProvider, &steam]);
+                chain
+            }
         };
         if crate::frameworks::using_builtin() {
             providers.extend(base_reexports.iter().map(|lib| lib as &dyn SymbolProvider));
@@ -487,7 +504,9 @@ impl crate::objc::Realizer for Native {
     /// Both loaders, for the reason [`HostView`] gives.
     fn is_guest_address(&self, va: u64) -> bool {
         use machish::memory::Regions;
-        self.memory.region_at(va).is_some() || crate::dyld::contains(va)
+        self.memory.region_at(va).is_some()
+            || crate::dyld::contains(va)
+            || crate::dsc::contains(va)
     }
 
     fn call(&self, f: u64, args: &[u64]) -> Result<u64, VmError> {

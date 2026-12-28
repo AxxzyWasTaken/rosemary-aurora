@@ -944,6 +944,9 @@ pub fn resolved_symbol(symbol: &str) -> Option<u64> {
 
 /// Whether `va` lies inside a dynamically loaded image.
 pub fn contains(va: u64) -> bool {
+    if crate::dsc::contains(va) {
+        return true;
+    }
     // A host address is nowhere near a guest mapping, and this is the question
     // asked most often and answered "no" almost every time.
     if va < REGION_LO.load(Ordering::Relaxed) || va >= REGION_HI.load(Ordering::Relaxed) {
@@ -1018,6 +1021,7 @@ pub fn locate(va: u64) -> Option<String> {
         }
         None
     })
+    .or_else(|| crate::dsc::locate(va))
 }
 
 /// The file and slide of the loaded image whose code holds `va`.
@@ -1051,6 +1055,14 @@ pub fn loaded() -> usize {
 
 /// Load `path` as a guest image, or return the handle it already has.
 pub fn open(path: &str) -> std::result::Result<u64, String> {
+    // When `ROSEMARY_MACOS_DSC` is active, non-bottom-floor userspace
+    // frameworks (`libobjc.A.dylib`, `CoreFoundation`, `Foundation`, `SwiftUI`,
+    // `AttributeGraph`, `RenderBox`, `CoreText`, etc.) open straight from the
+    // mapped shared cache. Bottom-floor libraries return `None` here and stay
+    // routed to Rosemary's synthetic shims below.
+    if let Some(handle) = crate::dsc::open_for_active_engine(path) {
+        return Ok(handle);
+    }
     // A library this runtime *is* has no file, so this has to come before
     // anything that looks for one. See [`synthetic`].
     if let Some(library) = synthetic::find(path) {
@@ -1243,7 +1255,7 @@ fn link<S: MachSpec + 'static>(
         .granularity(starnix::system::protection_granule());
     // Vendored libc++ ahead of the filesystem; see [`crate::cxxlib`].
     let mut source = crate::cxxlib::source(flavor);
-    let hosts = HostProviders::new();
+    let hosts = HostProviders::for_cpu_type(S::CPU_TYPE);
     // Everything already loaded, which is what dyld resolves a new image
     // against.
     let main = main_exports();
@@ -1840,7 +1852,11 @@ fn lookup_from(handle: u64, name: &str, caller: Option<Scope>) -> Option<u64> {
         RTLD_DEFAULT => global_lookup(name, &mangled),
         _ if handle == global_handle() => global_lookup(name, &mangled),
         _ => {
-            let root = Scope::of_handle(handle & !FIRST_ONLY)?;
+            let clean = handle & !FIRST_ONLY;
+            if let Some(addr) = crate::dsc::lookup_in_handle(clean, &mangled) {
+                return Some(addr);
+            }
+            let root = Scope::of_handle(clean)?;
             match handle & FIRST_ONLY != 0 {
                 true => root.first_only(&mangled, 0),
                 false => search(root, &mangled, true),
@@ -1890,6 +1906,11 @@ fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
         {
             return Some(addr);
         }
+    }
+
+    // Activated userspace DSC frameworks (when `ROSEMARY_MACOS_DSC` is active).
+    if let Some(addr) = crate::dsc::lookup_in_activated(mangled) {
+        return Some(addr);
     }
 
     // Then whatever an import of `name` binds to, by the same chain: every name

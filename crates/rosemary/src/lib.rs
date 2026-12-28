@@ -25,6 +25,7 @@ pub mod bundle;
 pub mod cache;
 pub mod cxxlib;
 pub mod dispatch;
+pub mod dsc;
 pub mod dyld;
 pub mod exec;
 pub mod fault;
