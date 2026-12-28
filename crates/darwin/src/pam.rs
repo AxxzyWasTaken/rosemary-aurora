@@ -132,6 +132,33 @@ impl Primitive {
 
 type Module = fn(&Handle, Primitive, &[String]) -> c_int;
 
+fn nologin(handle: &Handle, primitive: Primitive, _args: &[String]) -> c_int {
+    if primitive != Primitive::AcctMgmt {
+        return PAM_IGNORE;
+    }
+    let user = handle.item(PAM_USER).and_then(|s| s.to_str().ok());
+    if user == Some("root") {
+        return PAM_SUCCESS;
+    }
+    if prefix::ns::host_path("/var/run/nologin").exists()
+        || prefix::ns::host_path("/etc/nologin").exists()
+    {
+        return PAM_AUTH_ERR;
+    }
+    PAM_SUCCESS
+}
+
+fn uwtmp(_handle: &Handle, primitive: Primitive, _args: &[String]) -> c_int {
+    match primitive {
+        Primitive::OpenSession | Primitive::CloseSession => PAM_SUCCESS,
+        _ => PAM_IGNORE,
+    }
+}
+
+fn ignore(_handle: &Handle, _primitive: Primitive, _args: &[String]) -> c_int {
+    PAM_IGNORE
+}
+
 fn module(name: &str) -> Option<Module> {
     let leaf = name.rsplit('/').next().unwrap_or(name);
     let base = leaf.split(".so").next().unwrap_or(leaf);
@@ -139,9 +166,11 @@ fn module(name: &str) -> Option<Module> {
         "pam_rootok" => rootok,
         "pam_opendirectory" => opendirectory,
         "pam_group" => group,
+        "pam_nologin" => nologin,
+        "pam_uwtmp" => uwtmp,
         "pam_permit" => |_, _, _| PAM_SUCCESS,
         "pam_deny" => deny,
-        "pam_launchd" => |_, _, _| PAM_SUCCESS,
+        "pam_launchd" | "pam_env" => |_, _, _| PAM_SUCCESS,
         "pam_smartcard" | "pam_tid" | "pam_watchid" | "pam_reattach" => |_, _, _| PAM_IGNORE,
         _ => return None,
     })
@@ -208,8 +237,18 @@ fn parse(service: &str, text: &str, depth: usize) -> Result<Vec<Entry>, String> 
             "optional" => Control::Optional,
             other => return Err(format!("{at}: unknown control flag {other}")),
         };
-        let module = module(module_name)
-            .ok_or_else(|| format!("{at}: {module_name} is not a module this runtime has"))?;
+        let module = match module(module_name) {
+            Some(module) => module,
+            // Optional modules that are absent on this host (such as Kerberos,
+            // NTLM, or automount in `/etc/pam.d/login`) are ignored, matching
+            // OpenPAM's handling of optional stacks.
+            None if control == Control::Optional => ignore,
+            None => {
+                return Err(format!(
+                    "{at}: {module_name} is not a module this runtime has"
+                ));
+            }
+        };
         entries.push(Entry {
             facility,
             control,
@@ -922,6 +961,43 @@ session    required       pam_launchd.so
             crate::heap::free(list.cast());
         }
         drop(handle);
+    }
+
+    /// Apple's own `/etc/pam.d/login.term`, which `/usr/bin/login -f` uses for
+    /// terminal emulators such as Alacritty.
+    const LOGIN_TERM: &str = "# login: account session
+account    required       pam_nologin.so
+account    required       pam_opendirectory.so
+session    required       pam_uwtmp.so
+";
+
+    /// Apple's own `/etc/pam.d/login`.
+    const LOGIN: &str = "# login: auth account password session
+auth       optional       pam_krb5.so use_kcminit
+auth       optional       pam_ntlm.so try_first_pass
+auth       optional       pam_mount.so try_first_pass
+auth       required       pam_opendirectory.so try_first_pass
+account    required       pam_nologin.so
+account    required       pam_opendirectory.so
+password   required       pam_opendirectory.so
+session    required       pam_launchd.so
+session    required       pam_uwtmp.so
+session    optional       pam_mount.so
+";
+
+    #[test]
+    fn login_term_and_login_policies_succeed_for_current_user() {
+        let user = me();
+        let term = handle_for(LOGIN_TERM, &user, None);
+        assert_eq!(term.dispatch(Primitive::AcctMgmt), PAM_SUCCESS);
+        assert_eq!(term.dispatch(Primitive::OpenSession), PAM_SUCCESS);
+        assert_eq!(term.dispatch(Primitive::CloseSession), PAM_SUCCESS);
+
+        let full = handle_for(LOGIN, &user, None);
+        assert_eq!(full.dispatch(Primitive::Authenticate), PAM_SUCCESS);
+        assert_eq!(full.dispatch(Primitive::AcctMgmt), PAM_SUCCESS);
+        assert_eq!(full.dispatch(Primitive::OpenSession), PAM_SUCCESS);
+        assert_eq!(full.dispatch(Primitive::CloseSession), PAM_SUCCESS);
     }
 
     #[test]

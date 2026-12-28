@@ -1,6 +1,6 @@
 #![cfg(not(target_os = "macos"))]
 
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Mutex;
 
 /// Darwin's `MAXPATHLEN`, which holds the name and its NUL.
@@ -34,9 +34,25 @@ pub unsafe extern "C" fn wtmpxname(fname: *const c_char) -> c_int {
     1
 }
 
+/// `struct lastlogx *getlastlogxbyname(const char *user, struct lastlogx *ll)`
+///
+/// No prior login database is maintained on this host, so returning null tells
+/// callers such as `/usr/bin/login` there is no previous login record to display.
+///
+/// # Safety
+///
+/// `user` is null or a NUL-terminated string.
+pub unsafe extern "C" fn getlastlogxbyname(
+    _user: *const c_char,
+    _ll: *mut c_void,
+) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_C {
         "wtmpxname" => wtmpxname,
+        "getlastlogxbyname" => getlastlogxbyname,
     }
 }
 
@@ -67,6 +83,7 @@ mod tests {
 
             assert_eq!(wtmpxname(std::ptr::null()), 1);
             assert_eq!(current(), None);
+            assert!(getlastlogxbyname(c"root".as_ptr(), std::ptr::null_mut()).is_null());
         }
     }
 }

@@ -46,6 +46,55 @@ pub fn request(request: u64) -> Option<libc::Ioctl> {
 /// supply.
 #[cfg(not(target_os = "macos"))]
 pub unsafe extern "C" fn ioctl(fd: libc::c_int, guest_request: u64, arg: usize) -> libc::c_int {
+    #[cfg(target_os = "linux")]
+    {
+        // Darwin PTY and termios ioctls that have no direct 1:1 Linux ioctl
+        // number or whose payload differs in layout.
+        match guest_request {
+            // TIOCPTYUNLK = _IO('t', 82)
+            0x2000_7452 => return unsafe { libc::unlockpt(fd) },
+            // TIOCPTYGNAME = _IOC(IOC_OUT, 't', 83, 128)
+            0x4080_7453 => {
+                if arg == 0 {
+                    crate::errno::set(libc::EFAULT);
+                    return -1;
+                }
+                let rc = unsafe { libc::ptsname_r(fd, arg as *mut libc::c_char, 128) };
+                if rc != 0 {
+                    crate::errno::set(rc);
+                    return -1;
+                }
+                return 0;
+            }
+            // TIOCPTYGRANT = _IO('t', 84)
+            0x2000_7454 => return unsafe { libc::grantpt(fd) },
+            // TIOCGETA = _IOR('t', 19, struct termios)
+            0x4048_7413 => {
+                return unsafe {
+                    crate::termios::tcgetattr(fd, arg as *mut crate::termios::Termios)
+                };
+            }
+            // TIOCSETA = _IOW('t', 20, struct termios)
+            0x8048_7414 => {
+                return unsafe {
+                    crate::termios::tcsetattr(fd, 0, arg as *const crate::termios::Termios)
+                };
+            }
+            // TIOCSETAW = _IOW('t', 21, struct termios)
+            0x8048_7415 => {
+                return unsafe {
+                    crate::termios::tcsetattr(fd, 1, arg as *const crate::termios::Termios)
+                };
+            }
+            // TIOCSETAF = _IOW('t', 22, struct termios)
+            0x8048_7416 => {
+                return unsafe {
+                    crate::termios::tcsetattr(fd, 2, arg as *const crate::termios::Termios)
+                };
+            }
+            _ => {}
+        }
+    }
     let Some(request) = request(guest_request) else {
         crate::errno::set(libc::EINVAL);
         return -1;
@@ -80,6 +129,45 @@ mod tests {
         assert_eq!(request(0x4004_7477), Some(libc::TIOCGPGRP));
         assert_eq!(request(0x8004_7476), Some(libc::TIOCSPGRP));
         assert_eq!(request(0x4008_7468), Some(libc::TIOCGWINSZ));
+        assert_eq!(request(0x2000_7461), Some(libc::TIOCSCTTY));
         assert_eq!(request(0xdead_beef), None);
+    }
+
+    #[test]
+    fn darwin_pty_and_termios_ioctls_work_on_ptmx() {
+        // SAFETY: self-contained PTY fd opened and closed within this test.
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0, "posix_openpt failed");
+            assert_eq!(ioctl(master, 0x2000_7454, 0), 0, "TIOCPTYGRANT");
+            assert_eq!(ioctl(master, 0x2000_7452, 0), 0, "TIOCPTYUNLK");
+
+            let mut name = [0 as libc::c_char; 128];
+            assert_eq!(
+                ioctl(master, 0x4080_7453, name.as_mut_ptr() as usize),
+                0,
+                "TIOCPTYGNAME"
+            );
+            let path = std::ffi::CStr::from_ptr(name.as_ptr());
+            assert!(path.to_bytes().starts_with(b"/dev/pts/"), "{path:?}");
+
+            let slave = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            assert!(slave >= 0, "open slave failed");
+
+            let mut term: crate::termios::Termios = std::mem::zeroed();
+            assert_eq!(
+                ioctl(slave, 0x4048_7413, (&raw mut term) as usize),
+                0,
+                "TIOCGETA"
+            );
+            assert_eq!(
+                ioctl(slave, 0x8048_7414, (&raw const term) as usize),
+                0,
+                "TIOCSETA"
+            );
+
+            libc::close(slave);
+            libc::close(master);
+        }
     }
 }

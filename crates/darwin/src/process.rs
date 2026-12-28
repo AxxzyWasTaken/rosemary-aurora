@@ -4,7 +4,16 @@
 //! The server holds the table; this module turns its answers into Darwin's
 //! structures - `kinfo_proc`, `KERN_PROCARGS2` - and answers about this
 //! process locally, so a process with no server still sees itself.
-use std::sync::OnceLock;
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::sync::{Mutex, OnceLock};
+
+/// Darwin's `MAXLOGNAME` (255 bytes including NUL on modern macOS).
+const MAXLOGNAME: usize = 255;
+
+/// Process-local login name set by `setlogin(2)` (used by `/usr/bin/login`).
+static LOGIN_NAME: Mutex<Option<CString>> = Mutex::new(None);
+/// Static buffer backing `getlogin()`'s returned pointer.
+static GETLOGIN_BUF: Mutex<[u8; MAXLOGNAME]> = Mutex::new([0u8; MAXLOGNAME]);
 
 use server::protocol::{Checkin, Process, State, Thread, Usage};
 
@@ -245,7 +254,7 @@ pub fn name_thread(name: &str) {
 /// The host's, and then the child checks in as itself straight away - before
 /// `fork` returns to it - so it is listed even if it never asks the server
 /// anything, which a daemonising child usually does not.
-unsafe extern "C" fn fork() -> libc::pid_t {
+pub(crate) unsafe extern "C" fn fork() -> libc::pid_t {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
     let threads = starnix::process::threads(starnix::process::me()).map_or(0, |t| t.len());
     // SAFETY: the host's `fork`; the server's lock is held across it by the
@@ -567,14 +576,103 @@ pub fn select(selector: i32, argument: Option<i32>) -> Option<Vec<u8>> {
     })
 }
 
+fn resolved_login_name() -> Option<CString> {
+    if let Some(name) = LOGIN_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(name);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(me) = crate::accounts::me()
+        && let Ok(name) = CString::new(me)
+    {
+        return Some(name);
+    }
+    unsafe extern "C" {
+        #[link_name = "getlogin_r"]
+        fn host_getlogin_r(buf: *mut c_char, bufsize: usize) -> c_int;
+    }
+    let mut buf = [0 as c_char; MAXLOGNAME];
+    // SAFETY: `buf` is writable for `buf.len()` bytes.
+    if unsafe { host_getlogin_r(buf.as_mut_ptr(), buf.len()) } == 0 {
+        // SAFETY: `getlogin_r` NUL-terminated `buf` on success.
+        return Some(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_owned());
+    }
+    None
+}
+
+/// `int setlogin(const char *name)`
+///
+/// Sets the session login name read back by `getlogin`/`getlogin_r`. Required
+/// by Apple's `/usr/bin/login`, which exits if `setlogin` fails.
+///
+/// # Safety
+///
+/// `name` is null or a NUL-terminated string.
+pub unsafe extern "C" fn setlogin(name: *const c_char) -> c_int {
+    if name.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    // SAFETY: caller guarantees `name` is NUL-terminated.
+    let cstr = unsafe { CStr::from_ptr(name) };
+    let bytes = cstr.to_bytes();
+    if bytes.is_empty() || bytes.len() >= MAXLOGNAME {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    *LOGIN_NAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(cstr.to_owned());
+    0
+}
+
+/// `char *getlogin(void)`
+pub extern "C" fn getlogin() -> *mut c_char {
+    let Some(name) = resolved_login_name() else {
+        crate::errno::set(libc::ENOENT);
+        return std::ptr::null_mut();
+    };
+    let bytes = name.as_bytes_with_nul();
+    if bytes.len() > MAXLOGNAME {
+        crate::errno::set(libc::ERANGE);
+        return std::ptr::null_mut();
+    }
+    let mut slot = GETLOGIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+    slot[..bytes.len()].copy_from_slice(bytes);
+    // Point into a leaked static copy if needed? Wait: `GETLOGIN_BUF` is a
+    // static `Mutex<[u8; MAXLOGNAME]>`; its interior buffer never moves.
+    slot.as_mut_ptr().cast()
+}
+
+/// `int getlogin_r(char *name, size_t namesize)`
+///
+/// # Safety
+///
+/// `name` is writable for `namesize` bytes.
+pub unsafe extern "C" fn getlogin_r(name: *mut c_char, namesize: usize) -> c_int {
+    if name.is_null() {
+        return libc::EFAULT;
+    }
+    let Some(resolved) = resolved_login_name() else {
+        return libc::ENOENT;
+    };
+    let bytes = resolved.as_bytes_with_nul();
+    if bytes.len() > namesize {
+        return libc::ERANGE;
+    }
+    // SAFETY: caller guarantees `name` is writable for `namesize` >= `bytes.len()`.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().cast(), name, bytes.len()) };
+    0
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_C {
         "fork" => fork,
+        "getlogin" => getlogin,
+        "getlogin_r" => getlogin_r,
     }
     functions in crate::library::SYSTEM_KERNEL {
         "getpid" => getpid,
         "getppid" => getppid,
         "reboot" => reboot,
+        "setlogin" => setlogin,
     }
 }
 
@@ -584,6 +682,28 @@ mod tests {
 
     fn word(bytes: &[u8], at: usize) -> i32 {
         i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn setlogin_and_getlogin_round_trip() {
+        // SAFETY: NUL-terminated strings and owned buffers.
+        unsafe {
+            assert_eq!(setlogin(std::ptr::null()), -1);
+            assert_eq!(crate::errno::get(), libc::EFAULT);
+            assert_eq!(setlogin(c"".as_ptr()), -1);
+            assert_eq!(crate::errno::get(), libc::EINVAL);
+
+            assert_eq!(setlogin(c"alice".as_ptr()), 0);
+            let got = getlogin();
+            assert!(!got.is_null());
+            assert_eq!(CStr::from_ptr(got), c"alice");
+
+            let mut buf = [0 as c_char; 32];
+            assert_eq!(getlogin_r(buf.as_mut_ptr(), buf.len()), 0);
+            assert_eq!(CStr::from_ptr(buf.as_ptr()), c"alice");
+            assert_eq!(getlogin_r(buf.as_mut_ptr(), 3), libc::ERANGE);
+        }
+        *LOGIN_NAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[test]

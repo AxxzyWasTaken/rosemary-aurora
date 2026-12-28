@@ -1,10 +1,10 @@
 #![cfg(not(target_os = "macos"))]
 
-use std::ffi::c_int;
+use std::ffi::{c_char, c_int, c_void};
 
 /// Darwin's `termios`, whose speeds follow the control-character array.
 #[repr(C)]
-struct Termios {
+pub(crate) struct Termios {
     pub c_iflag: u64,
     pub c_oflag: u64,
     pub c_cflag: u64,
@@ -43,6 +43,7 @@ const IFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x400, libc::IXOFF),
     (0x800, libc::IXANY),
     (0x2000, libc::IMAXBEL),
+    (0x4000, libc::IUTF8),
 ];
 #[cfg(target_os = "linux")]
 const OFLAGS: &[(u64, libc::tcflag_t)] = &[(0x1, libc::OPOST), (0x2, libc::ONLCR)];
@@ -137,7 +138,7 @@ const CC: &[(usize, usize)] = &[
 ];
 
 #[cfg(target_os = "linux")]
-unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
+pub(crate) unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     let mut host = std::mem::MaybeUninit::<libc::termios>::uninit();
     let status = unsafe { libc::tcgetattr(fd, host.as_mut_ptr()) };
     if status != 0 {
@@ -170,7 +171,11 @@ unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
 }
 
 #[cfg(target_os = "linux")]
-unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, input: *const Termios) -> c_int {
+pub(crate) unsafe extern "C" fn tcsetattr(
+    fd: c_int,
+    action: c_int,
+    input: *const Termios,
+) -> c_int {
     let input = unsafe { &*input };
     let mut host = unsafe { std::mem::MaybeUninit::<libc::termios>::zeroed().assume_init() };
     host.c_iflag = map_to_host(input.c_iflag, IFLAGS);
@@ -234,7 +239,7 @@ const TCSASOFT: c_int = 0x10;
 const _: () = assert!(size_of::<Termios>() != size_of::<libc::termios>());
 
 #[cfg(not(target_os = "linux"))]
-unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
+pub(crate) unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     let mut host = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: a live local, which the call fills in when it answers zero.
     let status = unsafe { libc::tcgetattr(fd, host.as_mut_ptr()) };
@@ -260,7 +265,11 @@ unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
 }
 
 #[cfg(not(target_os = "linux"))]
-unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, input: *const Termios) -> c_int {
+pub(crate) unsafe extern "C" fn tcsetattr(
+    fd: c_int,
+    action: c_int,
+    input: *const Termios,
+) -> c_int {
     // SAFETY: the caller's Darwin `struct termios`.
     let input = unsafe { &*input };
     // SAFETY: an all-zero `struct termios` is a valid one to fill in.
@@ -493,10 +502,192 @@ unsafe extern "C" fn openpty(
     0
 }
 
+/// `int login_tty(int fd)`: make `fd` a new session's controlling terminal on
+/// stdin/stdout/stderr and close `fd` if it is > 2.
+unsafe extern "C" fn login_tty(fd: c_int) -> c_int {
+    // SAFETY: standard POSIX session/TTY setup on a caller-owned descriptor.
+    unsafe {
+        if libc::setsid() == -1 {
+            return -1;
+        }
+        if libc::ioctl(fd, libc::TIOCSCTTY, 0 as c_int) == -1 {
+            return -1;
+        }
+        for target in 0..=2 {
+            if libc::dup2(fd, target) == -1 {
+                return -1;
+            }
+        }
+        if fd > 2 {
+            libc::close(fd);
+        }
+    }
+    0
+}
+
+/// `pid_t forkpty(int *amaster, char *name, const struct termios *termp, const struct winsize *winp)`
+///
+/// Opens a PTY pair with Darwin termios translation, forks through Rosemary's
+/// `process::fork`, and attaches the child to the slave via `login_tty`.
+unsafe extern "C" fn forkpty(
+    amaster: *mut c_int,
+    name: *mut c_char,
+    termp: *const Termios,
+    winp: *const libc::winsize,
+) -> libc::pid_t {
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: local master/slave slots and caller's optional buffers.
+    if unsafe { openpty(&mut master, &mut slave, name, termp, winp) } == -1 {
+        return -1;
+    }
+    // SAFETY: forks via Rosemary's process tracking.
+    let pid = unsafe { crate::process::fork() };
+    match pid {
+        -1 => {
+            let error = crate::errno::get();
+            unsafe {
+                libc::close(master);
+                libc::close(slave);
+            }
+            crate::errno::set(error);
+            -1
+        }
+        0 => {
+            unsafe {
+                libc::close(master);
+                if login_tty(slave) == -1 {
+                    libc::_exit(1);
+                }
+            }
+            0
+        }
+        child => {
+            unsafe {
+                libc::close(slave);
+                if !amaster.is_null() {
+                    amaster.write(master);
+                }
+            }
+            child
+        }
+    }
+}
+
+/// `int posix_openpt(int oflag)`: translates Darwin `O_*` flags (where
+/// `O_NOCTTY` is `0x20000` and `O_CLOEXEC` is `0x1000000`) to host flags.
+extern "C" fn posix_openpt(oflag: c_int) -> c_int {
+    let host_flags = match crate::fcntl::flags_to_host(oflag) {
+        Ok(flags) => flags,
+        Err(errno) => {
+            crate::errno::set(errno);
+            return -1;
+        }
+    };
+    // SAFETY: translated host flags.
+    unsafe { libc::posix_openpt(host_flags) }
+}
+
+/// `int grantpt(int fd)`
+extern "C" fn grantpt(fd: c_int) -> c_int {
+    // SAFETY: caller's PTY master descriptor.
+    unsafe { libc::grantpt(fd) }
+}
+
+/// `int unlockpt(int fd)`
+extern "C" fn unlockpt(fd: c_int) -> c_int {
+    // SAFETY: caller's PTY master descriptor.
+    unsafe { libc::unlockpt(fd) }
+}
+
+/// `char *ptsname(int fd)`
+extern "C" fn ptsname(fd: c_int) -> *mut c_char {
+    // SAFETY: caller's PTY master descriptor.
+    unsafe { libc::ptsname(fd) }
+}
+
+/// `int ptsname_r(int fd, char *buf, size_t buflen)`
+unsafe extern "C" fn ptsname_r(fd: c_int, buf: *mut c_char, buflen: usize) -> c_int {
+    // SAFETY: caller's PTY master descriptor and buffer.
+    unsafe { libc::ptsname_r(fd, buf, buflen) }
+}
+
+/// `struct ttyent *getttynam(const char *name)`
+///
+/// Returns null because no BSD `/etc/ttys` terminal database is present;
+/// `/usr/bin/login` checks for null and preserves the caller's `TERM`.
+unsafe extern "C" fn getttynam(_name: *const c_char) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+/// On Linux, whether `fd` is a pseudo-terminal master (`ptmx`).
+///
+/// Checked only on the slow error path (`read`/`readv` returning `EIO`).
+#[cfg(target_os = "linux")]
+fn is_pty_master(fd: c_int) -> bool {
+    let mut ptn: c_int = 0;
+    // SAFETY: `TIOCGPTN` writes a single `int` and succeeds only on PTY masters.
+    unsafe { libc::ioctl(fd, libc::TIOCGPTN, &mut ptn) == 0 }
+}
+
+/// `ssize_t read(int fd, void *buf, size_t count)`
+///
+/// Matches Darwin's XNU `ptmx_read` semantics: when all slave PTY descriptors
+/// have closed, Linux returns `-1` with `EIO` whereas Darwin returns `0` (EOF).
+/// Terminal emulators such as Alacritty rely on Darwin's EOF behavior and treat
+/// `EIO` as an unexpected I/O error on macOS builds.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize {
+    // SAFETY: the caller's buffer.
+    let n = unsafe { libc::read(fd, buf, len) };
+    if n == -1 && crate::errno::get() == libc::EIO && is_pty_master(fd) {
+        return 0;
+    }
+    n
+}
+
+/// `ssize_t readv(int fd, const struct iovec *iov, int iovcnt)`
+///
+/// As [`read`]: translates Linux PTY master hangup `EIO` into Darwin `0` (EOF).
+#[cfg(target_os = "linux")]
+pub(crate) unsafe extern "C" fn readv(
+    fd: c_int,
+    iov: *const libc::iovec,
+    iovcnt: c_int,
+) -> isize {
+    // SAFETY: the caller's iovecs, whose layout matches on both platforms.
+    let n = unsafe { libc::readv(fd, iov, iovcnt) };
+    if n == -1 && crate::errno::get() == libc::EIO && is_pty_master(fd) {
+        return 0;
+    }
+    n
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize {
+    unsafe { libc::read(fd, buf, len) }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) unsafe extern "C" fn readv(
+    fd: c_int,
+    iov: *const libc::iovec,
+    iovcnt: c_int,
+) -> isize {
+    unsafe { libc::readv(fd, iov, iovcnt) }
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_C {
         "cfmakeraw" => cfmakeraw,
         "openpty" => openpty,
+        "forkpty" => forkpty,
+        "login_tty" => login_tty,
+        "posix_openpt" => posix_openpt,
+        "grantpt" => grantpt,
+        "unlockpt" => unlockpt,
+        "ptsname" => ptsname,
+        "ptsname_r" => ptsname_r,
+        "getttynam" => getttynam,
         "tcgetattr" => tcgetattr,
         "tcsetattr" => tcsetattr,
         "cfgetispeed" => cfgetispeed,
@@ -504,6 +695,10 @@ exports::exports! {
         "cfsetispeed" => cfsetispeed,
         "cfsetospeed" => cfsetospeed,
         "cfsetspeed" => cfsetspeed,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
+        "read" => read,
+        "readv" => readv,
     }
 }
 
@@ -516,6 +711,16 @@ mod tests {
         for name in [
             "cfmakeraw",
             "openpty",
+            "forkpty",
+            "login_tty",
+            "posix_openpt",
+            "grantpt",
+            "unlockpt",
+            "ptsname",
+            "ptsname_r",
+            "getttynam",
+            "read",
+            "readv",
             "tcgetattr",
             "tcsetattr",
             "cfgetispeed",
@@ -632,5 +837,83 @@ mod tests {
             assert_eq!(cfgetospeed(&t), 9600);
         }
         assert_eq!((t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag), (1, 2, 3, 4));
+    }
+
+    #[test]
+    fn iutf8_round_trips_through_tcgetattr_and_tcsetattr() {
+        const DARWIN_IUTF8: u64 = 0x4000;
+        let (leader, follower) =
+            unsafe { host_openpty(std::ptr::null_mut()) }.expect("no pty to test with");
+        let mut term: Termios = unsafe { std::mem::zeroed() };
+        // SAFETY: owned PTY descriptors and `Termios` struct.
+        unsafe {
+            assert_eq!(tcgetattr(leader, &mut term), 0);
+            term.c_iflag |= DARWIN_IUTF8;
+            assert_eq!(tcsetattr(leader, 0, &term), 0);
+            let mut back: Termios = std::mem::zeroed();
+            assert_eq!(tcgetattr(leader, &mut back), 0);
+            assert_ne!(back.c_iflag & DARWIN_IUTF8, 0, "IUTF8 must round-trip");
+            libc::close(leader);
+            libc::close(follower);
+        }
+    }
+
+    #[test]
+    fn posix_openpt_translates_darwin_flags_and_opens_slave() {
+        // Darwin O_RDWR (0x2) | O_NOCTTY (0x20000) | O_CLOEXEC (0x1000000)
+        let master = posix_openpt(0x0002 | 0x0002_0000 | 0x0100_0000);
+        assert!(master >= 0, "posix_openpt failed");
+        assert_eq!(grantpt(master), 0);
+        assert_eq!(unlockpt(master), 0);
+        let mut buf = [0 as c_char; 128];
+        // SAFETY: owned buffer and PTY master descriptor.
+        unsafe {
+            assert_eq!(ptsname_r(master, buf.as_mut_ptr(), buf.len()), 0);
+            let path = std::ffi::CStr::from_ptr(buf.as_ptr());
+            assert!(path.to_bytes().starts_with(b"/dev/"), "{path:?}");
+            let fd_flags = libc::fcntl(master, libc::F_GETFD);
+            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "O_CLOEXEC must be honored");
+            libc::close(master);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pty_master_read_returns_eof_instead_of_eio_when_slave_closes() {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: owned descriptors and buffers.
+        unsafe {
+            assert_eq!(
+                openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null()
+                ),
+                0
+            );
+            // Write bytes from slave, close slave, read bytes then verify EOF (0) instead of EIO.
+            assert_eq!(libc::write(slave, c"hi".as_ptr().cast(), 2), 2);
+            libc::close(slave);
+
+            let mut buf = [0u8; 16];
+            let first = read(master, buf.as_mut_ptr().cast(), buf.len());
+            assert_eq!(first, 2);
+            assert_eq!(&buf[..2], b"hi");
+
+            // Next read on Linux kernel returns -1 / EIO; Darwin shim must return 0 (EOF).
+            let eof = read(master, buf.as_mut_ptr().cast(), buf.len());
+            assert_eq!(eof, 0, "PTY master hangup must report Darwin EOF (0)");
+
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let eof_v = readv(master, &mut iov, 1);
+            assert_eq!(eof_v, 0, "PTY master readv hangup must report Darwin EOF (0)");
+
+            libc::close(master);
+        }
     }
 }

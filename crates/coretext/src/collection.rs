@@ -149,9 +149,18 @@ pub unsafe extern "C" fn CTFontCreateForString(
         return unsafe { corefoundation::api::CFRetain(current) };
     };
     let family = get_string(current, "CTFontFamilyNameAttribute");
-    // The current family's other faces first, then any face at all.
+    let current_traits = unsafe { crate::CTFontGetSymbolicTraits(current) };
+    let want_bold = current_traits & 0x2 != 0;
+    let want_italic = current_traits & 0x1 != 0;
+    // The current family's other faces first, then trait-matched faces, then any face at all.
     let mut faces = fonts::all_faces();
-    faces.sort_by_key(|face| Some(&face.family) != family.as_ref());
+    faces.sort_by_key(|face| {
+        (
+            Some(&face.family) != family.as_ref(),
+            face.italic != want_italic,
+            (face.weight >= 600) != want_bold,
+        )
+    });
     let Some(found) = faces.into_iter().find(|face| {
         fonts::load(&face.path, face.index)
             .is_some_and(|loaded| loaded.face().glyph_index(missing).is_some())

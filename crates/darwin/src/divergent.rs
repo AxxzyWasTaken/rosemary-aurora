@@ -164,6 +164,15 @@ pub const NAMES: &[(&str, &str)] = &[
     ("tcgetattr", TERMIOS),
     ("tcsetattr", TERMIOS),
     ("openpty", TERMIOS),
+    ("forkpty", TERMIOS),
+    ("posix_openpt", "O_NOCTTY and O_CLOEXEC bits differ on Darwin"),
+    // On Linux a PTY master returns EIO when the slave closes; Darwin's
+    // `ptmx_read` returns 0 (EOF). See `crate::termios`.
+    ("read", "PTY master EOF reports 0 on Darwin instead of Linux EIO"),
+    ("readv", "PTY master EOF reports 0 on Darwin instead of Linux EIO"),
+    // `setlogin` sets the process login name read back by `getlogin`/`getlogin_r`.
+    ("getlogin", "must reflect setlogin() and prefix accounts"),
+    ("getlogin_r", "must reflect setlogin() and prefix accounts"),
     // The socket API, every layer of which disagrees; `crate::net` answers all of
     // these, and the entries are what stop the host's own being bound instead.
     // `listen`, `shutdown` and the `inet_addr` family are absent on purpose: they
