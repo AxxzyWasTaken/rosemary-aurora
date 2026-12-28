@@ -8,18 +8,29 @@ use llvm_bitcode::bitcode::{BitcodeElement, Block as BitcodeBlock, Payload, Reco
 
 use super::ir::{
     AtomicOrdering, AtomicRmwOp, BasicBlock, BinOp, BlockId, Callee, CastOp, Constant, FCmpPred,
-    FuncId, GlobalId, GlobalVar, ICmpPred, Inst, InstKind, LlvmType, Operand, Param, PsbFunction,
-    PsbFunctionConstant, PsbModule, Terminator, TypeId, UnOp, ValueId,
+    FuncId, GlobalId, GlobalVar, ICmpPred, Inst, InstKind, LlvmType, Operand, Param, ParamAttrs,
+    PsbFunction, PsbFunctionConstant, PsbModule, Terminator, TypeId, UnOp, ValueId,
 };
 use crate::{Diagnostic, Phase, TranslateError};
 
 // Block IDs (`LLVMBitCodes.h`)
 const MODULE_BLOCK_ID: u32 = 8;
+const PARAMATTR_BLOCK_ID: u32 = 9;
+const PARAMATTR_GROUP_BLOCK_ID: u32 = 10;
 const CONSTANTS_BLOCK_ID: u32 = 11;
 const FUNCTION_BLOCK_ID: u32 = 12;
 const VALUE_SYMTAB_BLOCK_ID: u32 = 14;
 const TYPE_BLOCK_ID_NEW: u32 = 17;
 const STRTAB_BLOCK_ID: u32 = 23;
+
+// Paramattr record codes & attribute kind IDs (`LLVMBitCodes.h`)
+const PARAMATTR_CODE_ENTRY_OLD: u64 = 1;
+const PARAMATTR_CODE_ENTRY: u64 = 2;
+const PARAMATTR_GRP_CODE_ENTRY: u64 = 3;
+const ATTR_KIND_ALIGNMENT: u64 = 1;
+const ATTR_KIND_NO_ALIAS: u64 = 9;
+const ATTR_KIND_READ_NONE: u64 = 20;
+const ATTR_KIND_READ_ONLY: u64 = 21;
 
 // Module record codes
 const MODULE_CODE_VERSION: u64 = 1;
@@ -211,6 +222,7 @@ fn decode_parsed_bitcode(bitcode: &Bitcode) -> Result<PsbModule, TranslateError>
     let mut types = decode_type_table(type_block)?;
 
     let symtab_names = decode_module_symtab(module_block, strtab.as_deref());
+    let param_attr_lists = decode_param_attrs(module_block);
 
     let mut module = PsbModule {
         triple,
@@ -308,6 +320,10 @@ fn decode_parsed_bitcode(bitcode: &Bitcode) -> Result<PsbModule, TranslateError>
                     as usize;
                 let fn_ty = TypeId(fn_ty_idx as u32);
                 let is_proto = fields.get(strtab_prefix + 2).copied().unwrap_or(0) != 0;
+                let param_attr_idx = fields.get(strtab_prefix + 4).copied().unwrap_or(0) as usize;
+                let fn_param_attrs = param_attr_idx
+                    .checked_sub(1)
+                    .and_then(|i| param_attr_lists.get(i));
                 let addrspace = fields.get(strtab_prefix + 11).copied().unwrap_or(0) as u32;
                 let ptr_ty = module.get_or_intern_type(LlvmType::Pointer { addrspace });
 
@@ -326,9 +342,13 @@ fn decode_parsed_bitcode(bitcode: &Bitcode) -> Result<PsbModule, TranslateError>
                 for (pi, &pty) in param_tys.iter().enumerate() {
                     let vid = ValueId(pi as u32);
                     values.push(pty);
+                    let attrs = fn_param_attrs
+                        .and_then(|m| m.get(&(pi as u32)).copied())
+                        .unwrap_or_default();
                     params.push(Param {
                         value: vid,
                         ty: pty,
+                        attrs,
                     });
                 }
 
@@ -404,7 +424,14 @@ fn decode_parsed_bitcode(bitcode: &Bitcode) -> Result<PsbModule, TranslateError>
     }
 
     for (fid, fblock) in defined_func_ids.into_iter().zip(func_blocks) {
-        decode_function_body(&mut module, fid, fblock, &mod_values, relative)?;
+        decode_function_body(
+            &mut module,
+            fid,
+            fblock,
+            &mod_values,
+            &param_attr_lists,
+            relative,
+        )?;
     }
 
     Ok(module)
@@ -1105,6 +1132,7 @@ fn decode_function_body(
     fid: FuncId,
     body: &BitcodeBlock,
     mod_values: &[ValueSlot],
+    param_attr_lists: &[HashMap<u32, ParamAttrs>],
     relative: bool,
 ) -> Result<(), TranslateError> {
     let mut values = mod_values.to_vec();
@@ -1528,13 +1556,16 @@ fn decode_function_body(
                 });
             }
             FUNC_CODE_INST_PHI => {
-                if fields.is_empty() || !(fields.len() - 1).is_multiple_of(2) {
+                if fields.is_empty() {
                     return Err(err("malformed INST_PHI record"));
                 }
                 let ty = TypeId(fields[0] as u32);
+                // LLVM appends an optional trailing fast-math flags word on FP
+                // `phi` instructions (making `fields.len() - 1` odd).
+                let pair_end = 1 + ((fields.len() - 1) & !1);
                 let next_id = dec.values.len() as i64;
-                let mut pairs = Vec::with_capacity((fields.len() - 1) / 2);
-                for chunk in fields[1..].as_chunks::<2>().0 {
+                let mut pairs = Vec::with_capacity((pair_end - 1) / 2);
+                for chunk in fields[1..pair_end].as_chunks::<2>().0 {
                     let delta = decode_sign_rotated(chunk[0]);
                     let target_id = if dec.relative {
                         usize::try_from(next_id - delta)
@@ -1640,7 +1671,18 @@ fn decode_function_body(
                 if fields.len() < 3 {
                     return Err(err("INST_CALL requires at least 3 fields"));
                 }
-                let _param_attr = fields[0];
+                let param_attr_idx = fields[0] as usize;
+                let call_param_attrs = param_attr_idx
+                    .checked_sub(1)
+                    .and_then(|i| param_attr_lists.get(i));
+                let arg_aligns = [
+                    call_param_attrs
+                        .and_then(|m| m.get(&0))
+                        .map_or(0, |a| a.align),
+                    call_param_attrs
+                        .and_then(|m| m.get(&1))
+                        .map_or(0, |a| a.align),
+                ];
                 let cc_flags = fields[1];
                 let is_tail = (cc_flags & 1) != 0 || ((cc_flags >> 14) & 1) != 0;
                 let has_explicit_type = ((cc_flags >> 15) & 1) != 0;
@@ -1711,6 +1753,7 @@ fn decode_function_body(
                         fn_ty,
                         ret_ty,
                         args,
+                        arg_aligns,
                         is_tail,
                     },
                 });
@@ -2115,6 +2158,142 @@ fn record_fields(rec: &Record) -> Vec<u64> {
 fn record_to_string(rec: &Record) -> String {
     let bytes: Vec<u8> = record_fields(rec).into_iter().map(|v| v as u8).collect();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn decode_param_attrs(module_block: &BitcodeBlock) -> Vec<HashMap<u32, ParamAttrs>> {
+    let mut groups: HashMap<u64, (u64, ParamAttrs)> = HashMap::new();
+    for block in module_block
+        .elements
+        .iter()
+        .filter_map(BitcodeElement::as_block)
+        .filter(|b| b.id == PARAMATTR_GROUP_BLOCK_ID)
+    {
+        for rec in block.elements.iter().filter_map(BitcodeElement::as_record) {
+            if rec.id != PARAMATTR_GRP_CODE_ENTRY {
+                continue;
+            }
+            let fields = record_fields(rec);
+            if fields.len() < 2 {
+                continue;
+            }
+            let grpid = fields[0];
+            let slot_idx = fields[1];
+            let mut attrs = ParamAttrs::default();
+            let mut i = 2usize;
+            while i < fields.len() {
+                match fields[i] {
+                    0 => {
+                        // Enum attribute: [0, kind]
+                        if i + 1 >= fields.len() {
+                            break;
+                        }
+                        match fields[i + 1] {
+                            ATTR_KIND_NO_ALIAS => attrs.noalias = true,
+                            ATTR_KIND_READ_ONLY | ATTR_KIND_READ_NONE => attrs.readonly = true,
+                            _ => {}
+                        }
+                        i += 2;
+                    }
+                    1 => {
+                        // Integer attribute: [1, kind, value]
+                        if i + 2 >= fields.len() {
+                            break;
+                        }
+                        if fields[i + 1] == ATTR_KIND_ALIGNMENT {
+                            let val = fields[i + 2];
+                            if val > 0 && val <= (1u64 << 29) {
+                                attrs.align = attrs.align.max(val as u32);
+                            }
+                        }
+                        i += 3;
+                    }
+                    3 => {
+                        // String attribute: [3, chars..., 0]
+                        i += 1;
+                        while i < fields.len() && fields[i] != 0 {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    4 => {
+                        // String + value attribute: [4, chars..., 0, chars..., 0]
+                        i += 1;
+                        while i < fields.len() && fields[i] != 0 {
+                            i += 1;
+                        }
+                        i += 1;
+                        while i < fields.len() && fields[i] != 0 {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    5 => {
+                        // Type attribute without explicit type: [5, kind]
+                        i += 2;
+                    }
+                    6 => {
+                        // Type attribute with explicit type: [6, kind, type_id]
+                        i += 3;
+                    }
+                    7 => {
+                        // ConstantRange attribute: [7, kind, bitwidth, lo_words..., hi_words...]
+                        if i + 2 >= fields.len() {
+                            break;
+                        }
+                        let bw = (fields[i + 2] as usize).max(1);
+                        let nwords = bw.div_ceil(64);
+                        i += 3 + 2 * nwords;
+                    }
+                    8 => {
+                        // ConstantRangeList attribute: [8, kind, num_ranges, bitwidth, ...]
+                        if i + 3 >= fields.len() {
+                            break;
+                        }
+                        let nr = fields[i + 2] as usize;
+                        let bw = (fields[i + 3] as usize).max(1);
+                        let nwords = bw.div_ceil(64);
+                        i += 4 + nr.saturating_mul(2 * nwords);
+                    }
+                    _ => break,
+                }
+            }
+            groups.insert(grpid, (slot_idx, attrs));
+        }
+    }
+
+    let mut lists: Vec<HashMap<u32, ParamAttrs>> = Vec::new();
+    for block in module_block
+        .elements
+        .iter()
+        .filter_map(BitcodeElement::as_block)
+        .filter(|b| b.id == PARAMATTR_BLOCK_ID)
+    {
+        for rec in block.elements.iter().filter_map(BitcodeElement::as_record) {
+            match rec.id {
+                PARAMATTR_CODE_ENTRY => {
+                    let fields = record_fields(rec);
+                    let mut per_param: HashMap<u32, ParamAttrs> = HashMap::new();
+                    for grpid in fields {
+                        if let Some(&(slot_idx, attrs)) = groups.get(&grpid)
+                            && slot_idx >= 1
+                            && slot_idx != 0xffff_ffff
+                        {
+                            let entry = per_param.entry((slot_idx - 1) as u32).or_default();
+                            entry.noalias |= attrs.noalias;
+                            entry.readonly |= attrs.readonly;
+                            entry.align = entry.align.max(attrs.align);
+                        }
+                    }
+                    lists.push(per_param);
+                }
+                PARAMATTR_CODE_ENTRY_OLD => {
+                    lists.push(HashMap::new());
+                }
+                _ => {}
+            }
+        }
+    }
+    lists
 }
 
 fn decode_module_symtab(

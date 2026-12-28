@@ -3,6 +3,7 @@
 
 pub(in crate::llvm_psb) mod memory;
 mod ops;
+mod readonly;
 mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -17,7 +18,7 @@ use rspirv::spirv::{
 use super::cache as psb_cache;
 use super::decode::decode_bitcode;
 use super::ir::{
-    BlockId, Callee, Constant, FuncId, GlobalId, InstKind, LlvmType, Operand, PsbFunction,
+    BinOp, BlockId, Callee, Constant, FuncId, GlobalId, InstKind, LlvmType, Operand, PsbFunction,
     PsbModule, Terminator, TypeId, ValueId,
 };
 use super::merge_calls::{MergeConfig, extract_kernel_module, merge_call_sites};
@@ -27,6 +28,7 @@ use super::provenance::{
 };
 use super::specialize::{specialize_psb_module, validate_psb_constants};
 use super::structurize::{StructuredMerge, structurize_function};
+use readonly::ReadOnlyPlan;
 use scratch::{ContextScratchInfo, PartitionLayout, ScratchPlan};
 use crate::sha256;
 use crate::{
@@ -437,6 +439,10 @@ impl SpvType {
         Self::Float(32)
     }
 
+    pub(super) fn v2u32() -> Self {
+        Self::Vector(Box::new(Self::Int(32)), 2)
+    }
+
     pub(super) fn v3u32() -> Self {
         Self::Vector(Box::new(Self::Int(32)), 3)
     }
@@ -504,6 +510,7 @@ enum PreparedTerminator {
 pub(super) struct KernelPlan {
     pub contexts: Vec<FuncContext>,
     pub scratch: ScratchPlan,
+    readonly: ReadOnlyPlan,
     /// Byte offset inside the packed read-only `ConstGlobal` table for each
     /// referenced initialized global variable.
     pub const_global_offsets: HashMap<GlobalId, u32>,
@@ -673,6 +680,7 @@ impl KernelPlan {
         //      where provable) `PrivateScratch` layout across all reachable
         //      `FuncContext`s.
         let scratch = ScratchPlan::build(module, all_provs, &order, &callees_of);
+        let readonly = ReadOnlyPlan::build(module, all_provs, root, &order);
         if std::env::var_os("ROSEMARY_DEBUG_STRUCTURIZE").is_some() {
             let n_split = scratch
                 .partitions
@@ -736,6 +744,7 @@ impl KernelPlan {
         Ok(Self {
             contexts: order,
             scratch,
+            readonly,
             const_global_offsets,
             const_words,
             total_const_bytes,
@@ -894,7 +903,7 @@ pub(super) enum ScratchPartitionVar {
 
 /// Per-function emission context.
 pub(super) struct FnEmitCtx<'a> {
-    pub _ctx: &'a FuncContext,
+    pub ctx: &'a FuncContext,
     pub func: &'a PsbFunction,
     pub prov: &'a FuncProvenance,
     pub scratch: &'a ContextScratchInfo,
@@ -925,6 +934,7 @@ pub(super) struct PsbEmitter<'a> {
     extensions: HashSet<&'static str>,
     types: HashMap<SpvType, u32>,
     ptr_types: HashMap<(StorageClass, SpvType), u32>,
+    ro_block_ptr_types: HashMap<SpvType, u32>,
     fn_types: HashMap<(SpvType, Vec<SpvType>), u32>,
     const_u32: HashMap<u32, u32>,
     const_u64: HashMap<u64, u32>,
@@ -988,6 +998,7 @@ impl<'a> PsbEmitter<'a> {
             extensions: HashSet::new(),
             types: HashMap::new(),
             ptr_types: HashMap::new(),
+            ro_block_ptr_types: HashMap::new(),
             fn_types: HashMap::new(),
             const_u32: HashMap::new(),
             const_u64: HashMap::new(),
@@ -1329,6 +1340,40 @@ impl<'a> PsbEmitter<'a> {
         let id = self.builder.type_pointer(None, storage, elem_id);
         self.ptr_types.insert(key, id);
         id
+    }
+
+    /// Intern a `PhysicalStorageBuffer` pointer to a 1-member `Block` struct
+    /// whose member 0 is decorated with `Offset 0` and `NonWritable`.
+    ///
+    /// Mesa's `spirv_to_nir` (`spirv_to_nir.c` / `vtn_variables.c`) reads
+    /// `SpvDecorationNonWritable` from the `Block` struct member via
+    /// `OpAccessChain` and propagates `ACCESS_NON_WRITEABLE` ->
+    /// `ACCESS_CAN_REORDER` -> `load_global_constant` / `load_constant_agx`.
+    pub(super) fn ro_psb_block_ptr_type_id(&mut self, elem: &SpvType) -> u32 {
+        if let Some(&id) = self.ro_block_ptr_types.get(elem) {
+            return id;
+        }
+        let elem_id = self.spv_type_id(elem);
+        let blk_ty = self.builder.type_struct([elem_id]);
+        self.builder
+            .decorate(blk_ty, Decoration::Block, std::iter::empty::<SpvOp>());
+        self.builder.member_decorate(
+            blk_ty,
+            0,
+            Decoration::Offset,
+            [SpvOp::LiteralBit32(0)],
+        );
+        self.builder.member_decorate(
+            blk_ty,
+            0,
+            Decoration::NonWritable,
+            std::iter::empty::<SpvOp>(),
+        );
+        let ptr_ty =
+            self.builder
+                .type_pointer(None, StorageClass::PhysicalStorageBuffer, blk_ty);
+        self.ro_block_ptr_types.insert(elem.clone(), ptr_ty);
+        ptr_ty
     }
 
     pub(super) fn fn_type_id(&mut self, ret: &SpvType, params: &[SpvType]) -> u32 {
@@ -1974,7 +2019,7 @@ impl<'a> PsbEmitter<'a> {
             .map_err(|e| emit_err(format!("begin_function {}: {e}", func.name)))?;
 
         let mut fn_ctx = FnEmitCtx {
-            _ctx: ctx,
+            ctx,
             func,
             prov: fp,
             scratch,
@@ -2011,6 +2056,30 @@ impl<'a> PsbEmitter<'a> {
                     fn_ctx.values.insert(res, id);
                 }
             }
+        }
+
+        // Count SSA uses across the function so same-block single-use
+        // `contract` `FMul` + `FAdd` pairs can fuse directly into
+        // `GLSL.std.450 Fma` without leaving a dead `OpFMul`.
+        let mut use_counts = vec![0u32; func.values.len()];
+        for &bid in &cfg.order {
+            let bb = &func.blocks[bid.0 as usize];
+            for inst in &bb.insts {
+                inst.kind.visit_operands(|op| {
+                    if let Operand::Value(v) = op
+                        && let Some(cnt) = use_counts.get_mut(v.0 as usize)
+                    {
+                        *cnt = cnt.saturating_add(1);
+                    }
+                });
+            }
+            bb.term.visit_operands(|op| {
+                if let Operand::Value(v) = op
+                    && let Some(cnt) = use_counts.get_mut(v.0 as usize)
+                {
+                    *cnt = cnt.saturating_add(1);
+                }
+            });
         }
 
         // Emit blocks in valid reverse post-order.
@@ -2070,10 +2139,79 @@ impl<'a> PsbEmitter<'a> {
                 }
             }
 
+            // Detect same-block single-use `AllowContract` (`1 << 5`)
+            // `FAdd(FMul(a, b), c)` / `FAdd(c, FMul(a, b))` pairs to emit
+            // `GLSL.std.450 Fma(a, b, c)` directly.
+            const FMF_CONTRACT: u32 = 1 << 5;
+            let mut block_contract_fmul: HashMap<ValueId, (Operand, Operand)> = HashMap::new();
+            let mut skip_fmul: HashSet<ValueId> = HashSet::new();
+            let mut fused_fma: HashMap<ValueId, (TypeId, Operand, Operand, Operand)> =
+                HashMap::new();
+            for inst in &bb.insts {
+                let Some(res) = inst.result else { continue };
+                match &inst.kind {
+                    InstKind::BinOp {
+                        op: BinOp::FMul,
+                        lhs,
+                        rhs,
+                        flags,
+                        ..
+                    } if (*flags & FMF_CONTRACT) != 0
+                        && use_counts.get(res.0 as usize).copied().unwrap_or(0) == 1 =>
+                    {
+                        block_contract_fmul.insert(res, (lhs.clone(), rhs.clone()));
+                    }
+                    InstKind::BinOp {
+                        op: BinOp::FAdd,
+                        ty,
+                        lhs,
+                        rhs,
+                        flags,
+                    } if (*flags & FMF_CONTRACT) != 0 => {
+                        if let Operand::Value(lv) = lhs
+                            && let Some((a, b)) = block_contract_fmul.remove(lv)
+                        {
+                            skip_fmul.insert(*lv);
+                            fused_fma.insert(res, (*ty, a, b, rhs.clone()));
+                        } else if let Operand::Value(rv) = rhs
+                            && let Some((a, b)) = block_contract_fmul.remove(rv)
+                        {
+                            skip_fmul.insert(*rv);
+                            fused_fma.insert(res, (*ty, a, b, lhs.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             // Emit non-Phi instructions.
             for inst in &bb.insts {
                 if matches!(inst.kind, InstKind::Phi { .. }) {
                     continue;
+                }
+                if let Some(res) = inst.result {
+                    if skip_fmul.contains(&res) {
+                        continue;
+                    }
+                    if let Some((ty, a, b, c)) = fused_fma.get(&res) {
+                        let st = self.lower_llvm_type(*ty, Provenance::Unknown)?;
+                        let st_id = self.spv_type_id(&st);
+                        let a_id = self.emit_operand(&fn_ctx, a, Provenance::Unknown)?;
+                        let b_id = self.emit_operand(&fn_ctx, b, Provenance::Unknown)?;
+                        let c_id = self.emit_operand(&fn_ctx, c, Provenance::Unknown)?;
+                        let fma_id = self
+                            .builder
+                            .ext_inst(
+                                st_id,
+                                None,
+                                self.glsl_std_450,
+                                rspirv::spirv::GlslStd450Op::Fma as u32,
+                                [SpvOp::IdRef(a_id), SpvOp::IdRef(b_id), SpvOp::IdRef(c_id)],
+                            )
+                            .map_err(|e| emit_err(format!("contract Fma: {e}")))?;
+                        fn_ctx.values.insert(res, fma_id);
+                        continue;
+                    }
                 }
                 self.emit_inst(&mut fn_ctx, inst)?;
             }

@@ -98,6 +98,24 @@ fn align_up_u64(val: u64, align: u64) -> u64 {
     if rem == 0 { val } else { val + (align - rem) }
 }
 
+/// Normalize an alignment value to a power of two (`>= 1`).
+fn norm_align(align: u32) -> u32 {
+    if align == 0 {
+        1
+    } else {
+        1u32 << align.trailing_zeros()
+    }
+}
+
+/// Proven byte alignment at `base + off` given base alignment `base_align`.
+fn offset_align(base_align: u32, off: u32) -> u32 {
+    if off == 0 {
+        base_align
+    } else {
+        base_align.min(1u32 << off.trailing_zeros())
+    }
+}
+
 /// Largest scalar element byte size of a [`SpvType`] (minimum required
 /// `Aligned` operand for Vulkan 1.3 `PhysicalStorageBuffer64` OpLoad/OpStore).
 fn spv_scalar_byte_size(st: &SpvType) -> u32 {
@@ -618,6 +636,7 @@ impl<'a> PsbEmitter<'a> {
         ty: TypeId,
         ptr: &Operand,
         align: u32,
+        volatile: bool,
         res_prov: Provenance,
     ) -> Result<u32, TranslateError> {
         // Intercept direct loads from external Metal builtin globals.
@@ -732,7 +751,11 @@ impl<'a> PsbEmitter<'a> {
         };
 
         match resolved.target {
-            MemTarget::Psb => self.emit_psb_load(ty, resolved.addr.dyn_id, eff_align, res_prov),
+            MemTarget::Psb => {
+                let readonly =
+                    !volatile && self.plan.readonly.is_readonly_operand(fn_ctx.ctx, ptr);
+                self.emit_psb_load(ty, resolved.addr.dyn_id, eff_align, res_prov, readonly)
+            }
             MemTarget::WordArray { var, sc } => {
                 let eff_a = if resolved.align4 { eff_align.max(4) } else { eff_align };
                 self.emit_word_array_load(var, sc, ty, resolved.addr, eff_a, res_prov)
@@ -945,11 +968,12 @@ impl<'a> PsbEmitter<'a> {
         addr: u32,
         align: u32,
         res_prov: Provenance,
+        readonly: bool,
     ) -> Result<u32, TranslateError> {
         match self.module.ty(ty).clone() {
             LlvmType::Integer(1) => {
                 let u8_spv = SpvType::Int(8);
-                let byte = self.emit_psb_raw_load(&u8_spv, addr, 1)?;
+                let byte = self.emit_psb_raw_load(&u8_spv, addr, 1, readonly)?;
                 let bty = self.spv_type_id(&SpvType::Bool);
                 let c0 = self.const_u8(0);
                 self.builder
@@ -960,7 +984,7 @@ impl<'a> PsbEmitter<'a> {
                 let storage = spv_storage_int_bits(bits).unwrap();
                 let bytes = bits.div_ceil(8);
                 let raw = if bytes == storage / 8 {
-                    self.emit_psb_raw_load(&SpvType::Int(storage), addr, align)?
+                    self.emit_psb_raw_load(&SpvType::Int(storage), addr, align, readonly)?
                 } else {
                     // Non-power-of-two byte count (3, 5, 6, 7 bytes): read exact bytes.
                     let u64_ty = self.spv_type_id(&SpvType::u64());
@@ -975,7 +999,7 @@ impl<'a> PsbEmitter<'a> {
                                 .i_add(u64_ty, None, addr, off)
                                 .map_err(|e| emit_err(format!("psb load i{bits} addr: {e}")))?
                         };
-                        let b = self.emit_psb_raw_load(&SpvType::Int(8), baddr, 1)?;
+                        let b = self.emit_psb_raw_load(&SpvType::Int(8), baddr, 1, readonly)?;
                         let b_ext = self
                             .builder
                             .u_convert(dst_ty, None, b)
@@ -1003,10 +1027,11 @@ impl<'a> PsbEmitter<'a> {
             LlvmType::Pointer { .. } => {
                 let st = self.lower_llvm_type(ty, res_prov)?;
                 if st == SpvType::u64() {
-                    self.emit_psb_raw_load(&SpvType::u64(), addr, align.clamp(1, 8))
+                    self.emit_psb_raw_load(&SpvType::u64(), addr, align.clamp(1, 8), readonly)
                 } else {
                     // Pointer with non-PSB provenance loaded from PSB (rare): load u64 and trunc.
-                    let raw = self.emit_psb_raw_load(&SpvType::u64(), addr, align.clamp(1, 8))?;
+                    let raw =
+                        self.emit_psb_raw_load(&SpvType::u64(), addr, align.clamp(1, 8), readonly)?;
                     let u32_ty = self.spv_type_id(&SpvType::u32());
                     self.builder
                         .u_convert(u32_ty, None, raw)
@@ -1014,7 +1039,7 @@ impl<'a> PsbEmitter<'a> {
                 }
             }
             LlvmType::Vector { elem, lanes: 1 } => {
-                self.emit_psb_load(elem, addr, align, Provenance::Unknown)
+                self.emit_psb_load(elem, addr, align, Provenance::Unknown, readonly)
             }
             LlvmType::Vector { elem, lanes } if matches!(self.module.ty(elem), LlvmType::Integer(1)) && lanes <= 4 => {
                 let mut comps = Vec::with_capacity(lanes as usize);
@@ -1028,7 +1053,13 @@ impl<'a> PsbEmitter<'a> {
                             .i_add(u64_ty, None, addr, off)
                             .map_err(|e| emit_err(format!("psb load bvec add: {e}")))?
                     };
-                    comps.push(self.emit_psb_load(elem, elem_addr, 1, Provenance::Unknown)?);
+                    comps.push(self.emit_psb_load(
+                        elem,
+                        elem_addr,
+                        1,
+                        Provenance::Unknown,
+                        readonly,
+                    )?);
                 }
                 let vty = self.spv_type_id(&SpvType::Vector(Box::new(SpvType::Bool), lanes));
                 self.builder
@@ -1058,7 +1089,13 @@ impl<'a> PsbEmitter<'a> {
                         Provenance::Unknown
                     };
                     spv_fields.push(self.lower_llvm_type(ft, fp)?);
-                    elems.push(self.emit_psb_load(ft, faddr, (a as u32).min(align), fp)?);
+                    elems.push(self.emit_psb_load(
+                        ft,
+                        faddr,
+                        (a as u32).min(align),
+                        fp,
+                        readonly,
+                    )?);
                     foff += fs;
                 }
                 let st_id = self.spv_type_id(&SpvType::Struct(spv_fields));
@@ -1085,6 +1122,7 @@ impl<'a> PsbEmitter<'a> {
                         eaddr,
                         (ea as u32).min(align),
                         Provenance::Unknown,
+                        readonly,
                     )?);
                 }
                 let st = self.lower_llvm_type(ty, Provenance::Unknown)?;
@@ -1095,7 +1133,7 @@ impl<'a> PsbEmitter<'a> {
             }
             _ => {
                 let st = self.lower_llvm_type(ty, res_prov)?;
-                self.emit_psb_raw_load(&st, addr, align)
+                self.emit_psb_raw_load(&st, addr, align, readonly)
             }
         }
     }
@@ -1105,26 +1143,35 @@ impl<'a> PsbEmitter<'a> {
         st: &SpvType,
         addr: u32,
         align: u32,
+        readonly: bool,
     ) -> Result<u32, TranslateError> {
         // Vulkan 1.3 VUID-StandaloneSpirv-PhysicalStorageBuffer64-06314:
         // Aligned operand must be >= the largest scalar element size of `st`
         // and a power of two. For under-aligned accesses, split into aligned
         // smaller loads and reconstruct.
-        let eff_align = if align == 0 {
-            1
-        } else {
-            1u32 << align.trailing_zeros()
-        };
+        let eff_align = norm_align(align);
         let scalar_bytes = spv_scalar_byte_size(st);
         if eff_align < scalar_bytes {
-            return self.emit_psb_unaligned_load(st, addr, eff_align);
+            return self.emit_psb_unaligned_load(st, addr, eff_align, readonly);
         }
-        let ptr_ty = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, st);
         let val_ty = self.spv_type_id(st);
-        let ptr = self
-            .builder
-            .convert_u_to_ptr(ptr_ty, None, addr)
-            .map_err(|e| emit_err(format!("psb convert_u_to_ptr: {e}")))?;
+        let ptr = if readonly && !matches!(st, SpvType::Array(_, _) | SpvType::Struct(_)) {
+            let blk_ptr_ty = self.ro_psb_block_ptr_type_id(st);
+            let elem_ptr_ty = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, st);
+            let blk_ptr = self
+                .builder
+                .convert_u_to_ptr(blk_ptr_ty, None, addr)
+                .map_err(|e| emit_err(format!("psb ro convert_u_to_ptr: {e}")))?;
+            let c0 = self.const_u32(0);
+            self.builder
+                .access_chain(elem_ptr_ty, None, blk_ptr, [c0])
+                .map_err(|e| emit_err(format!("psb ro access_chain: {e}")))?
+        } else {
+            let ptr_ty = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, st);
+            self.builder
+                .convert_u_to_ptr(ptr_ty, None, addr)
+                .map_err(|e| emit_err(format!("psb convert_u_to_ptr: {e}")))?
+        };
         self.builder
             .load(
                 val_ty,
@@ -1141,6 +1188,7 @@ impl<'a> PsbEmitter<'a> {
         st: &SpvType,
         addr: u32,
         eff_align: u32,
+        readonly: bool,
     ) -> Result<u32, TranslateError> {
         let u64_ty = self.spv_type_id(&SpvType::u64());
         match st {
@@ -1156,7 +1204,7 @@ impl<'a> PsbEmitter<'a> {
                             .i_add(u64_ty, None, addr, off)
                             .map_err(|e| emit_err(format!("psb unaligned vec add: {e}")))?
                     };
-                    comps.push(self.emit_psb_raw_load(elem, eaddr, eff_align)?);
+                    comps.push(self.emit_psb_raw_load(elem, eaddr, eff_align, readonly)?);
                 }
                 let vty = self.spv_type_id(st);
                 self.builder
@@ -1164,7 +1212,7 @@ impl<'a> PsbEmitter<'a> {
                     .map_err(|e| emit_err(format!("psb unaligned vec construct: {e}")))
             }
             SpvType::Float(bits) => {
-                let raw = self.emit_psb_raw_load(&SpvType::Int(*bits), addr, eff_align)?;
+                let raw = self.emit_psb_raw_load(&SpvType::Int(*bits), addr, eff_align, readonly)?;
                 let fty = self.spv_type_id(st);
                 self.builder
                     .bitcast(fty, None, raw)
@@ -1175,13 +1223,13 @@ impl<'a> PsbEmitter<'a> {
                 let half_bits = bits / 2;
                 let half_bytes = u64::from(half_bits / 8);
                 let half_st = SpvType::Int(half_bits);
-                let lo = self.emit_psb_raw_load(&half_st, addr, eff_align)?;
+                let lo = self.emit_psb_raw_load(&half_st, addr, eff_align, readonly)?;
                 let off = self.const_u64(half_bytes);
                 let hi_addr = self
                     .builder
                     .i_add(u64_ty, None, addr, off)
                     .map_err(|e| emit_err(format!("psb unaligned int hi addr: {e}")))?;
-                let hi = self.emit_psb_raw_load(&half_st, hi_addr, eff_align)?;
+                let hi = self.emit_psb_raw_load(&half_st, hi_addr, eff_align, readonly)?;
                 let full_ty = self.spv_type_id(st);
                 let lo_ext = self
                     .builder
@@ -2346,6 +2394,7 @@ impl<'a> PsbEmitter<'a> {
         dst_op: &Operand,
         src_op: &Operand,
         len_op: &Operand,
+        call_arg_aligns: [u32; 2],
         is_memmove: bool,
     ) -> Result<(), TranslateError> {
         let dst = self.resolve_mem_target(fn_ctx, dst_op, true)?;
@@ -2353,8 +2402,9 @@ impl<'a> PsbEmitter<'a> {
         if dst.target == MemTarget::Ignore || src.target == MemTarget::Ignore {
             return Ok(());
         }
-        let dst_align = if dst.align4 { 4 } else { 1 };
-        let src_align = if src.align4 { 4 } else { 1 };
+        let dst_align = norm_align(call_arg_aligns[0]).max(if dst.align4 { 4 } else { 1 });
+        let src_align = norm_align(call_arg_aligns[1]).max(if src.align4 { 4 } else { 1 });
+        let src_readonly = self.plan.readonly.is_readonly_operand(fn_ctx.ctx, src_op);
 
         if let Some(const_len) = len_op.as_const().and_then(Constant::as_u128) {
             let len = const_len as u32;
@@ -2362,52 +2412,97 @@ impl<'a> PsbEmitter<'a> {
                 return Ok(());
             }
             if len <= 64 {
-                let words = len / 4;
-                let tail = len % 4;
+                let any_psb = dst.target == MemTarget::Psb || src.target == MemTarget::Psb;
+                // Plan aligned chunks (16B `v4u32` / 8B `v2u32` / 4B `u32` / 1B `u8`)
+                // when at least one side is PSB with wide call-site alignment.
+                let mut chunks: Vec<(u32, u32)> = Vec::new();
+                let mut off = 0u32;
+                while off < len {
+                    let rem = len - off;
+                    let da = offset_align(dst_align, off);
+                    let sa = offset_align(src_align, off);
+                    let can_v4 = any_psb
+                        && rem >= 16
+                        && ((src.target == MemTarget::Psb && sa >= 16)
+                            || (dst.target == MemTarget::Psb && da >= 16));
+                    let can_v2 = any_psb
+                        && rem >= 8
+                        && ((src.target == MemTarget::Psb && sa >= 8)
+                            || (dst.target == MemTarget::Psb && da >= 8));
+                    let size = if can_v4 {
+                        16
+                    } else if can_v2 {
+                        8
+                    } else if rem >= 4 {
+                        4
+                    } else {
+                        1
+                    };
+                    chunks.push((off, size));
+                    off += size;
+                }
+
                 if is_memmove && dst.target == src.target {
-                    // Read all words/bytes first so overlapping regions never clobber.
-                    let mut wvals = Vec::with_capacity(words as usize);
-                    for i in 0..words {
-                        let s_addr = self.add_mem_const_offset(src.target, src.addr, i * 4)?;
-                        wvals.push(self.read_raw_u32(src.target, s_addr, src_align)?);
+                    // Read all chunks first so overlapping regions never clobber.
+                    let mut vals: Vec<(u32, u32, u32)> = Vec::with_capacity(chunks.len());
+                    for &(off, size) in &chunks {
+                        let s_addr = self.add_mem_const_offset(src.target, src.addr, off)?;
+                        let sa = offset_align(src_align, off);
+                        let v = match size {
+                            16 => self.read_raw_v4u32(src.target, s_addr, sa, src_readonly)?,
+                            8 => self.read_raw_v2u32(src.target, s_addr, sa, src_readonly)?,
+                            4 => self.read_raw_u32(src.target, s_addr, sa.min(4), src_readonly)?,
+                            _ => self.read_raw_u8(src.target, s_addr, src_readonly)?,
+                        };
+                        vals.push((off, size, v));
                     }
-                    let mut bvals = Vec::with_capacity(tail as usize);
-                    for j in 0..tail {
-                        let s_addr =
-                            self.add_mem_const_offset(src.target, src.addr, words * 4 + j)?;
-                        bvals.push(self.read_raw_u8(src.target, s_addr)?);
-                    }
-                    for (i, w) in wvals.into_iter().enumerate() {
-                        let d_addr =
-                            self.add_mem_const_offset(dst.target, dst.addr, (i as u32) * 4)?;
-                        self.write_raw_u32(dst.target, d_addr, w, dst_align)?;
-                    }
-                    for (j, b) in bvals.into_iter().enumerate() {
-                        let d_addr = self.add_mem_const_offset(
-                            dst.target,
-                            dst.addr,
-                            words * 4 + j as u32,
-                        )?;
-                        self.write_raw_u8(dst.target, d_addr, b)?;
+                    for (off, size, v) in vals {
+                        let d_addr = self.add_mem_const_offset(dst.target, dst.addr, off)?;
+                        let da = offset_align(dst_align, off);
+                        match size {
+                            16 => self.write_raw_v4u32(dst.target, d_addr, v, da)?,
+                            8 => self.write_raw_v2u32(dst.target, d_addr, v, da)?,
+                            4 => self.write_raw_u32(dst.target, d_addr, v, da.min(4))?,
+                            _ => self.write_raw_u8(dst.target, d_addr, v)?,
+                        }
                     }
                 } else {
-                    for i in 0..words {
-                        let s_addr = self.add_mem_const_offset(src.target, src.addr, i * 4)?;
-                        let d_addr = self.add_mem_const_offset(dst.target, dst.addr, i * 4)?;
-                        let w = self.read_raw_u32(src.target, s_addr, src_align)?;
-                        self.write_raw_u32(dst.target, d_addr, w, dst_align)?;
-                    }
-                    for j in 0..tail {
-                        let off = words * 4 + j;
+                    for (off, size) in chunks {
                         let s_addr = self.add_mem_const_offset(src.target, src.addr, off)?;
                         let d_addr = self.add_mem_const_offset(dst.target, dst.addr, off)?;
-                        let b = self.read_raw_u8(src.target, s_addr)?;
-                        self.write_raw_u8(dst.target, d_addr, b)?;
+                        let sa = offset_align(src_align, off);
+                        let da = offset_align(dst_align, off);
+                        match size {
+                            16 => {
+                                let v =
+                                    self.read_raw_v4u32(src.target, s_addr, sa, src_readonly)?;
+                                self.write_raw_v4u32(dst.target, d_addr, v, da)?;
+                            }
+                            8 => {
+                                let v =
+                                    self.read_raw_v2u32(src.target, s_addr, sa, src_readonly)?;
+                                self.write_raw_v2u32(dst.target, d_addr, v, da)?;
+                            }
+                            4 => {
+                                let w = self.read_raw_u32(
+                                    src.target,
+                                    s_addr,
+                                    sa.min(4),
+                                    src_readonly,
+                                )?;
+                                self.write_raw_u32(dst.target, d_addr, w, da.min(4))?;
+                            }
+                            _ => {
+                                let b = self.read_raw_u8(src.target, s_addr, src_readonly)?;
+                                self.write_raw_u8(dst.target, d_addr, b)?;
+                            }
+                        }
                     }
                 }
                 return Ok(());
             }
             // Large constant copy (> 64 bytes): emit compact inline 4-byte loop + tail bytes!
+            // Loop stride is 4 bytes, so per-iteration alignment is clamped to <= 4.
             let words = len / 4;
             let tail = len % 4;
             let backward = if is_memmove && dst.target == src.target {
@@ -2419,10 +2514,11 @@ impl<'a> PsbEmitter<'a> {
                 fn_ctx,
                 dst.addr.dyn_id,
                 dst.target,
-                dst_align,
+                dst_align.min(4),
                 src.addr.dyn_id,
                 src.target,
-                src_align,
+                src_align.min(4),
+                src_readonly,
                 words,
                 backward,
             )?;
@@ -2430,7 +2526,7 @@ impl<'a> PsbEmitter<'a> {
                 let off = words * 4 + j;
                 let s_addr = self.add_mem_const_offset(src.target, src.addr, off)?;
                 let d_addr = self.add_mem_const_offset(dst.target, dst.addr, off)?;
-                let b = self.read_raw_u8(src.target, s_addr)?;
+                let b = self.read_raw_u8(src.target, s_addr, src_readonly)?;
                 self.write_raw_u8(dst.target, d_addr, b)?;
             }
             return Ok(());
@@ -2445,6 +2541,7 @@ impl<'a> PsbEmitter<'a> {
             dst.target,
             src.addr.dyn_id,
             src.target,
+            src_readonly,
             len_u32,
         )
     }
@@ -2456,6 +2553,7 @@ impl<'a> PsbEmitter<'a> {
         dst_op: &Operand,
         val_op: &Operand,
         len_op: &Operand,
+        call_dst_align: u32,
     ) -> Result<(), TranslateError> {
         let byte_val = self.emit_operand(fn_ctx, val_op, Provenance::Unknown)?;
         let u32_ty = self.spv_type_id(&SpvType::u32());
@@ -2505,7 +2603,7 @@ impl<'a> PsbEmitter<'a> {
                     fn_ctx,
                     head_target,
                     head_addr,
-                    off.is_multiple_of(4),
+                    if off.is_multiple_of(4) { 4 } else { 1 },
                     byte_val,
                     word_val,
                     head_len,
@@ -2522,7 +2620,7 @@ impl<'a> PsbEmitter<'a> {
                     fn_ctx,
                     tail_target,
                     tail_addr,
-                    true,
+                    4,
                     byte_val,
                     word_val,
                     tail_len,
@@ -2534,13 +2632,14 @@ impl<'a> PsbEmitter<'a> {
         if dst.target == MemTarget::Ignore {
             return Ok(());
         }
+        let dst_align = norm_align(call_dst_align).max(if dst.align4 { 4 } else { 1 });
 
         if let Some(const_len) = len_op.as_const().and_then(Constant::as_u128) {
             return self.emit_memset_const_len(
                 fn_ctx,
                 dst.target,
                 dst.addr,
-                dst.align4,
+                dst_align,
                 byte_val,
                 word_val,
                 const_len as u32,
@@ -2552,12 +2651,13 @@ impl<'a> PsbEmitter<'a> {
         self.emit_memset_loop_bytes(fn_ctx, dst.addr.dyn_id, dst.target, byte_val, len_u32)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_memset_const_len(
         &mut self,
         fn_ctx: &mut FnEmitCtx<'_>,
         dst_target: MemTarget,
         dst_addr: WordArrayAddr,
-        dst_align4: bool,
+        dst_align: u32,
         byte_val: u32,
         word_val: u32,
         len: u32,
@@ -2565,24 +2665,69 @@ impl<'a> PsbEmitter<'a> {
         if len == 0 {
             return Ok(());
         }
-        let dst_align = if dst_align4 { 4 } else { 1 };
+        if len <= 64 {
+            let mut v4_val: Option<u32> = None;
+            let mut v2_val: Option<u32> = None;
+            let mut off = 0u32;
+            while off < len {
+                let rem = len - off;
+                let da = offset_align(dst_align, off);
+                let d_addr = self.add_mem_const_offset(dst_target, dst_addr, off)?;
+                if dst_target == MemTarget::Psb && rem >= 16 && da >= 16 {
+                    let v4 = match v4_val {
+                        Some(v) => v,
+                        None => {
+                            let v4_ty = self.spv_type_id(&SpvType::v4u32());
+                            let v = self
+                                .builder
+                                .composite_construct(
+                                    v4_ty,
+                                    None,
+                                    [word_val, word_val, word_val, word_val],
+                                )
+                                .map_err(|e| emit_err(format!("memset v4 construct: {e}")))?;
+                            v4_val = Some(v);
+                            v
+                        }
+                    };
+                    self.emit_psb_raw_store(&SpvType::v4u32(), d_addr.dyn_id, v4, da)?;
+                    off += 16;
+                } else if dst_target == MemTarget::Psb && rem >= 8 && da >= 8 {
+                    let v2 = match v2_val {
+                        Some(v) => v,
+                        None => {
+                            let v2_ty = self.spv_type_id(&SpvType::v2u32());
+                            let v = self
+                                .builder
+                                .composite_construct(v2_ty, None, [word_val, word_val])
+                                .map_err(|e| emit_err(format!("memset v2 construct: {e}")))?;
+                            v2_val = Some(v);
+                            v
+                        }
+                    };
+                    self.emit_psb_raw_store(&SpvType::v2u32(), d_addr.dyn_id, v2, da)?;
+                    off += 8;
+                } else if rem >= 4 {
+                    self.write_raw_u32(dst_target, d_addr, word_val, da.min(4))?;
+                    off += 4;
+                } else {
+                    self.write_raw_u8(dst_target, d_addr, byte_val)?;
+                    off += 1;
+                }
+            }
+            return Ok(());
+        }
+
         let words = len / 4;
         let tail = len % 4;
-        if len <= 64 {
-            for i in 0..words {
-                let d_addr = self.add_mem_const_offset(dst_target, dst_addr, i * 4)?;
-                self.write_raw_u32(dst_target, d_addr, word_val, dst_align)?;
-            }
-        } else {
-            self.emit_memset_loop_words(
-                fn_ctx,
-                dst_addr.dyn_id,
-                dst_target,
-                dst_align,
-                word_val,
-                words,
-            )?;
-        }
+        self.emit_memset_loop_words(
+            fn_ctx,
+            dst_addr.dyn_id,
+            dst_target,
+            dst_align.min(4),
+            word_val,
+            words,
+        )?;
         for j in 0..tail {
             let d_addr = self.add_mem_const_offset(dst_target, dst_addr, words * 4 + j)?;
             self.write_raw_u8(dst_target, d_addr, byte_val)?;
@@ -2643,6 +2788,7 @@ impl<'a> PsbEmitter<'a> {
         src_base: u32,
         src_target: MemTarget,
         src_align: u32,
+        src_readonly: bool,
         word_count: u32,
         backward_cond: Option<u32>,
     ) -> Result<(), TranslateError> {
@@ -2703,7 +2849,12 @@ impl<'a> PsbEmitter<'a> {
             .map_err(|e| emit_err(format!("copy loop shl: {e}")))?;
         let s_addr = self.add_mem_dyn_u32_offset(src_base, src_target, byte_off)?;
         let d_addr = self.add_mem_dyn_u32_offset(dst_base, dst_target, byte_off)?;
-        let w = self.read_raw_u32(src_target, WordArrayAddr::dynamic(s_addr), src_align)?;
+        let w = self.read_raw_u32(
+            src_target,
+            WordArrayAddr::dynamic(s_addr),
+            src_align,
+            src_readonly,
+        )?;
         self.write_raw_u32(dst_target, WordArrayAddr::dynamic(d_addr), w, dst_align)?;
         self.builder
             .branch(cont_bb)
@@ -2726,6 +2877,7 @@ impl<'a> PsbEmitter<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_copy_loop_bytes(
         &mut self,
         fn_ctx: &mut FnEmitCtx<'_>,
@@ -2733,6 +2885,7 @@ impl<'a> PsbEmitter<'a> {
         dst_target: MemTarget,
         src_base: u32,
         src_target: MemTarget,
+        src_readonly: bool,
         len_u32: u32,
     ) -> Result<(), TranslateError> {
         let u32_ty = self.spv_type_id(&SpvType::u32());
@@ -2773,7 +2926,7 @@ impl<'a> PsbEmitter<'a> {
             .map_err(|e| emit_err(format!("bcopy body: {e}")))?;
         let s_addr = self.add_mem_dyn_u32_offset(src_base, src_target, idx_phi)?;
         let d_addr = self.add_mem_dyn_u32_offset(dst_base, dst_target, idx_phi)?;
-        let b = self.read_raw_u8(src_target, WordArrayAddr::dynamic(s_addr))?;
+        let b = self.read_raw_u8(src_target, WordArrayAddr::dynamic(s_addr), src_readonly)?;
         self.write_raw_u8(dst_target, WordArrayAddr::dynamic(d_addr), b)?;
         self.builder
             .branch(cont_bb)
@@ -2982,14 +3135,165 @@ impl<'a> PsbEmitter<'a> {
         }
     }
 
+    fn read_raw_v4u32(
+        &mut self,
+        target: MemTarget,
+        addr: WordArrayAddr,
+        align: u32,
+        readonly: bool,
+    ) -> Result<u32, TranslateError> {
+        let v4_ty = self.spv_type_id(&SpvType::v4u32());
+        match target {
+            MemTarget::Psb if align >= 16 => {
+                self.emit_psb_raw_load(&SpvType::v4u32(), addr.dyn_id, align, readonly)
+            }
+            MemTarget::Psb if align >= 8 => {
+                let lo = self.emit_psb_raw_load(&SpvType::v2u32(), addr.dyn_id, align, readonly)?;
+                let hi_addr = self.add_mem_const_offset(target, addr, 8)?;
+                let hi = self.emit_psb_raw_load(
+                    &SpvType::v2u32(),
+                    hi_addr.dyn_id,
+                    offset_align(align, 8),
+                    readonly,
+                )?;
+                self.builder
+                    .vector_shuffle(v4_ty, None, lo, hi, [0, 1, 2, 3])
+                    .map_err(|e| emit_err(format!("read_raw_v4u32 shuffle: {e}")))
+            }
+            MemTarget::Ignore => Ok(self.const_null(&SpvType::v4u32())),
+            _ => {
+                let mut lanes = [0u32; 4];
+                for (i, slot) in lanes.iter_mut().enumerate() {
+                    let off = (i as u32) * 4;
+                    let a = self.add_mem_const_offset(target, addr, off)?;
+                    *slot = self.read_raw_u32(
+                        target,
+                        a,
+                        offset_align(align, off).min(4),
+                        readonly,
+                    )?;
+                }
+                self.builder
+                    .composite_construct(v4_ty, None, lanes)
+                    .map_err(|e| emit_err(format!("read_raw_v4u32 construct: {e}")))
+            }
+        }
+    }
+
+    fn write_raw_v4u32(
+        &mut self,
+        target: MemTarget,
+        addr: WordArrayAddr,
+        val: u32,
+        align: u32,
+    ) -> Result<(), TranslateError> {
+        match target {
+            MemTarget::Psb if align >= 16 => {
+                self.emit_psb_raw_store(&SpvType::v4u32(), addr.dyn_id, val, align)
+            }
+            MemTarget::Psb if align >= 8 => {
+                let v2_ty = self.spv_type_id(&SpvType::v2u32());
+                let lo = self
+                    .builder
+                    .vector_shuffle(v2_ty, None, val, val, [0, 1])
+                    .map_err(|e| emit_err(format!("write_raw_v4u32 lo shuffle: {e}")))?;
+                let hi = self
+                    .builder
+                    .vector_shuffle(v2_ty, None, val, val, [2, 3])
+                    .map_err(|e| emit_err(format!("write_raw_v4u32 hi shuffle: {e}")))?;
+                self.emit_psb_raw_store(&SpvType::v2u32(), addr.dyn_id, lo, align)?;
+                let hi_addr = self.add_mem_const_offset(target, addr, 8)?;
+                self.emit_psb_raw_store(
+                    &SpvType::v2u32(),
+                    hi_addr.dyn_id,
+                    hi,
+                    offset_align(align, 8),
+                )
+            }
+            MemTarget::Ignore => Ok(()),
+            _ => {
+                let u32_ty = self.spv_type_id(&SpvType::u32());
+                for i in 0..4u32 {
+                    let lane = self
+                        .builder
+                        .composite_extract(u32_ty, None, val, [i])
+                        .map_err(|e| emit_err(format!("write_raw_v4u32 extract: {e}")))?;
+                    let off = i * 4;
+                    let a = self.add_mem_const_offset(target, addr, off)?;
+                    self.write_raw_u32(target, a, lane, offset_align(align, off).min(4))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read_raw_v2u32(
+        &mut self,
+        target: MemTarget,
+        addr: WordArrayAddr,
+        align: u32,
+        readonly: bool,
+    ) -> Result<u32, TranslateError> {
+        let v2_ty = self.spv_type_id(&SpvType::v2u32());
+        match target {
+            MemTarget::Psb if align >= 8 => {
+                self.emit_psb_raw_load(&SpvType::v2u32(), addr.dyn_id, align, readonly)
+            }
+            MemTarget::Ignore => Ok(self.const_null(&SpvType::v2u32())),
+            _ => {
+                let lo = self.read_raw_u32(target, addr, align.min(4), readonly)?;
+                let hi_addr = self.add_mem_const_offset(target, addr, 4)?;
+                let hi = self.read_raw_u32(
+                    target,
+                    hi_addr,
+                    offset_align(align, 4).min(4),
+                    readonly,
+                )?;
+                self.builder
+                    .composite_construct(v2_ty, None, [lo, hi])
+                    .map_err(|e| emit_err(format!("read_raw_v2u32 construct: {e}")))
+            }
+        }
+    }
+
+    fn write_raw_v2u32(
+        &mut self,
+        target: MemTarget,
+        addr: WordArrayAddr,
+        val: u32,
+        align: u32,
+    ) -> Result<(), TranslateError> {
+        match target {
+            MemTarget::Psb if align >= 8 => {
+                self.emit_psb_raw_store(&SpvType::v2u32(), addr.dyn_id, val, align)
+            }
+            MemTarget::Ignore => Ok(()),
+            _ => {
+                let u32_ty = self.spv_type_id(&SpvType::u32());
+                let lo = self
+                    .builder
+                    .composite_extract(u32_ty, None, val, [0])
+                    .map_err(|e| emit_err(format!("write_raw_v2u32 lo extract: {e}")))?;
+                let hi = self
+                    .builder
+                    .composite_extract(u32_ty, None, val, [1])
+                    .map_err(|e| emit_err(format!("write_raw_v2u32 hi extract: {e}")))?;
+                self.write_raw_u32(target, addr, lo, align.min(4))?;
+                let hi_addr = self.add_mem_const_offset(target, addr, 4)?;
+                self.write_raw_u32(target, hi_addr, hi, offset_align(align, 4).min(4))
+            }
+        }
+    }
+
     pub(super) fn read_raw_u32(
         &mut self,
         target: MemTarget,
         addr: WordArrayAddr,
         align: u32,
+        readonly: bool,
     ) -> Result<u32, TranslateError> {
         match target {
-            MemTarget::Psb => self.emit_psb_raw_load(&SpvType::u32(), addr.dyn_id, align),
+            MemTarget::Psb => self.emit_psb_raw_load(&SpvType::u32(), addr.dyn_id, align, readonly),
             MemTarget::WordArray { var, sc } => self.load_u32_at_byte(var, sc, addr, align),
             MemTarget::Ignore => Ok(self.const_u32(0)),
         }
@@ -3013,9 +3317,10 @@ impl<'a> PsbEmitter<'a> {
         &mut self,
         target: MemTarget,
         addr: WordArrayAddr,
+        readonly: bool,
     ) -> Result<u32, TranslateError> {
         match target {
-            MemTarget::Psb => self.emit_psb_raw_load(&SpvType::Int(8), addr.dyn_id, 1),
+            MemTarget::Psb => self.emit_psb_raw_load(&SpvType::Int(8), addr.dyn_id, 1, readonly),
             MemTarget::WordArray { var, sc } => self.load_u8_at_byte(var, sc, addr),
             MemTarget::Ignore => Ok(self.const_u8(0)),
         }

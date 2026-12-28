@@ -5288,10 +5288,12 @@ mod tests {
                 Param {
                     value: ValueId(0),
                     ty: i1_ty,
+                    attrs: Default::default(),
                 },
                 Param {
                     value: ValueId(1),
                     ty: i32_ty,
+                    attrs: Default::default(),
                 },
             ],
             is_declaration: false,
@@ -5497,6 +5499,7 @@ mod tests {
             params: vec![Param {
                 value: ValueId(0),
                 ty: i32_ty,
+                attrs: Default::default(),
             }],
             is_declaration: false,
             is_kernel: false,
@@ -5647,6 +5650,7 @@ mod tests {
             params: vec![Param {
                 value: ValueId(0),
                 ty: i32_ty,
+                attrs: Default::default(),
             }],
             is_declaration: false,
             is_kernel: false,
@@ -5792,6 +5796,7 @@ mod tests {
             params: vec![Param {
                 value: ValueId(0),
                 ty: i32_ty,
+                attrs: Default::default(),
             }],
             is_declaration: false,
             is_kernel: false,
@@ -5949,6 +5954,7 @@ mod tests {
             params: vec![Param {
                 value: ValueId(0),
                 ty: i32_ty,
+                attrs: Default::default(),
             }],
             is_declaration: false,
             is_kernel: false,
@@ -6108,6 +6114,7 @@ mod tests {
             params: vec![Param {
                 value: ValueId(0),
                 ty: i32_ty,
+                attrs: Default::default(),
             }],
             is_declaration: false,
             is_kernel: false,
@@ -6234,6 +6241,7 @@ mod tests {
             params: vec![Param {
                 value: ValueId(0),
                 ty: i32_ty,
+                attrs: Default::default(),
             }],
             is_declaration: false,
             is_kernel: false,
@@ -6395,6 +6403,7 @@ mod tests {
             params: vec![Param {
                 value: ValueId(0),
                 ty: i32_ty,
+                attrs: Default::default(),
             }],
             is_declaration: false,
             is_kernel: false,
@@ -6508,9 +6517,9 @@ mod tests {
             fn_ty,
             ret_ty: i32_ty,
             params: vec![
-                Param { value: ValueId(0), ty: i1_ty },
-                Param { value: ValueId(1), ty: i1_ty },
-                Param { value: ValueId(2), ty: i32_ty },
+                Param { value: ValueId(0), ty: i1_ty, attrs: Default::default() },
+                Param { value: ValueId(1), ty: i1_ty, attrs: Default::default() },
+                Param { value: ValueId(2), ty: i32_ty, attrs: Default::default() },
             ],
             is_declaration: false,
             is_kernel: false,
@@ -6643,9 +6652,9 @@ mod tests {
             fn_ty,
             ret_ty: i32_ty,
             params: vec![
-                Param { value: ValueId(0), ty: i1_ty },
-                Param { value: ValueId(1), ty: i1_ty },
-                Param { value: ValueId(2), ty: i32_ty },
+                Param { value: ValueId(0), ty: i1_ty, attrs: Default::default() },
+                Param { value: ValueId(1), ty: i1_ty, attrs: Default::default() },
+                Param { value: ValueId(2), ty: i32_ty, attrs: Default::default() },
             ],
             is_declaration: false,
             is_kernel: false,
@@ -6740,9 +6749,9 @@ mod tests {
             fn_ty,
             ret_ty: void_ty,
             params: vec![
-                Param { value: ValueId(0), ty: ptr_ty },
-                Param { value: ValueId(1), ty: ptr_ty },
-                Param { value: ValueId(2), ty: i1_ty },
+                Param { value: ValueId(0), ty: ptr_ty, attrs: Default::default() },
+                Param { value: ValueId(1), ty: ptr_ty, attrs: Default::default() },
+                Param { value: ValueId(2), ty: i1_ty, attrs: Default::default() },
             ],
             is_declaration: false,
             is_kernel: false,
@@ -6766,6 +6775,7 @@ mod tests {
                                 Operand::Const(Constant::Int { ty: i64_ty, value: 64 }),
                                 Operand::Const(Constant::Int { ty: i1_ty, value: 0 }),
                             ],
+                            arg_aligns: [0, 0],
                             ret_ty: void_ty,
                             is_tail: false,
                         },

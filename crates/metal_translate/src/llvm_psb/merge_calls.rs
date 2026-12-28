@@ -1116,6 +1116,7 @@ fn merge_multi_calls_in_function(
                 fn_ty,
                 ret_ty,
                 args: loaded_args,
+                arg_aligns: [0, 0],
                 is_tail: false,
             },
         });

@@ -24,7 +24,7 @@ const SHIM_METAL_RAYTRACING: &str = include_str!("shim/metal_raytracing");
 const SHIM_SIMD_H: &str = include_str!("shim/simd/simd.h");
 
 /// Bump whenever preprocessing or Clang invocation flags change.
-const FRONTEND_VERSION: &str = "rosemary-clang-msl-v4";
+const FRONTEND_VERSION: &str = "rosemary-clang-msl-v5";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -214,6 +214,9 @@ pub fn compile_msl_to_bc(
         "-fno-vectorize",
         "-fno-slp-vectorize",
         "-fno-builtin",
+        "-ffp-contract=fast",
+        "-fno-signed-zeros",
+        "-fno-trapping-math",
         "-O2",
         "-emit-llvm",
         "-c",

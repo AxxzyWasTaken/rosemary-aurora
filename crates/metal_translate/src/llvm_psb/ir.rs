@@ -474,6 +474,9 @@ pub enum InstKind {
         fn_ty: TypeId,
         ret_ty: TypeId,
         args: Vec<Operand>,
+        /// Call-site byte alignment attributes decoded from LLVM
+        /// `PARAMATTR_BLOCK` for arguments 0 and 1 (`0` = unspecified).
+        arg_aligns: [u32; 2],
         is_tail: bool,
     },
 }
@@ -726,11 +729,20 @@ impl BasicBlock {
     }
 }
 
+/// Decoded LLVM parameter attributes relevant to PSB codegen.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ParamAttrs {
+    pub noalias: bool,
+    pub readonly: bool,
+    pub align: u32,
+}
+
 /// A function parameter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Param {
     pub value: ValueId,
     pub ty: TypeId,
+    pub attrs: ParamAttrs,
 }
 
 /// A decoded LLVM function (either a definition with basic blocks or an

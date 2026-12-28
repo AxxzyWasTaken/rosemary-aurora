@@ -45,9 +45,20 @@ impl<'a> PsbEmitter<'a> {
                     None
                 }
             }
-            InstKind::Load { ty, ptr, align, .. } => {
-                Some(self.emit_load(fn_ctx, *ty, ptr, *align, res_prov)?)
-            }
+            InstKind::Load {
+                ty,
+                ptr,
+                align,
+                volatile,
+                atomic_ordering,
+            } => Some(self.emit_load(
+                fn_ctx,
+                *ty,
+                ptr,
+                *align,
+                *volatile || atomic_ordering.is_some(),
+                res_prov,
+            )?),
             InstKind::Store {
                 ty, ptr, val, align, ..
             } => {
@@ -222,8 +233,9 @@ impl<'a> PsbEmitter<'a> {
                 callee,
                 ret_ty,
                 args,
+                arg_aligns,
                 ..
-            } => self.emit_call(fn_ctx, callee, *ret_ty, args, res_prov)?,
+            } => self.emit_call(fn_ctx, callee, *ret_ty, args, *arg_aligns, res_prov)?,
             InstKind::Phi { .. } => None,
         };
 
@@ -1526,6 +1538,7 @@ impl<'a> PsbEmitter<'a> {
         callee: &Callee,
         ret_ty: TypeId,
         args: &[Operand],
+        arg_aligns: [u32; 2],
         res_prov: Provenance,
     ) -> Result<Option<u32>, TranslateError> {
         let Callee::Direct(callee_id) = callee else {
@@ -1572,15 +1585,15 @@ impl<'a> PsbEmitter<'a> {
 
         // Memory intrinsics.
         if name.starts_with("llvm.memcpy.") && args.len() >= 3 {
-            self.emit_memcpy_or_memmove(fn_ctx, &args[0], &args[1], &args[2], false)?;
+            self.emit_memcpy_or_memmove(fn_ctx, &args[0], &args[1], &args[2], arg_aligns, false)?;
             return Ok(None);
         }
         if name.starts_with("llvm.memmove.") && args.len() >= 3 {
-            self.emit_memcpy_or_memmove(fn_ctx, &args[0], &args[1], &args[2], true)?;
+            self.emit_memcpy_or_memmove(fn_ctx, &args[0], &args[1], &args[2], arg_aligns, true)?;
             return Ok(None);
         }
         if name.starts_with("llvm.memset.") && args.len() >= 3 {
-            self.emit_memset(fn_ctx, &args[0], &args[1], &args[2])?;
+            self.emit_memset(fn_ctx, &args[0], &args[1], &args[2], arg_aligns[0])?;
             return Ok(None);
         }
 
@@ -2336,12 +2349,14 @@ impl<'a> PsbEmitter<'a> {
 
         // arg0: pointer to `texture2d { uint64_t handle; }` -> load low 32-bit slot `tid`.
         let tex_res = self.resolve_mem_target(fn_ctx, &args[0], false)?;
-        let tid = self.read_raw_u32(tex_res.target, tex_res.addr, 4)?;
+        let tex_ro = self.plan.readonly.is_readonly_operand(fn_ctx.ctx, &args[0]);
+        let tid = self.read_raw_u32(tex_res.target, tex_res.addr, 4, tex_ro)?;
 
         // arg1: pointer to `metal::sampler { uint32_t state; }` -> load `state`
         // and map `(state & 3) | ((state >> 6) & 4)` -> `sid` in `0..7`.
         let samp_res = self.resolve_mem_target(fn_ctx, &args[1], false)?;
-        let state = self.read_raw_u32(samp_res.target, samp_res.addr, 4)?;
+        let samp_ro = self.plan.readonly.is_readonly_operand(fn_ctx.ctx, &args[1]);
+        let state = self.read_raw_u32(samp_res.target, samp_res.addr, 4, samp_ro)?;
         let c3 = self.const_u32(3);
         let c4 = self.const_u32(4);
         let c6 = self.const_u32(6);
@@ -2589,7 +2604,7 @@ impl<'a> PsbEmitter<'a> {
                 }
             } else {
                 let r = exp_res.unwrap();
-                self.read_raw_u32(r.target, r.addr, 4)?
+                self.read_raw_u32(r.target, r.addr, 4, false)?
             };
 
             let desired_raw = self.emit_operand(fn_ctx, &args[2], Provenance::Unknown)?;

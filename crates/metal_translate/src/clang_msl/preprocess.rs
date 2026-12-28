@@ -43,7 +43,8 @@ pub fn preprocess_msl(source: &str) -> String {
     let deduped = dedup_address_space_overloads(source);
     let with_externs = add_extern_to_global_decls(&deduped);
     let with_rt = lower_metalrt_intersections(&with_externs);
-    let with_attrs = rewrite_msl_attributes(&with_rt);
+    let with_restrict = add_restrict_to_constant_kernel_params(&with_rt);
+    let with_attrs = rewrite_msl_attributes(&with_restrict);
     rewrite_vector_constructors(&with_attrs)
 }
 
@@ -481,6 +482,309 @@ fn contains_fc_or_builtin_attr(line: &str) -> bool {
     METAL_BUILTIN_ATTRS
         .iter()
         .any(|attr| line.contains(attr))
+}
+
+/// Add `__restrict__` to Metal `constant` (and `ccl_constant`) pointer and
+/// reference parameters on `kernel void ...(...)` definitions so Clang emits
+/// LLVM `noalias` without altering C++ overload/template compatibility.
+/// Preserves 1-to-1 line numbering.
+fn add_restrict_to_constant_kernel_params(source: &str) -> String {
+    if !source.contains("kernel") {
+        return source.to_string();
+    }
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 256);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // Block comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // String or char literal
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Look for standalone `kernel` keyword.
+        let at_word_start = i == 0 || !is_ident_char(bytes[i - 1]);
+        if at_word_start
+            && source[i..].starts_with("kernel")
+            && (i + 6 >= bytes.len() || !is_ident_char(bytes[i + 6]))
+        {
+            if let Some((open_paren, close_paren)) = find_kernel_param_list(source, i + 6) {
+                out.push_str(&source[i..=open_paren]);
+                let params = &source[open_paren + 1..close_paren];
+                out.push_str(&annotate_constant_params(params));
+                out.push(')');
+                i = close_paren + 1;
+                continue;
+            }
+        }
+
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws_and_continuations(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'\n' {
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Starting immediately after `kernel`, match `void <name> ( ... )` (allowing
+/// macro token-pasting `##` in the name) and return `(open_paren, close_paren)`.
+fn find_kernel_param_list(source: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = skip_ws_and_continuations(bytes, start);
+    if !source[i..].starts_with("void") || (i + 4 < bytes.len() && is_ident_char(bytes[i + 4])) {
+        return None;
+    }
+    i = skip_ws_and_continuations(bytes, i + 4);
+
+    // Expect at least one identifier token for the kernel name (allowing `##`).
+    let mut saw_ident = false;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            if !saw_ident {
+                return None;
+            }
+            let open_paren = i;
+            let mut depth = 1usize;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((open_paren, i));
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            return None;
+        } else if is_ident_char(bytes[i]) {
+            saw_ident = true;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            i = skip_ws_and_continuations(bytes, i);
+        } else if i + 1 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'#' {
+            i = skip_ws_and_continuations(bytes, i + 2);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn annotate_constant_params(params: &str) -> String {
+    let bytes = params.as_bytes();
+    let mut out = String::with_capacity(params.len() + 64);
+    let mut start = 0usize;
+    let mut paren_d = 0usize;
+    let mut angle_d = 0usize;
+    let mut bracket_d = 0usize;
+    let mut i = 0usize;
+
+    while i <= bytes.len() {
+        let is_sep = i == bytes.len()
+            || (bytes[i] == b',' && paren_d == 0 && angle_d == 0 && bracket_d == 0);
+        if is_sep {
+            out.push_str(&annotate_single_constant_param(&params[start..i]));
+            if i < bytes.len() {
+                out.push(',');
+            }
+            start = i + 1;
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren_d += 1,
+            b')' => paren_d = paren_d.saturating_sub(1),
+            b'<' => angle_d += 1,
+            b'>' => angle_d = angle_d.saturating_sub(1),
+            b'[' => bracket_d += 1,
+            b']' => bracket_d = bracket_d.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn annotate_single_constant_param(param: &str) -> String {
+    let bytes = param.as_bytes();
+    let mut has_constant = false;
+    let mut has_restrict = false;
+    let mut last_ptr_or_ref: Option<usize> = None;
+    let mut paren_d = 0usize;
+    let mut angle_d = 0usize;
+    let mut bracket_d = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            if paren_d == 0 && angle_d == 0 && bracket_d == 0 {
+                match &param[start..i] {
+                    "constant" | "ccl_constant" => has_constant = true,
+                    "restrict" | "__restrict" | "__restrict__" | "ccl_restrict" => {
+                        has_restrict = true;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren_d += 1,
+            b')' => paren_d = paren_d.saturating_sub(1),
+            b'<' => angle_d += 1,
+            b'>' => angle_d = angle_d.saturating_sub(1),
+            b'[' => bracket_d += 1,
+            b']' => bracket_d = bracket_d.saturating_sub(1),
+            b'*' if paren_d == 0 && angle_d == 0 && bracket_d == 0 => {
+                last_ptr_or_ref = Some(i);
+            }
+            b'&' if paren_d == 0 && angle_d == 0 && bracket_d == 0 => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                    i += 2;
+                    continue;
+                }
+                last_ptr_or_ref = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if !has_constant || has_restrict {
+        return param.to_string();
+    }
+    let Some(pos) = last_ptr_or_ref else {
+        return param.to_string();
+    };
+    let mut out = String::with_capacity(param.len() + 14);
+    out.push_str(&param[..=pos]);
+    out.push_str("__restrict__ ");
+    out.push_str(&param[pos + 1..]);
+    out
 }
 
 /// Rewrite `[[threadgroup(N)]]`, `[[buffer(N)]]`, and `[[function_constant(...)]]`

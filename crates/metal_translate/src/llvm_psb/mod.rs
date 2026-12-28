@@ -2081,4 +2081,248 @@ kernel void test_shader_data_unguarded_dec_aborts_split(device float *out [[buff
             "expected unguarded decrement from 0 to soundly abort Split (Single 852B), got {sizes_dec:?}"
         );
     }
+
+    #[test]
+    fn nonwritable_on_constant_psb_loads_and_soundness_boundaries() {
+        // Positive: `constant` pointer parameter (both direct and carried through
+        // a `PrivateScratch` context struct into a `noinline` helper, matching
+        // Cycles's `MetalKernelContext`) must emit `NonWritable` on a `Block`
+        // struct member, while a `device` pointer loaded *from* the `constant`
+        // struct and a `select` merging `constant` and `device` must NOT.
+        let src_pos = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Params {
+    float scale;
+    float bias;
+    device float *dyn_buf;
+};
+
+struct Ctx {
+    constant Params *params;
+    device float *out;
+};
+
+__attribute__((noinline))
+static float read_ctx_scale(thread const Ctx *ctx) {
+    return ctx->params->scale + ctx->params->bias;
+}
+
+kernel void test_ro_psb(constant Params *params [[buffer(0)]],
+                        device float *out [[buffer(1)]],
+                        uint gid [[thread_position_in_grid]]) {
+    Ctx ctx;
+    ctx.params = params;
+    ctx.out = out;
+    float s = read_ctx_scale(&ctx);
+    float d = params->dyn_buf[gid];
+    out[gid] = out[gid] * s + d;
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src_pos, &[]).expect("clang compile ro");
+        let mut module = decode_bitcode(&bc).expect("decode ro");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink ro");
+        let art = translate_llvm_psb_kernel(&module, "test_ro_psb").expect("translate ro");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val ro");
+        let dis = disassemble_spirv(&art.words).expect("disassemble ro");
+        assert!(
+            dis.contains("OpMemberDecorate") && dis.contains("NonWritable"),
+            "expected NonWritable Block member decoration on constant PSB loads:\n{dis}"
+        );
+
+        // Count loads going through a NonWritable Block AccessChain vs direct PSB loads.
+        // `params->scale`, `params->bias`, `params->dyn_buf` = 3 read-only PSB loads.
+        // `params->dyn_buf[gid]` and `out[gid]` = 2 writable PSB loads (must NOT be NonWritable!).
+        let nonwritable_structs: std::collections::HashSet<&str> = dis
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                if l.starts_with("OpMemberDecorate ") && l.ends_with(" NonWritable") {
+                    l.split_whitespace().nth(1)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            !nonwritable_structs.is_empty(),
+            "expected at least one NonWritable struct type"
+        );
+        let ro_ptr_types: std::collections::HashSet<&str> = dis
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let (lhs, rhs) = l.split_once(" = OpTypePointer PhysicalStorageBuffer ")?;
+                if nonwritable_structs.contains(rhs.trim()) {
+                    Some(lhs.trim())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let ro_cvt_ids: std::collections::HashSet<&str> = dis
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let (lhs, rhs) = l.split_once(" = OpConvertUToPtr ")?;
+                let ty = rhs.split_whitespace().next()?;
+                if ro_ptr_types.contains(ty) {
+                    Some(lhs.trim())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let ro_ac_ids: std::collections::HashSet<&str> = dis
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let (lhs, rhs) = l.split_once(" = OpAccessChain ")?;
+                let base = rhs.split_whitespace().nth(1)?;
+                if ro_cvt_ids.contains(base) {
+                    Some(lhs.trim())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut ro_loads = 0usize;
+        let mut rw_loads = 0usize;
+        for l in dis.lines() {
+            let l = l.trim();
+            if let Some((_, rhs)) = l.split_once(" = OpLoad ") {
+                if !rhs.contains("Aligned ") {
+                    continue;
+                }
+                let ptr = rhs.split_whitespace().nth(1).unwrap_or("");
+                if ro_ac_ids.contains(ptr) {
+                    ro_loads += 1;
+                } else {
+                    rw_loads += 1;
+                }
+            }
+        }
+        assert!(
+            ro_loads >= 3,
+            "expected >= 3 NonWritable PSB loads (scale, bias, dyn_buf ptr), got ro={ro_loads} rw={rw_loads}:\n{dis}"
+        );
+        assert!(
+            rw_loads >= 2,
+            "expected >= 2 writable PSB loads (dyn_buf[gid] and out[gid]), got ro={ro_loads} rw={rw_loads}:\n{dis}"
+        );
+
+        // Negative: kernel with only writable `device` pointers (and a `select`
+        // merging `constant` with `device`) must NOT emit NonWritable on the
+        // writable or merged load.
+        let src_neg = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void test_writable_only(device float *a [[buffer(0)]],
+                               device float *b [[buffer(1)]],
+                               uint gid [[thread_position_in_grid]]) {
+    b[gid] = a[gid] + 1.0f;
+}
+
+kernel void test_mixed_select(constant float *c [[buffer(0)]],
+                              device float *d [[buffer(1)]],
+                              uint gid [[thread_position_in_grid]]) {
+    const float *p = (gid & 1u) ? (const float *)c : (const float *)d;
+    d[gid] = p[gid] + 1.0f;
+}
+"#;
+        let bc_neg = crate::clang_msl::compile_msl_to_bc(src_neg, &[]).expect("clang compile neg");
+        let mut mod_neg = decode_bitcode(&bc_neg).expect("decode neg");
+        unsink_mixed_pointer_loads(&mut mod_neg).expect("unsink neg");
+        for kname in ["test_writable_only", "test_mixed_select"] {
+            let art_neg = translate_llvm_psb_kernel(&mod_neg, kname).expect("translate neg");
+            validate_spirv_vulkan13(&art_neg.name, &art_neg.words).expect("spirv-val neg");
+            let dis_neg = disassemble_spirv(&art_neg.words).expect("disassemble neg");
+            assert!(
+                !dis_neg.contains("NonWritable"),
+                "kernel {kname} must NOT emit NonWritable on writable/merged PSB loads:\n{dis_neg}"
+            );
+        }
+    }
+
+    #[test]
+    fn fp_contract_fast_emits_glsl_fma() {
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void test_fma(constant float *a [[buffer(0)]],
+                     constant float *b [[buffer(1)]],
+                     constant float *c [[buffer(2)]],
+                     device float *out [[buffer(3)]],
+                     uint gid [[thread_position_in_grid]]) {
+    out[gid] = a[gid] * b[gid] + c[gid];
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src, &[]).expect("clang compile fma");
+        let mut module = decode_bitcode(&bc).expect("decode fma");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink fma");
+        let art = translate_llvm_psb_kernel(&module, "test_fma").expect("translate fma");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val fma");
+        let dis = disassemble_spirv(&art.words).expect("disassemble fma");
+        assert!(
+            dis.contains(" Fma "),
+            "expected -ffp-contract=fast to emit GLSL.std.450 Fma:\n{dis}"
+        );
+        assert!(
+            !dis.contains("NoContraction"),
+            "must not emit NoContraction on FP arithmetic:\n{dis}"
+        );
+    }
+
+    #[test]
+    fn aligned_psb_memcpy_and_memset_avoid_byte_fallback() {
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct alignas(16) Transform48 {
+    float4 x;
+    float4 y;
+    float4 z;
+};
+
+__attribute__((noinline))
+static void copy_transform_and_zero(constant Transform48 *src,
+                                    device Transform48 *dst,
+                                    device float4 *zero_out) {
+    Transform48 local_copy;
+    __builtin_memcpy(&local_copy, src, sizeof(Transform48));
+    __builtin_memcpy(dst, &local_copy, sizeof(Transform48));
+    __builtin_memset(zero_out, 0, 32);
+}
+
+kernel void test_aligned_mem(constant Transform48 *src [[buffer(0)]],
+                             device Transform48 *dst [[buffer(1)]],
+                             device float4 *zero_out [[buffer(2)]],
+                             uint gid [[thread_position_in_grid]]) {
+    copy_transform_and_zero(src + gid, dst + gid, zero_out + gid * 2u);
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src, &[]).expect("clang compile aligned mem");
+        let mut module = decode_bitcode(&bc).expect("decode aligned mem");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink aligned mem");
+        let art =
+            translate_llvm_psb_kernel(&module, "test_aligned_mem").expect("translate aligned mem");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val aligned mem");
+        let dis = disassemble_spirv(&art.words).expect("disassemble aligned mem");
+        assert!(
+            dis.contains("Aligned 16"),
+            "expected aligned 16-byte v4uint PSB loads/stores for 48B Transform + 32B memset:\n{dis}"
+        );
+        assert!(
+            !dis.contains("Aligned 1\n") && !dis.contains("Aligned 1 "),
+            "expected zero 1-byte fallback PSB accesses for alignas(16) memcpy/memset:\n{dis}"
+        );
+        assert!(
+            dis.contains("NonWritable"),
+            "expected constant PSB memcpy source to use NonWritable loads:\n{dis}"
+        );
+    }
 }

@@ -1052,10 +1052,12 @@ mod tests {
                 Param {
                     value: ValueId(0),
                     ty: i64_ty,
+                    attrs: Default::default(),
                 },
                 Param {
                     value: ValueId(1),
                     ty: i1_ty,
+                    attrs: Default::default(),
                 },
             ],
             values: vec![i64_ty, i1_ty, i64_ty, i1_ty, i1_ty],
