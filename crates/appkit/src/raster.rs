@@ -1,9 +1,138 @@
+mod gif;
+mod jpeg;
+mod webp;
+
 /// An image in memory: RGBA, top row first, `width * height * 4` bytes.
 #[derive(Clone, PartialEq)]
 pub struct Bitmap {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+}
+
+/// Image container formats supported by ImageIO here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Tiff,
+    Bmp,
+    Gif,
+    WebP,
+    Icns,
+}
+
+impl ImageFormat {
+    pub const fn uti(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "public.png",
+            ImageFormat::Jpeg => "public.jpeg",
+            ImageFormat::Tiff => "public.tiff",
+            ImageFormat::Bmp => "com.microsoft.bmp",
+            ImageFormat::Gif => "com.compuserve.gif",
+            ImageFormat::WebP => "org.webmproject.webp",
+            ImageFormat::Icns => "com.apple.icns",
+        }
+    }
+
+    pub fn from_uti(uti: &str) -> Option<ImageFormat> {
+        if uti.eq_ignore_ascii_case("public.png") {
+            Some(ImageFormat::Png)
+        } else if uti.eq_ignore_ascii_case("public.jpeg") || uti.eq_ignore_ascii_case("public.jpg")
+        {
+            Some(ImageFormat::Jpeg)
+        } else if uti.eq_ignore_ascii_case("public.tiff") {
+            Some(ImageFormat::Tiff)
+        } else if uti.eq_ignore_ascii_case("com.microsoft.bmp") {
+            Some(ImageFormat::Bmp)
+        } else if uti.eq_ignore_ascii_case("com.compuserve.gif") {
+            Some(ImageFormat::Gif)
+        } else if uti.eq_ignore_ascii_case("org.webmproject.webp") {
+            Some(ImageFormat::WebP)
+        } else if uti.eq_ignore_ascii_case("com.apple.icns") {
+            Some(ImageFormat::Icns)
+        } else {
+            None
+        }
+    }
+
+    /// Detect the container format from magic bytes alone.
+    pub fn detect(bytes: &[u8]) -> Option<ImageFormat> {
+        if bytes.starts_with(PNG_SIGNATURE) {
+            Some(ImageFormat::Png)
+        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            Some(ImageFormat::Jpeg)
+        } else if (bytes.starts_with(b"II\x2a\x00")) || (bytes.starts_with(b"MM\x00\x2a")) {
+            Some(ImageFormat::Tiff)
+        } else if bytes.starts_with(b"BM") {
+            Some(ImageFormat::Bmp)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some(ImageFormat::Gif)
+        } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+            Some(ImageFormat::WebP)
+        } else if bytes.starts_with(b"icns") {
+            Some(ImageFormat::Icns)
+        } else {
+            None
+        }
+    }
+
+    pub const fn can_encode(self) -> bool {
+        !matches!(self, ImageFormat::Icns)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorModel {
+    Rgb,
+    Gray,
+    Cmyk,
+}
+
+impl ColorModel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ColorModel::Rgb => "RGB",
+            ColorModel::Gray => "Gray",
+            ColorModel::Cmyk => "CMYK",
+        }
+    }
+}
+
+/// Metadata extracted from an image header without decoding pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageInfo {
+    pub format: ImageFormat,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub has_alpha: bool,
+    pub color_model: ColorModel,
+    pub orientation: u32,
+    pub dpi_x: Option<f64>,
+    pub dpi_y: Option<f64>,
+    pub is_indexed: bool,
+}
+
+/// Options supplied to [`encode`].
+#[derive(Clone, Copy, Debug)]
+pub struct EncodeOptions {
+    /// Lossy quality in `0.0..=1.0` (used by JPEG).
+    pub quality: f64,
+    pub dpi_x: Option<f64>,
+    pub dpi_y: Option<f64>,
+    pub has_alpha: bool,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self {
+            quality: 0.8,
+            dpi_x: None,
+            dpi_y: None,
+            has_alpha: true,
+        }
+    }
 }
 
 impl std::fmt::Debug for Bitmap {
@@ -34,27 +163,159 @@ impl Bitmap {
 
 /// The uniform type identifiers of the containers [`decode`] reads.
 pub const TYPE_IDENTIFIERS: &[&str] = &[
-    "com.microsoft.bmp",
-    "public.tiff",
     "public.png",
+    "public.jpeg",
+    "public.tiff",
+    "com.microsoft.bmp",
+    "com.compuserve.gif",
+    "org.webmproject.webp",
     "com.apple.icns",
 ];
 
+/// The uniform type identifiers [`encode`] writes.
+pub const ENCODE_TYPE_IDENTIFIERS: &[&str] = &[
+    "public.png",
+    "public.jpeg",
+    "public.tiff",
+    "com.microsoft.bmp",
+    "com.compuserve.gif",
+    "org.webmproject.webp",
+];
+
+/// Number of images/frames contained in `bytes`, or 0 if invalid/unrecognized.
+pub fn frame_count(bytes: &[u8]) -> usize {
+    match ImageFormat::detect(bytes) {
+        Some(ImageFormat::Png) => usize::from(inspect_png(bytes).is_some()),
+        Some(ImageFormat::Jpeg) => usize::from(jpeg::inspect(bytes).is_some()),
+        Some(ImageFormat::Tiff) => tiff_ifd_offsets(bytes).len(),
+        Some(ImageFormat::Bmp) => usize::from(inspect_bmp(bytes).is_some()),
+        Some(ImageFormat::Gif) => gif::frame_count(bytes),
+        Some(ImageFormat::WebP) => webp::frame_count(bytes),
+        Some(ImageFormat::Icns) => usize::from(inspect_icns(bytes).is_some()),
+        None => 0,
+    }
+}
+
+/// Inspect image metadata for the frame at `index`.
+pub fn inspect_at(bytes: &[u8], index: usize) -> Option<ImageInfo> {
+    match ImageFormat::detect(bytes)? {
+        ImageFormat::Png if index == 0 => inspect_png(bytes),
+        ImageFormat::Jpeg if index == 0 => jpeg::inspect(bytes),
+        ImageFormat::Tiff => inspect_tiff(bytes, index),
+        ImageFormat::Bmp if index == 0 => inspect_bmp(bytes),
+        ImageFormat::Gif => gif::inspect(bytes, index),
+        ImageFormat::WebP if index < webp::frame_count(bytes) => webp::inspect(bytes),
+        ImageFormat::Icns if index == 0 => inspect_icns(bytes),
+        _ => None,
+    }
+}
+
+/// Decode the image/frame at `index`, or `None` if unsupported or out of range.
+pub fn decode_at(bytes: &[u8], index: usize) -> Option<Bitmap> {
+    match ImageFormat::detect(bytes)? {
+        ImageFormat::Png if index == 0 => png(bytes),
+        ImageFormat::Jpeg if index == 0 => jpeg::decode(bytes),
+        ImageFormat::Tiff => tiff_at(bytes, index),
+        ImageFormat::Bmp if index == 0 => bmp(bytes),
+        ImageFormat::Gif => gif::decode(bytes, index),
+        ImageFormat::WebP if index == 0 => webp::decode(bytes),
+        ImageFormat::Icns if index == 0 => icns(bytes),
+        _ => None,
+    }
+}
+
 /// Decode whatever `bytes` is, or `None` for a container this cannot read.
 pub fn decode(bytes: &[u8]) -> Option<Bitmap> {
-    if bytes.starts_with(b"BM") {
-        return bmp(bytes);
+    decode_at(bytes, 0)
+}
+
+/// Encode one or more frames into `format`.
+pub fn encode(format: ImageFormat, frames: &[Bitmap], options: &EncodeOptions) -> Option<Vec<u8>> {
+    let first = frames.first()?;
+    match format {
+        ImageFormat::Png => encode_png(first, options),
+        ImageFormat::Jpeg => jpeg::encode(first, options.quality, options.dpi_x, options.dpi_y),
+        ImageFormat::Tiff => encode_tiff_frames(frames, options),
+        ImageFormat::Bmp => encode_bmp(first, options),
+        ImageFormat::Gif => gif::encode(frames),
+        ImageFormat::WebP => webp::encode(first, options.has_alpha),
+        ImageFormat::Icns => None,
     }
-    if bytes.starts_with(b"II") || bytes.starts_with(b"MM") {
-        return tiff(bytes);
+}
+
+/// Bilinear resize of an RGBA bitmap to `(new_width, new_height)`.
+pub fn resize_bilinear(bitmap: &Bitmap, new_width: u32, new_height: u32) -> Bitmap {
+    let new_width = new_width.max(1);
+    let new_height = new_height.max(1);
+    if bitmap.width == 0 || bitmap.height == 0 {
+        return Bitmap::new(new_width, new_height);
     }
-    if bytes.starts_with(PNG_SIGNATURE) {
-        return png(bytes);
+    if bitmap.width == new_width && bitmap.height == new_height {
+        return bitmap.clone();
     }
-    if bytes.starts_with(b"icns") {
-        return icns(bytes);
+    let sw = bitmap.width as usize;
+    let sh = bitmap.height as usize;
+    let dw = new_width as usize;
+    let dh = new_height as usize;
+    let mut out = Bitmap::new(new_width, new_height);
+    let x_scale = sw as f64 / dw as f64;
+    let y_scale = sh as f64 / dh as f64;
+
+    for dy in 0..dh {
+        let fy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, (sh - 1) as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f64;
+        for dx in 0..dw {
+            let fx = ((dx as f64 + 0.5) * x_scale - 0.5).clamp(0.0, (sw - 1) as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f64;
+            let p00 = (y0 * sw + x0) * 4;
+            let p10 = (y0 * sw + x1) * 4;
+            let p01 = (y1 * sw + x0) * 4;
+            let p11 = (y1 * sw + x1) * 4;
+            let dst = (dy * dw + dx) * 4;
+            for c in 0..4 {
+                let top = f64::from(bitmap.pixels[p00 + c]) * (1.0 - wx)
+                    + f64::from(bitmap.pixels[p10 + c]) * wx;
+                let bot = f64::from(bitmap.pixels[p01 + c]) * (1.0 - wx)
+                    + f64::from(bitmap.pixels[p11 + c]) * wx;
+                let val = top * (1.0 - wy) + bot * wy;
+                out.pixels[dst + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
     }
-    None
+    out
+}
+
+/// Apply EXIF orientation `1..=8` to `bitmap`.
+pub fn apply_orientation(bitmap: Bitmap, orientation: u32) -> Bitmap {
+    let w = bitmap.width as usize;
+    let h = bitmap.height as usize;
+    if orientation <= 1 || orientation > 8 || w == 0 || h == 0 {
+        return bitmap;
+    }
+    let (nw, nh) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut out = Bitmap::new(nw as u32, nh as u32);
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                8 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            let src = (y * w + x) * 4;
+            let dst = (dy * nw + dx) * 4;
+            out.pixels[dst..dst + 4].copy_from_slice(&bitmap.pixels[src..src + 4]);
+        }
+    }
+    out
 }
 
 fn le16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -120,6 +381,108 @@ fn bmp(bytes: &[u8]) -> Option<Bitmap> {
     Some(out)
 }
 
+fn inspect_bmp(bytes: &[u8]) -> Option<ImageInfo> {
+    if !bytes.starts_with(b"BM") {
+        return None;
+    }
+    let pixel_offset = le32(bytes, 10)? as usize;
+    let header_size = le32(bytes, 14)?;
+    if header_size < 40 {
+        return None;
+    }
+    let width = le32(bytes, 18)? as i32;
+    let signed_height = le32(bytes, 22)? as i32;
+    let bits = le16(bytes, 28)?;
+    let compression = le32(bytes, 30)?;
+    if compression != 0 || !matches!(bits, 24 | 32) || width <= 0 || signed_height == 0 {
+        return None;
+    }
+    let width = width as u32;
+    let height = signed_height.unsigned_abs();
+    let stride = (width as usize * (bits as usize / 8)).next_multiple_of(4);
+    let end = pixel_offset.checked_add((height as usize).checked_mul(stride)?)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let xpels = le32(bytes, 38).unwrap_or(0) as i32;
+    let ypels = le32(bytes, 42).unwrap_or(0) as i32;
+    let dpi_x = (xpels > 0).then(|| f64::from(xpels) * 0.0254);
+    let dpi_y = (ypels > 0).then(|| f64::from(ypels) * 0.0254);
+    Some(ImageInfo {
+        format: ImageFormat::Bmp,
+        width,
+        height,
+        depth: 8,
+        has_alpha: bits == 32,
+        color_model: ColorModel::Rgb,
+        orientation: 1,
+        dpi_x,
+        dpi_y,
+        is_indexed: false,
+    })
+}
+
+fn encode_bmp(bitmap: &Bitmap, options: &EncodeOptions) -> Option<Vec<u8>> {
+    if bitmap.width == 0 || bitmap.height == 0 {
+        return None;
+    }
+    let width = bitmap.width as usize;
+    let height = bitmap.height as usize;
+    let expected = width.checked_mul(height)?.checked_mul(4)?;
+    if bitmap.pixels.len() < expected {
+        return None;
+    }
+    let bpp = if options.has_alpha { 4usize } else { 3usize };
+    let stride = (width * bpp).next_multiple_of(4);
+    let image_size = stride.checked_mul(height)?;
+    let file_size = u32::try_from(54usize.checked_add(image_size)?).ok()?;
+    let image_size_u32 = u32::try_from(image_size).ok()?;
+    let width_i32 = i32::try_from(bitmap.width).ok()?;
+    let height_i32 = i32::try_from(bitmap.height).ok()?;
+    let xpels = options
+        .dpi_x
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map_or(0i32, |d| (d / 0.0254).round() as i32);
+    let ypels = options
+        .dpi_y
+        .or(options.dpi_x)
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map_or(0i32, |d| (d / 0.0254).round() as i32);
+
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&width_i32.to_le_bytes());
+    out.extend_from_slice(&height_i32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&((bpp * 8) as u16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&image_size_u32.to_le_bytes());
+    out.extend_from_slice(&xpels.to_le_bytes());
+    out.extend_from_slice(&ypels.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let pad = stride - width * bpp;
+    for row in (0..height).rev() {
+        let row_start = row * width * 4;
+        for x in 0..width {
+            let p = &bitmap.pixels[row_start + x * 4..row_start + x * 4 + 4];
+            out.push(p[2]);
+            out.push(p[1]);
+            out.push(p[0]);
+            if bpp == 4 {
+                out.push(p[3]);
+            }
+        }
+        out.resize(out.len() + pad, 0);
+    }
+    Some(out)
+}
+
 /// The TIFF tags this module writes and reads.
 mod tag {
     pub const WIDTH: u16 = 256;
@@ -128,14 +491,19 @@ mod tag {
     pub const COMPRESSION: u16 = 259;
     pub const PHOTOMETRIC: u16 = 262;
     pub const STRIP_OFFSETS: u16 = 273;
+    pub const ORIENTATION: u16 = 274;
     pub const SAMPLES_PER_PIXEL: u16 = 277;
     pub const ROWS_PER_STRIP: u16 = 278;
     pub const STRIP_BYTE_COUNTS: u16 = 279;
+    pub const X_RESOLUTION: u16 = 282;
+    pub const Y_RESOLUTION: u16 = 283;
     pub const PLANAR_CONFIGURATION: u16 = 284;
+    pub const RESOLUTION_UNIT: u16 = 296;
     pub const EXTRA_SAMPLES: u16 = 338;
 
     pub const TYPE_SHORT: u16 = 3;
     pub const TYPE_LONG: u16 = 4;
+    pub const TYPE_RATIONAL: u16 = 5;
 }
 
 /// `bitmap` as an uncompressed little-endian RGBA TIFF.
@@ -193,88 +561,419 @@ pub fn encode_tiff(bitmap: &Bitmap) -> Vec<u8> {
     out
 }
 
-/// An uncompressed TIFF, of the shape [`encode_tiff`] writes.
-///
-/// Little-endian only, which is what `II` says. A `MM` file is big-endian and is
-/// declined rather than read with the bytes the wrong way round.
-fn tiff(bytes: &[u8]) -> Option<Bitmap> {
-    if !bytes.starts_with(b"II") || le16(bytes, 2)? != 42 {
+/// Encode one or more frames as an uncompressed little-endian TIFF.
+fn encode_tiff_frames(frames: &[Bitmap], options: &EncodeOptions) -> Option<Vec<u8>> {
+    if frames.is_empty() {
         return None;
     }
-    let ifd = le32(bytes, 4)? as usize;
-    let count = le16(bytes, ifd)? as usize;
+    let samples = if options.has_alpha { 4usize } else { 3usize };
+    let dpi_x = options.dpi_x.filter(|d| d.is_finite() && *d > 0.0);
+    let dpi_y = options
+        .dpi_y
+        .or(dpi_x)
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let has_dpi = dpi_x.is_some() && dpi_y.is_some();
 
-    let mut fields: Vec<(u16, u16, u32, u32)> = Vec::with_capacity(count);
-    for i in 0..count {
-        let at = ifd + 2 + i * 12;
-        fields.push((
-            le16(bytes, at)?,
-            le16(bytes, at + 2)?,
-            le32(bytes, at + 4)?,
-            le32(bytes, at + 8)?,
-        ));
+    let mut entries_per_ifd = 10usize;
+    if has_dpi {
+        entries_per_ifd += 3;
     }
-    let field = |wanted: u16| fields.iter().find(|(t, ..)| *t == wanted).copied();
-    // A single-count SHORT sits in the low half of its value field.
-    let scalar = |wanted: u16| {
-        field(wanted).map(|(_, kind, _, value)| match kind {
-            tag::TYPE_SHORT => value & 0xffff,
-            _ => value,
-        })
-    };
+    if options.has_alpha {
+        entries_per_ifd += 1;
+    }
 
-    let width = scalar(tag::WIDTH)?;
-    let height = scalar(tag::HEIGHT)?;
-    let samples = scalar(tag::SAMPLES_PER_PIXEL).unwrap_or(1);
-    let compression = scalar(tag::COMPRESSION).unwrap_or(1);
-    let planar = scalar(tag::PLANAR_CONFIGURATION).unwrap_or(1);
-    if compression != 1 || planar != 1 || !matches!(samples, 3 | 4) {
-        return None;
-    }
-    // Every sample has to be eight bits; the array is out of line for more than
-    // two samples, and inline for one or two.
-    let (_, _, bits_count, bits_value) = field(tag::BITS_PER_SAMPLE)?;
-    let bits_ok = match bits_count > 2 {
-        true => {
-            (0..bits_count as usize).all(|i| le16(bytes, bits_value as usize + i * 2) == Some(8))
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+
+    for (frame_index, bitmap) in frames.iter().enumerate() {
+        if bitmap.width == 0 || bitmap.height == 0 {
+            return None;
         }
-        false => bits_value & 0xffff == 8,
-    };
-    if !bits_ok {
-        return None;
-    }
+        let pixel_count = (bitmap.width as usize).checked_mul(bitmap.height as usize)?;
+        if bitmap.pixels.len() < pixel_count.checked_mul(4)? {
+            return None;
+        }
+        let strip_bytes = u32::try_from(pixel_count.checked_mul(samples)?).ok()?;
+        let ifd_at = out.len();
+        let data_at = ifd_at + 2 + entries_per_ifd * 12 + 4;
+        let bits_at = data_at;
+        let mut cursor = bits_at + samples * 2;
+        let xres_at = cursor;
+        if has_dpi {
+            cursor += 8;
+        }
+        let yres_at = cursor;
+        if has_dpi {
+            cursor += 8;
+        }
+        let pixels_at = cursor;
+        let next_ifd_offset = if frame_index + 1 < frames.len() {
+            let end = pixels_at.checked_add(strip_bytes as usize)?;
+            // Keep subsequent IFDs 2-byte aligned per TIFF 6.0.
+            u32::try_from(end.next_multiple_of(2)).ok()?
+        } else {
+            0u32
+        };
 
-    // One strip, which is what `rows_per_strip >= height` means and what this
-    // module writes. A multi-strip file would need the offsets array walked.
-    let rows_per_strip = scalar(tag::ROWS_PER_STRIP).unwrap_or(height);
-    let (_, _, strips, first_strip) = field(tag::STRIP_OFFSETS)?;
-    if rows_per_strip < height || strips != 1 {
-        return None;
-    }
+        out.extend_from_slice(&(entries_per_ifd as u16).to_le_bytes());
+        let mut entry = |tag_id: u16, kind: u16, count: u32, value: u32| {
+            out.extend_from_slice(&tag_id.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        };
+        // Tags must be written in strictly ascending numeric order.
+        entry(tag::WIDTH, tag::TYPE_LONG, 1, bitmap.width);
+        entry(tag::HEIGHT, tag::TYPE_LONG, 1, bitmap.height);
+        entry(
+            tag::BITS_PER_SAMPLE,
+            tag::TYPE_SHORT,
+            samples as u32,
+            u32::try_from(bits_at).ok()?,
+        );
+        entry(tag::COMPRESSION, tag::TYPE_SHORT, 1, 1);
+        entry(tag::PHOTOMETRIC, tag::TYPE_SHORT, 1, 2);
+        entry(
+            tag::STRIP_OFFSETS,
+            tag::TYPE_LONG,
+            1,
+            u32::try_from(pixels_at).ok()?,
+        );
+        entry(tag::SAMPLES_PER_PIXEL, tag::TYPE_SHORT, 1, samples as u32);
+        entry(tag::ROWS_PER_STRIP, tag::TYPE_LONG, 1, bitmap.height);
+        entry(tag::STRIP_BYTE_COUNTS, tag::TYPE_LONG, 1, strip_bytes);
+        if has_dpi {
+            entry(
+                tag::X_RESOLUTION,
+                tag::TYPE_RATIONAL,
+                1,
+                u32::try_from(xres_at).ok()?,
+            );
+            entry(
+                tag::Y_RESOLUTION,
+                tag::TYPE_RATIONAL,
+                1,
+                u32::try_from(yres_at).ok()?,
+            );
+        }
+        entry(tag::PLANAR_CONFIGURATION, tag::TYPE_SHORT, 1, 1);
+        if has_dpi {
+            entry(tag::RESOLUTION_UNIT, tag::TYPE_SHORT, 1, 2);
+        }
+        if options.has_alpha {
+            entry(tag::EXTRA_SAMPLES, tag::TYPE_SHORT, 1, 2);
+        }
+        out.extend_from_slice(&next_ifd_offset.to_le_bytes());
 
-    let source_bytes_per_pixel = samples as usize;
-    let stride = width as usize * source_bytes_per_pixel;
-    let mut out = Bitmap::new(width, height);
-    for row in 0..height as usize {
-        let start = (first_strip as usize).checked_add(row.checked_mul(stride)?)?;
-        let source = bytes.get(start..start + stride)?;
-        let destination = row * out.bytes_per_row();
-        for x in 0..width as usize {
-            let p = &source[x * source_bytes_per_pixel..];
-            out.pixels[destination + x * 4] = p[0];
-            out.pixels[destination + x * 4 + 1] = p[1];
-            out.pixels[destination + x * 4 + 2] = p[2];
-            out.pixels[destination + x * 4 + 3] = match source_bytes_per_pixel {
-                4 => p[3],
-                _ => 0xff,
-            };
+        debug_assert_eq!(out.len(), bits_at);
+        for _ in 0..samples {
+            out.extend_from_slice(&8u16.to_le_bytes());
+        }
+        if let (Some(dx), Some(dy)) = (dpi_x, dpi_y) {
+            debug_assert_eq!(out.len(), xres_at);
+            out.extend_from_slice(&((dx * 10_000.0).round() as u32).to_le_bytes());
+            out.extend_from_slice(&10_000u32.to_le_bytes());
+            debug_assert_eq!(out.len(), yres_at);
+            out.extend_from_slice(&((dy * 10_000.0).round() as u32).to_le_bytes());
+            out.extend_from_slice(&10_000u32.to_le_bytes());
+        }
+        debug_assert_eq!(out.len(), pixels_at);
+        if options.has_alpha {
+            out.extend_from_slice(&bitmap.pixels[..pixel_count * 4]);
+        } else {
+            out.reserve(pixel_count * 3);
+            for p in bitmap.pixels[..pixel_count * 4].as_chunks::<4>().0 {
+                out.extend_from_slice(&p[..3]);
+            }
+        }
+        if next_ifd_offset != 0 && out.len() % 2 != 0 {
+            out.push(0);
         }
     }
     Some(out)
 }
 
-// zlib's one-shot inflate: the same copy of the library the guest's own zlib
-// imports are forwarded to, reached here by name rather than through a slot.
+struct TiffReader<'a> {
+    bytes: &'a [u8],
+    big_endian: bool,
+}
+
+impl<'a> TiffReader<'a> {
+    fn new(bytes: &'a [u8]) -> Option<Self> {
+        let big_endian = if bytes.starts_with(b"II") {
+            false
+        } else if bytes.starts_with(b"MM") {
+            true
+        } else {
+            return None;
+        };
+        let reader = Self { bytes, big_endian };
+        (reader.u16_at(2)? == 42).then_some(reader)
+    }
+
+    fn u16_at(&self, at: usize) -> Option<u16> {
+        let raw: [u8; 2] = self.bytes.get(at..at + 2)?.try_into().ok()?;
+        Some(if self.big_endian {
+            u16::from_be_bytes(raw)
+        } else {
+            u16::from_le_bytes(raw)
+        })
+    }
+
+    fn u32_at(&self, at: usize) -> Option<u32> {
+        let raw: [u8; 4] = self.bytes.get(at..at + 4)?.try_into().ok()?;
+        Some(if self.big_endian {
+            u32::from_be_bytes(raw)
+        } else {
+            u32::from_le_bytes(raw)
+        })
+    }
+
+    fn rational_at(&self, at: usize) -> Option<f64> {
+        let num = self.u32_at(at)?;
+        let den = self.u32_at(at + 4)?;
+        (den != 0).then(|| f64::from(num) / f64::from(den))
+    }
+
+    fn ifd_entries(&self, ifd: usize) -> Option<(Vec<TiffEntry>, usize)> {
+        let count = self.u16_at(ifd)? as usize;
+        let next_pos = ifd.checked_add(2)?.checked_add(count.checked_mul(12)?)?;
+        let next = self.u32_at(next_pos)? as usize;
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = ifd + 2 + i * 12;
+            entries.push(TiffEntry {
+                tag: self.u16_at(at)?,
+                kind: self.u16_at(at + 2)?,
+                count: self.u32_at(at + 4)?,
+                value_offset: at + 8,
+            });
+        }
+        Some((entries, next))
+    }
+
+    fn entry_u32_values(&self, entry: TiffEntry) -> Option<Vec<u32>> {
+        let count = entry.count as usize;
+        if count == 0 || count > 65_536 {
+            return None;
+        }
+        match entry.kind {
+            tag::TYPE_SHORT => {
+                let start = if count <= 2 {
+                    entry.value_offset
+                } else {
+                    self.u32_at(entry.value_offset)? as usize
+                };
+                let mut out = Vec::with_capacity(count);
+                for i in 0..count {
+                    out.push(u32::from(self.u16_at(start + i * 2)?));
+                }
+                Some(out)
+            }
+            tag::TYPE_LONG => {
+                let start = if count == 1 {
+                    entry.value_offset
+                } else {
+                    self.u32_at(entry.value_offset)? as usize
+                };
+                let mut out = Vec::with_capacity(count);
+                for i in 0..count {
+                    out.push(self.u32_at(start + i * 4)?);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn entry_scalar(&self, entry: TiffEntry) -> Option<u32> {
+        match entry.kind {
+            tag::TYPE_SHORT => Some(u32::from(self.u16_at(entry.value_offset)?)),
+            tag::TYPE_LONG => self.u32_at(entry.value_offset),
+            _ => None,
+        }
+    }
+
+    fn entry_rational(&self, entry: TiffEntry) -> Option<f64> {
+        if entry.kind != tag::TYPE_RATIONAL || entry.count == 0 {
+            return None;
+        }
+        let offset = self.u32_at(entry.value_offset)? as usize;
+        self.rational_at(offset)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TiffEntry {
+    tag: u16,
+    kind: u16,
+    count: u32,
+    value_offset: usize,
+}
+
+fn tiff_ifd_offsets(bytes: &[u8]) -> Vec<usize> {
+    let Some(reader) = TiffReader::new(bytes) else {
+        return Vec::new();
+    };
+    let Some(mut ifd) = reader.u32_at(4).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let mut offsets = Vec::new();
+    while ifd != 0 && offsets.len() < 1024 {
+        if offsets.contains(&ifd) {
+            break;
+        }
+        let Some((entries, next)) = reader.ifd_entries(ifd) else {
+            break;
+        };
+        let has_dims = entries.iter().any(|e| e.tag == tag::WIDTH)
+            && entries.iter().any(|e| e.tag == tag::HEIGHT);
+        if !has_dims {
+            break;
+        }
+        offsets.push(ifd);
+        ifd = next;
+    }
+    offsets
+}
+
+fn inspect_tiff(bytes: &[u8], index: usize) -> Option<ImageInfo> {
+    let reader = TiffReader::new(bytes)?;
+    let ifd = *tiff_ifd_offsets(bytes).get(index)?;
+    let (entries, _) = reader.ifd_entries(ifd)?;
+    let find = |wanted: u16| entries.iter().find(|e| e.tag == wanted).copied();
+    let scalar = |wanted: u16| find(wanted).and_then(|e| reader.entry_scalar(e));
+
+    let width = scalar(tag::WIDTH)?;
+    let height = scalar(tag::HEIGHT)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let samples = scalar(tag::SAMPLES_PER_PIXEL).unwrap_or(1);
+    let photometric = scalar(tag::PHOTOMETRIC).unwrap_or(2);
+    let depth = find(tag::BITS_PER_SAMPLE)
+        .and_then(|e| reader.entry_u32_values(e))
+        .and_then(|v| v.first().copied())
+        .unwrap_or(8);
+    let color_model = match photometric {
+        0 | 1 => ColorModel::Gray,
+        5 => ColorModel::Cmyk,
+        _ => ColorModel::Rgb,
+    };
+    let has_alpha = find(tag::EXTRA_SAMPLES).is_some()
+        || match color_model {
+            ColorModel::Gray => samples >= 2,
+            ColorModel::Rgb => samples >= 4,
+            ColorModel::Cmyk => samples >= 5,
+        };
+    let orientation = scalar(tag::ORIENTATION)
+        .filter(|&o| (1..=8).contains(&o))
+        .unwrap_or(1);
+    let res_unit = scalar(tag::RESOLUTION_UNIT).unwrap_or(2);
+    let scale = match res_unit {
+        2 => Some(1.0),
+        3 => Some(2.54),
+        _ => None,
+    };
+    let dpi_x = scale.and_then(|s| {
+        find(tag::X_RESOLUTION)
+            .and_then(|e| reader.entry_rational(e))
+            .filter(|v| *v > 0.0)
+            .map(|v| v * s)
+    });
+    let dpi_y = scale.and_then(|s| {
+        find(tag::Y_RESOLUTION)
+            .and_then(|e| reader.entry_rational(e))
+            .filter(|v| *v > 0.0)
+            .map(|v| v * s)
+    });
+
+    Some(ImageInfo {
+        format: ImageFormat::Tiff,
+        width,
+        height,
+        depth,
+        has_alpha,
+        color_model,
+        orientation,
+        dpi_x,
+        dpi_y,
+        is_indexed: photometric == 3,
+    })
+}
+
+/// An uncompressed TIFF (little- or big-endian, single- or multi-strip).
+fn tiff_at(bytes: &[u8], index: usize) -> Option<Bitmap> {
+    let reader = TiffReader::new(bytes)?;
+    let ifd = *tiff_ifd_offsets(bytes).get(index)?;
+    let (entries, _) = reader.ifd_entries(ifd)?;
+    let find = |wanted: u16| entries.iter().find(|e| e.tag == wanted).copied();
+    let scalar = |wanted: u16| find(wanted).and_then(|e| reader.entry_scalar(e));
+
+    let width = scalar(tag::WIDTH)?;
+    let height = scalar(tag::HEIGHT)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let samples = scalar(tag::SAMPLES_PER_PIXEL).unwrap_or(1);
+    let compression = scalar(tag::COMPRESSION).unwrap_or(1);
+    let planar = scalar(tag::PLANAR_CONFIGURATION).unwrap_or(1);
+    let photometric = scalar(tag::PHOTOMETRIC).unwrap_or(2);
+    if compression != 1 || planar != 1 || !matches!(samples, 1..=4) {
+        return None;
+    }
+    let bits = find(tag::BITS_PER_SAMPLE).and_then(|e| reader.entry_u32_values(e))?;
+    if bits.len() < samples as usize || !bits.iter().all(|&b| b == 8) {
+        return None;
+    }
+
+    let rows_per_strip = scalar(tag::ROWS_PER_STRIP).unwrap_or(height).max(1) as usize;
+    let strip_offsets = find(tag::STRIP_OFFSETS).and_then(|e| reader.entry_u32_values(e))?;
+    if strip_offsets.is_empty() {
+        return None;
+    }
+
+    let source_bytes_per_pixel = samples as usize;
+    let stride = (width as usize).checked_mul(source_bytes_per_pixel)?;
+    let mut out = Bitmap::new(width, height);
+    let mut row = 0usize;
+    let total_rows = height as usize;
+    for &strip_offset in &strip_offsets {
+        if row >= total_rows {
+            break;
+        }
+        let strip_rows = rows_per_strip.min(total_rows - row);
+        for local_row in 0..strip_rows {
+            let start = (strip_offset as usize).checked_add(local_row.checked_mul(stride)?)?;
+            let source = bytes.get(start..start + stride)?;
+            let destination = (row + local_row) * out.bytes_per_row();
+            for x in 0..width as usize {
+                let p = &source[x * source_bytes_per_pixel..];
+                let rgba = match source_bytes_per_pixel {
+                    1 => {
+                        let g = if photometric == 0 { 255 - p[0] } else { p[0] };
+                        [g, g, g, 0xff]
+                    }
+                    2 => {
+                        let g = if photometric == 0 { 255 - p[0] } else { p[0] };
+                        [g, g, g, p[1]]
+                    }
+                    3 => [p[0], p[1], p[2], 0xff],
+                    4 => [p[0], p[1], p[2], p[3]],
+                    _ => unreachable!(),
+                };
+                out.pixels[destination + x * 4..destination + x * 4 + 4].copy_from_slice(&rgba);
+            }
+        }
+        row += strip_rows;
+    }
+    (row == total_rows).then_some(out)
+}
+
+// zlib's one-shot deflate/inflate: the same copy of the library the guest's own
+// zlib imports are forwarded to, reached here by name rather than through a slot.
 #[link(name = "z")]
 unsafe extern "C" {
     fn uncompress(
@@ -283,6 +982,37 @@ unsafe extern "C" {
         source: *const u8,
         source_len: std::ffi::c_ulong,
     ) -> std::ffi::c_int;
+    fn compressBound(source_len: std::ffi::c_ulong) -> std::ffi::c_ulong;
+    fn compress2(
+        dest: *mut u8,
+        dest_len: *mut std::ffi::c_ulong,
+        source: *const u8,
+        source_len: std::ffi::c_ulong,
+        level: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+fn deflate_zlib(source: &[u8]) -> Option<Vec<u8>> {
+    const Z_OK: std::ffi::c_int = 0;
+    const Z_DEFAULT_COMPRESSION: std::ffi::c_int = -1;
+    let bound = unsafe { compressBound(source.len() as std::ffi::c_ulong) } as usize;
+    let mut out = vec![0u8; bound.max(16)];
+    let mut length = out.len() as std::ffi::c_ulong;
+    // SAFETY: both buffers are live and their lengths match the arguments.
+    let status = unsafe {
+        compress2(
+            out.as_mut_ptr(),
+            &mut length,
+            source.as_ptr(),
+            source.len() as std::ffi::c_ulong,
+            Z_DEFAULT_COMPRESSION,
+        )
+    };
+    if status != Z_OK {
+        return None;
+    }
+    out.truncate(length as usize);
+    Some(out)
 }
 
 /// A whole zlib stream inflated, for data whose inflated size is not known
@@ -344,6 +1074,164 @@ impl PngHeader {
             _ => None,
         }
     }
+}
+
+fn crc32_ieee(parts: &[&[u8]]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for part in parts {
+        for &byte in *part {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+    }
+    !crc
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32_ieee(&[kind, data]).to_be_bytes());
+}
+
+fn inspect_png(bytes: &[u8]) -> Option<ImageInfo> {
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let mut header = None;
+    let mut has_trns = false;
+    let mut has_idat = false;
+    let mut dpi_x = None;
+    let mut dpi_y = None;
+
+    let mut at = PNG_SIGNATURE.len();
+    while at + 8 <= bytes.len() {
+        let length = be32(bytes, at)? as usize;
+        let kind = bytes.get(at + 4..at + 8)?;
+        let data = bytes.get(at + 8..at + 8 + length)?;
+        match kind {
+            b"IHDR" if length >= 13 => {
+                header = Some(PngHeader {
+                    width: be32(data, 0)?,
+                    height: be32(data, 4)?,
+                    depth: *data.get(8)?,
+                    colour: *data.get(9)?,
+                    interlace: *data.get(12)?,
+                });
+            }
+            b"tRNS" => has_trns = true,
+            b"pHYs" if length == 9 && data[8] == 1 => {
+                let px = be32(data, 0)?;
+                let py = be32(data, 4)?;
+                if px > 0 {
+                    dpi_x = Some(f64::from(px) * 0.0254);
+                }
+                if py > 0 {
+                    dpi_y = Some(f64::from(py) * 0.0254);
+                }
+            }
+            b"IDAT" if length > 0 => has_idat = true,
+            b"IEND" => break,
+            _ => {}
+        }
+        at = at.checked_add(12)?.checked_add(length)?;
+    }
+
+    let header = header?;
+    let depth = header.depth as usize;
+    let depth_allowed = match header.colour {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        2 | 4 | 6 => matches!(depth, 8 | 16),
+        _ => false,
+    };
+    if !depth_allowed || header.width == 0 || header.height == 0 || !has_idat {
+        return None;
+    }
+    let color_model = match header.colour {
+        0 | 4 => ColorModel::Gray,
+        _ => ColorModel::Rgb,
+    };
+    let has_alpha = matches!(header.colour, 4 | 6) || has_trns;
+    Some(ImageInfo {
+        format: ImageFormat::Png,
+        width: header.width,
+        height: header.height,
+        depth: header.depth as u32,
+        has_alpha,
+        color_model,
+        orientation: 1,
+        dpi_x,
+        dpi_y,
+        is_indexed: header.colour == 3,
+    })
+}
+
+fn encode_png(bitmap: &Bitmap, options: &EncodeOptions) -> Option<Vec<u8>> {
+    if bitmap.width == 0 || bitmap.height == 0 {
+        return None;
+    }
+    let width = bitmap.width as usize;
+    let height = bitmap.height as usize;
+    let pixel_count = width.checked_mul(height)?;
+    if bitmap.pixels.len() < pixel_count.checked_mul(4)? {
+        return None;
+    }
+    let (colour_type, bpp) = if options.has_alpha {
+        (6u8, 4usize)
+    } else {
+        (2u8, 3usize)
+    };
+    let stride = width.checked_mul(bpp)?;
+    let mut raw = Vec::with_capacity((stride + 1).checked_mul(height)?);
+    let mut row_buf = vec![0u8; stride];
+    for y in 0..height {
+        let src = &bitmap.pixels[y * width * 4..(y + 1) * width * 4];
+        if options.has_alpha {
+            row_buf.copy_from_slice(src);
+        } else {
+            for (x, p) in src.as_chunks::<4>().0.iter().enumerate() {
+                row_buf[x * 3] = p[0];
+                row_buf[x * 3 + 1] = p[1];
+                row_buf[x * 3 + 2] = p[2];
+            }
+        }
+        // Filter type 1 (Sub): lossless and predicts horizontal runs cleanly.
+        raw.push(1);
+        for i in 0..stride {
+            let left = if i >= bpp { row_buf[i - bpp] } else { 0 };
+            raw.push(row_buf[i].wrapping_sub(left));
+        }
+    }
+    let compressed = deflate_zlib(&raw)?;
+
+    let mut out = Vec::with_capacity(64 + compressed.len());
+    out.extend_from_slice(PNG_SIGNATURE);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&bitmap.width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&bitmap.height.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = colour_type;
+    write_png_chunk(&mut out, b"IHDR", &ihdr);
+
+    if let Some(dx) = options.dpi_x.filter(|d| d.is_finite() && *d > 0.0) {
+        let dy = options
+            .dpi_y
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(dx);
+        let mut phys = [0u8; 9];
+        phys[0..4].copy_from_slice(&((dx / 0.0254).round() as u32).to_be_bytes());
+        phys[4..8].copy_from_slice(&((dy / 0.0254).round() as u32).to_be_bytes());
+        phys[8] = 1;
+        write_png_chunk(&mut out, b"pHYs", &phys);
+    }
+
+    write_png_chunk(&mut out, b"IDAT", &compressed);
+    write_png_chunk(&mut out, b"IEND", &[]);
+    Some(out)
 }
 
 /// A non-interlaced PNG of any bit depth, each sample scaled to eight bits as
@@ -582,6 +1470,54 @@ enum Rep<'a> {
         leading_header: bool,
     },
     Argb(&'a [u8], u32),
+}
+
+fn inspect_icns(bytes: &[u8]) -> Option<ImageInfo> {
+    if !bytes.starts_with(b"icns") || bytes.len() < 8 {
+        return None;
+    }
+    let mut sides: Vec<u32> = Vec::new();
+    let mut at = 8usize;
+    while at + 8 <= bytes.len() {
+        let kind: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+        let length = be32(bytes, at + 4)? as usize;
+        if length < 8 {
+            break;
+        }
+        if let Some(data) = bytes.get(at + 8..at + length) {
+            if data.starts_with(PNG_SIGNATURE)
+                && let Some(side) = be32(data, 16)
+                && side > 0
+            {
+                sides.push(side);
+            } else if let Some((_, _, side)) = CLASSIC.iter().find(|(t, ..)| *t == &kind) {
+                sides.push(*side);
+            } else if let Some((_, side)) = ARGB.iter().find(|(t, _)| *t == &kind)
+                && data.starts_with(b"ARGB")
+            {
+                sides.push(*side);
+            }
+        }
+        at = at.checked_add(length)?;
+    }
+    let best = sides
+        .iter()
+        .copied()
+        .filter(|&side| side <= ICON_SIDE_LIMIT)
+        .max()
+        .or_else(|| sides.iter().copied().min())?;
+    Some(ImageInfo {
+        format: ImageFormat::Icns,
+        width: best,
+        height: best,
+        depth: 8,
+        has_alpha: true,
+        color_model: ColorModel::Rgb,
+        orientation: 1,
+        dpi_x: None,
+        dpi_y: None,
+        is_indexed: false,
+    })
 }
 
 /// The `.icns` representation nearest [`ICON_SIDE_LIMIT`] from below, or the
@@ -949,5 +1885,245 @@ mod tests {
         file.extend_from_slice(&3u32.to_le_bytes());
         file.resize(64, 0);
         assert_eq!(decode(&file), None);
+    }
+
+    fn pattern_bitmap(width: u32, height: u32, with_alpha: bool) -> Bitmap {
+        let mut bitmap = Bitmap::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y as usize * width as usize + x as usize) * 4;
+                bitmap.pixels[i] = ((x * 37 + y * 13) & 0xff) as u8;
+                bitmap.pixels[i + 1] = ((x * 11 + y * 53 + 40) & 0xff) as u8;
+                bitmap.pixels[i + 2] = ((x * 71 + y * 29 + 80) & 0xff) as u8;
+                bitmap.pixels[i + 3] = if with_alpha {
+                    ((x * 19 + y * 41) & 0xff) as u8
+                } else {
+                    0xff
+                };
+            }
+        }
+        bitmap
+    }
+
+    #[test]
+    fn png_round_trips_rgba_and_rgb_with_dpi() {
+        let rgba = pattern_bitmap(9, 7, true);
+        let opts = EncodeOptions {
+            dpi_x: Some(144.0),
+            dpi_y: Some(144.0),
+            has_alpha: true,
+            ..EncodeOptions::default()
+        };
+        let encoded =
+            encode(ImageFormat::Png, std::slice::from_ref(&rgba), &opts).expect("encode RGBA PNG");
+        assert_eq!(frame_count(&encoded), 1);
+        let info = inspect_at(&encoded, 0).expect("inspect RGBA PNG");
+        assert_eq!(info.format, ImageFormat::Png);
+        assert_eq!((info.width, info.height, info.depth), (9, 7, 8));
+        assert!(info.has_alpha);
+        assert_eq!(info.color_model, ColorModel::Rgb);
+        assert!((info.dpi_x.expect("dpi_x") - 144.0).abs() < 0.2);
+        assert!((info.dpi_y.expect("dpi_y") - 144.0).abs() < 0.2);
+        assert_eq!(decode(&encoded).as_ref(), Some(&rgba));
+
+        let rgb = pattern_bitmap(5, 4, false);
+        let rgb_opts = EncodeOptions {
+            has_alpha: false,
+            ..EncodeOptions::default()
+        };
+        let encoded_rgb = encode(ImageFormat::Png, std::slice::from_ref(&rgb), &rgb_opts)
+            .expect("encode RGB PNG");
+        let rgb_info = inspect_at(&encoded_rgb, 0).expect("inspect RGB PNG");
+        assert!(!rgb_info.has_alpha);
+        assert_eq!(decode(&encoded_rgb).as_ref(), Some(&rgb));
+    }
+
+    #[test]
+    fn jpeg_round_trips_dimensions_colors_and_quality() {
+        // Four solid 8x8 color blocks (red, green, blue, gray) so DCT quantization stays tight.
+        let mut bitmap = Bitmap::new(16, 16);
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let color = match (x < 8, y < 8) {
+                    (true, true) => [220, 30, 30, 255],
+                    (false, true) => [30, 200, 40, 255],
+                    (true, false) => [40, 60, 220, 255],
+                    (false, false) => [180, 180, 180, 255],
+                };
+                let i = (y as usize * 16 + x as usize) * 4;
+                bitmap.pixels[i..i + 4].copy_from_slice(&color);
+            }
+        }
+        let high_opts = EncodeOptions {
+            quality: 0.95,
+            dpi_x: Some(300.0),
+            dpi_y: Some(300.0),
+            has_alpha: false,
+        };
+        let low_opts = EncodeOptions {
+            quality: 0.15,
+            ..high_opts
+        };
+        let high = encode(ImageFormat::Jpeg, std::slice::from_ref(&bitmap), &high_opts)
+            .expect("high JPEG");
+        let low =
+            encode(ImageFormat::Jpeg, std::slice::from_ref(&bitmap), &low_opts).expect("low JPEG");
+        assert!(high.len() > low.len());
+
+        let info = inspect_at(&high, 0).expect("inspect JPEG");
+        assert_eq!(info.format, ImageFormat::Jpeg);
+        assert_eq!((info.width, info.height, info.depth), (16, 16, 8));
+        assert!(!info.has_alpha);
+        assert_eq!(info.color_model, ColorModel::Rgb);
+        assert_eq!(info.dpi_x, Some(300.0));
+        assert_eq!(info.dpi_y, Some(300.0));
+
+        let decoded = decode(&high).expect("decode JPEG");
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        let check = |x: usize, y: usize, expected: [u8; 3]| {
+            let p = &decoded.pixels[(y * 16 + x) * 4..];
+            assert_eq!(p[3], 255);
+            for c in 0..3 {
+                assert!(
+                    p[c].abs_diff(expected[c]) <= 12,
+                    "pixel ({x},{y}) channel {c}: got {}, expected {}",
+                    p[c],
+                    expected[c]
+                );
+            }
+        };
+        check(4, 4, [220, 30, 30]);
+        check(12, 4, [30, 200, 40]);
+        check(4, 12, [40, 60, 220]);
+        check(12, 12, [180, 180, 180]);
+    }
+
+    #[test]
+    fn bmp_round_trips_24bit_and_32bit_with_dpi() {
+        let rgb = pattern_bitmap(5, 3, false);
+        let opts24 = EncodeOptions {
+            dpi_x: Some(96.0),
+            dpi_y: Some(96.0),
+            has_alpha: false,
+            ..EncodeOptions::default()
+        };
+        let enc24 =
+            encode(ImageFormat::Bmp, std::slice::from_ref(&rgb), &opts24).expect("24-bit BMP");
+        let info24 = inspect_at(&enc24, 0).expect("inspect 24-bit BMP");
+        assert!(!info24.has_alpha);
+        assert!((info24.dpi_x.expect("dpi_x") - 96.0).abs() < 0.2);
+        assert_eq!(decode(&enc24).as_ref(), Some(&rgb));
+
+        let rgba = pattern_bitmap(4, 3, true);
+        let opts32 = EncodeOptions {
+            has_alpha: true,
+            ..EncodeOptions::default()
+        };
+        let enc32 =
+            encode(ImageFormat::Bmp, std::slice::from_ref(&rgba), &opts32).expect("32-bit BMP");
+        assert!(inspect_at(&enc32, 0).expect("inspect 32-bit BMP").has_alpha);
+        assert_eq!(decode(&enc32).as_ref(), Some(&rgba));
+    }
+
+    #[test]
+    fn gif_round_trips_multi_frame_and_transparency() {
+        let mut frame0 = Bitmap::new(4, 3);
+        for p in frame0.pixels.as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[200, 40, 60, 255]);
+        }
+        frame0.pixels[0..4].copy_from_slice(&[0, 0, 0, 0]);
+        let mut frame1 = Bitmap::new(4, 3);
+        for p in frame1.pixels.as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[30, 150, 210, 255]);
+        }
+
+        let encoded = encode(
+            ImageFormat::Gif,
+            &[frame0.clone(), frame1.clone()],
+            &EncodeOptions::default(),
+        )
+        .expect("encode GIF");
+        assert_eq!(frame_count(&encoded), 2);
+        let info0 = inspect_at(&encoded, 0).expect("inspect frame 0");
+        assert!(info0.is_indexed);
+        assert!(info0.has_alpha);
+        let dec0 = decode_at(&encoded, 0).expect("decode frame 0");
+        assert_eq!(&dec0.pixels[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&dec0.pixels[4..8], &[200, 40, 60, 255]);
+        let dec1 = decode_at(&encoded, 1).expect("decode frame 1");
+        assert_eq!(&dec1.pixels[0..4], &[30, 150, 210, 255]);
+    }
+
+    #[test]
+    fn tiff_round_trips_multi_page_and_dpi() {
+        let page0 = pattern_bitmap(4, 3, true);
+        let page1 = pattern_bitmap(3, 5, true);
+        let opts = EncodeOptions {
+            dpi_x: Some(200.0),
+            dpi_y: Some(200.0),
+            has_alpha: true,
+            ..EncodeOptions::default()
+        };
+        let encoded =
+            encode(ImageFormat::Tiff, &[page0.clone(), page1.clone()], &opts).expect("encode TIFF");
+        assert_eq!(frame_count(&encoded), 2);
+        let info0 = inspect_at(&encoded, 0).expect("inspect page 0");
+        let info1 = inspect_at(&encoded, 1).expect("inspect page 1");
+        assert_eq!((info0.width, info0.height), (4, 3));
+        assert_eq!((info1.width, info1.height), (3, 5));
+        assert!((info0.dpi_x.expect("dpi_x") - 200.0).abs() < 0.01);
+        assert_eq!(decode_at(&encoded, 0).as_ref(), Some(&page0));
+        assert_eq!(decode_at(&encoded, 1).as_ref(), Some(&page1));
+    }
+
+    #[test]
+    fn webp_lossless_round_trips_single_pair_and_full_palettes() {
+        // 1-color solid (1-symbol simple code).
+        let mut solid = Bitmap::new(3, 2);
+        for p in solid.pixels.as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[12, 34, 56, 255]);
+        }
+        let enc_solid = encode(
+            ImageFormat::WebP,
+            std::slice::from_ref(&solid),
+            &EncodeOptions {
+                has_alpha: false,
+                ..EncodeOptions::default()
+            },
+        )
+        .expect("encode solid WebP");
+        assert_eq!(decode(&enc_solid).as_ref(), Some(&solid));
+
+        // 2-color unordered pair (exercises 2-symbol simple code ordering).
+        let mut pair = Bitmap::new(4, 2);
+        for (idx, p) in pair.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let color = if idx % 2 == 0 {
+                [240, 10, 200, 255]
+            } else {
+                [15, 220, 30, 128]
+            };
+            p.copy_from_slice(&color);
+        }
+        let enc_pair = encode(
+            ImageFormat::WebP,
+            std::slice::from_ref(&pair),
+            &EncodeOptions::default(),
+        )
+        .expect("encode 2-color WebP");
+        assert_eq!(decode(&enc_pair).as_ref(), Some(&pair));
+
+        // Multi-color RGBA pattern (full 8-bit normal prefix codes).
+        let full = pattern_bitmap(11, 7, true);
+        let enc_full = encode(
+            ImageFormat::WebP,
+            std::slice::from_ref(&full),
+            &EncodeOptions::default(),
+        )
+        .expect("encode full WebP");
+        let info = inspect_at(&enc_full, 0).expect("inspect WebP");
+        assert_eq!(info.format, ImageFormat::WebP);
+        assert_eq!((info.width, info.height), (11, 7));
+        assert!(info.has_alpha);
+        assert_eq!(decode(&enc_full).as_ref(), Some(&full));
     }
 }

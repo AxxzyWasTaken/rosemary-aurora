@@ -135,6 +135,7 @@ const APPLE_IDENTIFIERS: &[(&str, &str)] = &[
         "com.apple.HIToolbox",
     ),
     ("IOKit", "com.apple.framework.IOKit"),
+    ("ImageIO", "com.apple.ImageIO"),
     ("Metal", "com.apple.Metal"),
     ("OpenGL", "com.apple.opengl"),
     ("QuartzCore", "com.apple.QuartzCore"),
