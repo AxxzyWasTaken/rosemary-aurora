@@ -116,7 +116,60 @@ pub fn bootstrap() {
         filehandle::install();
         task::install();
         appleevent::install();
+        install_type_predicates();
     });
+}
+
+/// CoreFoundation/Foundation `isNS*__` type-check predicates used by
+/// `libswiftCore` and `libswiftFoundation` during Objective-C <-> Swift
+/// bridging. `NSObject` answers `0` (`NO`) for every type predicate (except
+/// `isNSObject__`, which answers `1`), and each bridged root overrides its own
+/// predicate to `1`.
+fn install_type_predicates() {
+    unsafe extern "C" fn no(_receiver: objc::object::Id, _sel: objc::sel::Sel) -> i8 {
+        0
+    }
+    unsafe extern "C" fn yes(_receiver: objc::object::Id, _sel: objc::sel::Sel) -> i8 {
+        1
+    }
+
+    if let Some(nsobject) = objc::class::lookup(c"NSObject") {
+        crate::define::methods!(nsobject, {
+            "isNSObject__" => yes, c"c16@0:8";
+            "isNSArray__" => no, c"c16@0:8";
+            "isNSCFConstantString__" => no, c"c16@0:8";
+            "isNSData__" => no, c"c16@0:8";
+            "isNSDate__" => no, c"c16@0:8";
+            "isNSDictionary__" => no, c"c16@0:8";
+            "isNSNumber__" => no, c"c16@0:8";
+            "isNSOrderedSet__" => no, c"c16@0:8";
+            "isNSSet__" => no, c"c16@0:8";
+            "isNSString__" => no, c"c16@0:8";
+            "isNSTimeZone__" => no, c"c16@0:8";
+            "isNSValue__" => no, c"c16@0:8";
+        });
+    }
+
+    let overrides: &[(&std::ffi::CStr, &str)] = &[
+        (c"NSArray", "isNSArray__"),
+        (c"NSData", "isNSData__"),
+        (c"NSDate", "isNSDate__"),
+        (c"NSDictionary", "isNSDictionary__"),
+        (c"NSNumber", "isNSNumber__"),
+        (c"NSOrderedSet", "isNSOrderedSet__"),
+        (c"NSSet", "isNSSet__"),
+        (c"NSTimeZone", "isNSTimeZone__"),
+        (c"NSValue", "isNSValue__"),
+    ];
+    for &(class_name, selector) in overrides {
+        if let Some(class) = objc::class::lookup(class_name) {
+            class.replace_method(
+                objc::sel::get(selector),
+                yes as *const std::ffi::c_void,
+                c"c16@0:8",
+            );
+        }
+    }
 }
 
 exports::group! {
@@ -370,6 +423,7 @@ pub const CLASSES: &[&str] = &[
     "NSProcessInfo",
     "NSDateFormatter",
     "NSNumberFormatter",
+    "NSByteCountFormatter",
     "NSCalendar",
     "NSDateComponents",
     "NSFileHandle",
@@ -378,6 +432,7 @@ pub const CLASSES: &[&str] = &[
     "NSAppleEventManager",
     "NSAppleEventDescriptor",
     "NSMethodSignature",
+    "NSInvocation",
 ];
 
 // The image-resident number classes are `constant::CLASSES`, published the same

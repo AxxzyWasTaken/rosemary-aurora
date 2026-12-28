@@ -84,8 +84,15 @@ const GAP: f32 = 12.0;
 /// The chevron's width.
 const OVERFLOW_WIDTH: f32 = 22.0;
 
-fn fonts() -> (Option<std::sync::Arc<Font>>, Option<std::sync::Arc<Font>>) {
-    (Font::system(400), Font::system(700))
+fn fonts() -> (
+    Option<std::sync::Arc<Font>>,
+    Option<std::sync::Arc<Font>>,
+    Option<std::sync::Arc<Font>>,
+) {
+    let regular = Font::system(400);
+    let bold = Font::system(700);
+    let semibold = Font::system(600).or_else(|| bold.clone()).or_else(|| regular.clone());
+    (regular, semibold, bold)
 }
 
 impl Bar {
@@ -131,14 +138,14 @@ impl Bar {
         let enabled = self.light_enabled(part);
         let group_hovered = self.hover.is_some_and(Part::is_light);
         let colored = enabled && (self.active || group_hovered);
-        let mut fill = match (colored, part) {
-            (false, _) => theme.light_inactive,
-            (true, Part::Close) => theme.close,
-            (true, Part::Minimize) => theme.minimize,
-            (true, _) => theme.zoom,
+        let (mut fill, border) = match (colored, part) {
+            (false, _) => (theme.light_inactive, theme.light_border),
+            (true, Part::Close) => (theme.close, theme.close_border),
+            (true, Part::Minimize) => (theme.minimize, theme.minimize_border),
+            (true, _) => (theme.zoom, theme.zoom_border),
         };
         if enabled && self.pressed == Some(part) {
-            fill = fill.mix(Color::rgb(0, 0, 0), 0.2);
+            fill = fill.mix(Color::rgb(0, 0, 0), 0.22);
         }
         canvas.fill_circle(center, radius, fill);
         let ring = Rect::new(
@@ -147,13 +154,17 @@ impl Bar {
             radius * 2.0,
             radius * 2.0,
         );
-        canvas.stroke_rounded_rect(ring, radius, 0.5, theme.light_border);
+        canvas.stroke_rounded_rect(ring, radius, 0.5, border);
         if !(enabled && group_hovered) {
             return;
         }
-        let glyph = theme.light_glyph;
+        let glyph = match part {
+            Part::Close => theme.close_glyph,
+            Part::Minimize => theme.minimize_glyph,
+            _ => theme.zoom_glyph,
+        };
         let arm = radius * 0.45;
-        let width = 1.1;
+        let width = 1.15;
         match part {
             Part::Close => {
                 canvas.stroke_line(
@@ -170,22 +181,53 @@ impl Bar {
                 );
             }
             Part::Minimize => canvas.stroke_line(
-                Point::new(center.x - arm * 1.2, center.y),
-                Point::new(center.x + arm * 1.2, center.y),
+                Point::new(center.x - arm * 1.25, center.y),
+                Point::new(center.x + arm * 1.25, center.y),
                 width,
                 glyph,
             ),
             _ => {
-                let arm = arm * 1.2;
+                // Authentic macOS opposing diagonal expand arrows (`⤢`):
+                // upper-left arrowhead and lower-right arrowhead with a crisp
+                // diagonal gap between them.
+                let outer = radius * 0.48;
+                let inner = radius * 0.08;
+                let head = radius * 0.34;
+                // Upper-left triangle/chevron pointing to (-outer, -outer)
                 canvas.stroke_line(
-                    Point::new(center.x - arm, center.y),
-                    Point::new(center.x + arm, center.y),
+                    Point::new(center.x - outer, center.y - outer),
+                    Point::new(center.x - outer + head, center.y - outer),
                     width,
                     glyph,
                 );
                 canvas.stroke_line(
-                    Point::new(center.x, center.y - arm),
-                    Point::new(center.x, center.y + arm),
+                    Point::new(center.x - outer, center.y - outer),
+                    Point::new(center.x - outer, center.y - outer + head),
+                    width,
+                    glyph,
+                );
+                canvas.stroke_line(
+                    Point::new(center.x - outer, center.y - outer),
+                    Point::new(center.x - inner, center.y - inner),
+                    width,
+                    glyph,
+                );
+                // Lower-right triangle/chevron pointing to (+outer, +outer)
+                canvas.stroke_line(
+                    Point::new(center.x + outer, center.y + outer),
+                    Point::new(center.x + outer - head, center.y + outer),
+                    width,
+                    glyph,
+                );
+                canvas.stroke_line(
+                    Point::new(center.x + outer, center.y + outer),
+                    Point::new(center.x + outer, center.y + outer - head),
+                    width,
+                    glyph,
+                );
+                canvas.stroke_line(
+                    Point::new(center.x + outer, center.y + outer),
+                    Point::new(center.x + inner, center.y + inner),
                     width,
                     glyph,
                 );
@@ -199,7 +241,7 @@ impl View for Bar {
     type Layout = BarLayout;
 
     fn layout(&self, bounds: Rect, theme: &Theme) -> BarLayout {
-        let (regular, bold) = fonts();
+        let (regular, semibold, bold) = fonts();
         let mut parts = self.light_parts(bounds, theme);
         let mut x = match self.lights {
             Some(_) => {
@@ -242,7 +284,7 @@ impl View for Bar {
                 x += width;
             }
         }
-        let title = match (&regular, self.show_title && !self.title.is_empty()) {
+        let title = match (&semibold, self.show_title && !self.title.is_empty()) {
             (Some(font), true) => {
                 let size = theme.title_size;
                 let left = match self.menus.is_empty() && self.lights.is_none() {
@@ -279,14 +321,22 @@ impl View for Bar {
             }
             (None, false) => canvas.fill_rect(bounds, theme.titlebar_inactive),
         }
+        let hairline = 1.0 / canvas.scale();
+        if self.background.is_none() && bounds.y == 0.0 {
+            // Subtle 1-physical-pixel specular top edge highlight, matching
+            // macOS Sequoia/Tahoe window chrome.
+            canvas.fill_rect(
+                Rect::new(bounds.x, bounds.y, bounds.width, hairline),
+                theme.window_top_highlight,
+            );
+        }
         if self.separator {
-            let hairline = 1.0 / canvas.scale();
             canvas.fill_rect(
                 Rect::new(bounds.x, bounds.bottom() - hairline, bounds.width, hairline),
                 theme.separator,
             );
         }
-        let (regular, bold) = fonts();
+        let (regular, semibold, bold) = fonts();
         for (part, rect) in &layout.parts {
             match *part {
                 Part::Close | Part::Minimize | Part::Zoom => {
@@ -349,7 +399,7 @@ impl View for Bar {
                 }
             }
         }
-        if let (Some((origin, title)), Some(font)) = (&layout.title, &regular) {
+        if let (Some((origin, title)), Some(font)) = (&layout.title, &semibold) {
             let color = match self.active {
                 true => theme.title,
                 false => theme.title_inactive,
@@ -484,5 +534,83 @@ mod tests {
         let layout = bar.layout(Rect::new(0.0, 0.0, 200.0, 28.0), &theme);
         bar.paint(&mut canvas, &layout, &theme);
         assert!(pixels.chunks(4).all(|texel| texel[3] == 255));
+    }
+
+    #[test]
+    fn macos_traffic_light_geometry_colors_inactive_state_and_diagonal_zoom_glyph() {
+        for dark in [false, true] {
+            let theme = Theme::for_appearance(dark);
+            assert_eq!(theme.light_diameter, 12.0);
+            assert_eq!(theme.light_pitch, 20.0);
+            assert_eq!(theme.light_inset, 14.0);
+            assert_eq!(theme.close, Color::rgb(0xFF, 0x5F, 0x57));
+            assert_eq!(theme.minimize, Color::rgb(0xFE, 0xBC, 0x2E));
+            assert_eq!(theme.zoom, Color::rgb(0x28, 0xC8, 0x40));
+
+            // Render at 2x Retina scale so physical pixels are 400x56.
+            let scale = 2.0f32;
+            let (pw, ph) = (400usize, 56usize);
+            let bounds = Rect::new(0.0, 0.0, 200.0, 28.0);
+            let sample = |pixels: &[u8], pt_x: f32, pt_y: f32| -> [u8; 4] {
+                let x = (pt_x * scale).floor() as usize;
+                let y = (pt_y * scale).floor() as usize;
+                let at = (y * pw + x) * 4;
+                [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+            };
+
+            // Active bar shows saturated traffic lights at their centers.
+            let active_bar = bar();
+            let layout = active_bar.layout(bounds, &theme);
+            let mut active_px = vec![0u8; pw * ph * 4];
+            let mut canvas = Canvas::new(&mut active_px, pw, ph, pw * 4, scale);
+            active_bar.paint(&mut canvas, &layout, &theme);
+            let close_px = sample(&active_px, theme.light_inset, 14.0);
+            assert!(close_px[2] > 230 && close_px[1] < 120, "close red: {close_px:?}");
+            let zoom_center_x = theme.light_inset + 2.0 * theme.light_pitch;
+            let zoom_px = sample(&active_px, zoom_center_x, 14.0);
+            assert!(zoom_px[1] > 180 && zoom_px[2] < 80, "zoom green: {zoom_px:?}");
+
+            // Inactive bar desaturates all three traffic lights to neutral gray.
+            let inactive_bar = Bar {
+                active: false,
+                ..bar()
+            };
+            let mut inactive_px = vec![0u8; pw * ph * 4];
+            let mut canvas = Canvas::new(&mut inactive_px, pw, ph, pw * 4, scale);
+            inactive_bar.paint(&mut canvas, &layout, &theme);
+            let inactive_close = sample(&inactive_px, theme.light_inset, 14.0);
+            let spread = inactive_close[0]
+                .max(inactive_close[1])
+                .max(inactive_close[2])
+                - inactive_close[0]
+                    .min(inactive_close[1])
+                    .min(inactive_close[2]);
+            assert!(
+                spread <= 8,
+                "inactive close light must be desaturated gray, got {inactive_close:?}"
+            );
+
+            // Hovering over the traffic-light group draws diagonal opposing arrows (`⤢`)
+            // on the zoom button (top-left & bottom-right darkened), NOT a `+` cross
+            // through the dead center.
+            let hover_bar = Bar {
+                hover: Some(Part::Zoom),
+                ..bar()
+            };
+            let mut hover_px = vec![0u8; pw * ph * 4];
+            let mut canvas = Canvas::new(&mut hover_px, pw, ph, pw * 4, scale);
+            hover_bar.paint(&mut canvas, &layout, &theme);
+            let diag_tl = sample(&hover_px, zoom_center_x - 2.0, 14.0 - 2.0);
+            let diag_br = sample(&hover_px, zoom_center_x + 2.0, 14.0 + 2.0);
+            let off_diag_tr = sample(&hover_px, zoom_center_x + 2.5, 14.0 - 2.5);
+            assert!(
+                diag_tl[1] < zoom_px[1] - 25 && diag_br[1] < zoom_px[1] - 25,
+                "diagonal arrows must darken top-left ({diag_tl:?}) and bottom-right ({diag_br:?}) vs fill ({zoom_px:?})"
+            );
+            assert!(
+                off_diag_tr[1] > diag_tl[1] + 20,
+                "opposite diagonal ({off_diag_tr:?}) stays green"
+            );
+        }
     }
 }

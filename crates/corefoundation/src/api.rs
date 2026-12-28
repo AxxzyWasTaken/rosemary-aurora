@@ -535,12 +535,20 @@ pub unsafe extern "C" fn CFStringCreateCopy(
     _allocator: CFAllocatorRef,
     original: CFTypeRef,
 ) -> CFTypeRef {
-    let Some(s) = (unsafe { string::as_string(original) }) else {
+    if let Some(s) = unsafe { string::as_string(original) } {
+        return match s.is_wide() {
+            true => string::from_utf16(&s.utf16()),
+            false => string::from_bytes(&s.utf8(), false),
+        };
+    }
+    let Some(units) = (unsafe { string::utf16_units_of(original) }) else {
         return std::ptr::null();
     };
-    match s.is_wide() {
-        true => string::from_utf16(&s.utf16()),
-        false => string::from_bytes(&s.utf8(), false),
+    if units.iter().all(|&u| u < 0x80) {
+        let ascii: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+        string::from_bytes(&ascii, false)
+    } else {
+        string::from_utf16(&units)
     }
 }
 
@@ -569,7 +577,7 @@ pub unsafe extern "C" fn CFStringCreateWithSubstring(
 }
 
 pub unsafe extern "C" fn CFStringGetLength(s: CFTypeRef) -> CFIndex {
-    unsafe { string::as_string(s) }.map_or(0, |s| s.length())
+    unsafe { string::length_of(s) }.unwrap_or(0)
 }
 
 pub unsafe extern "C" fn CFStringGetIntValue(value: CFTypeRef) -> i32 {
@@ -779,7 +787,7 @@ pub unsafe extern "C" fn CFStringGetBytes(
     max_buffer_length: CFIndex,
     used_buffer_length: *mut CFIndex,
 ) -> CFIndex {
-    let Some(s) = (unsafe { string::as_string(s) }) else {
+    let Some(units) = (unsafe { string::utf16_units_of(s) }) else {
         return 0;
     };
     let start = range_location.max(0) as usize;
@@ -796,7 +804,7 @@ pub unsafe extern "C" fn CFStringGetBytes(
             // SAFETY: the caller's buffer and out-parameter, as for the others.
             return unsafe {
                 get_bytes_by_character(
-                    &s.units(),
+                    &units,
                     start,
                     length,
                     encoding,
@@ -808,7 +816,6 @@ pub unsafe extern "C" fn CFStringGetBytes(
             };
         }
         string::encoding::UTF16 | string::encoding::UTF16_BE | string::encoding::UTF16_LE => {
-            let units = s.units();
             if start > units.len() {
                 return 0;
             }
@@ -835,7 +842,7 @@ pub unsafe extern "C" fn CFStringGetBytes(
             // SAFETY: the caller's buffer and out-parameter, as for the others.
             return unsafe {
                 get_bytes_utf32(
-                    &s.units(),
+                    &units,
                     start,
                     length,
                     encoding,
@@ -1379,11 +1386,11 @@ pub unsafe extern "C" fn CFStringTransform(
 /// no character to answer with, and a caller reading past the length it was
 /// given has already lost track of the string.
 pub unsafe extern "C" fn CFStringGetCharacterAtIndex(s: CFTypeRef, index: CFIndex) -> u16 {
-    let Some(s) = (unsafe { string::as_string(s) }) else {
+    let Some(units) = (unsafe { string::utf16_units_of(s) }) else {
         return 0;
     };
     match usize::try_from(index) {
-        Ok(index) => s.units().get(index).copied().unwrap_or(0),
+        Ok(index) => units.get(index).copied().unwrap_or(0),
         Err(_) => 0,
     }
 }
@@ -1400,7 +1407,7 @@ pub unsafe extern "C" fn CFStringGetCharacters(
     range_length: CFIndex,
     buffer: *mut u16,
 ) {
-    let Some(s) = (unsafe { string::as_string(s) }) else {
+    let Some(units) = (unsafe { string::utf16_units_of(s) }) else {
         return;
     };
     let (Ok(start), Ok(count)) = (
@@ -1409,7 +1416,6 @@ pub unsafe extern "C" fn CFStringGetCharacters(
     ) else {
         return;
     };
-    let units = s.units();
     if buffer.is_null() || start + count > units.len() {
         return;
     }
@@ -4514,10 +4520,57 @@ pub unsafe extern "C" fn CFArrayCreateCopy(
     _allocator: CFAllocatorRef,
     array: CFTypeRef,
 ) -> CFTypeRef {
-    let Some(a) = (unsafe { collections::array(array) }) else {
+    if let Some(a) = unsafe { collections::array(array) } {
+        return collections::new_array(&a.values.clone(), a.policy, false);
+    }
+    let Some(values) = (unsafe { array_elements_via_objc(array) }) else {
         return std::ptr::null();
     };
-    collections::new_array(&a.values.clone(), a.policy, false)
+    collections::new_array(&values, Policy::from_type_callbacks(), false)
+}
+
+/// `CFMutableArrayRef CFArrayCreateMutableCopy(CFAllocatorRef, CFIndex
+/// capacity, CFArrayRef)`, whose capacity is a hint the same way
+/// [`CFArrayCreateMutable`]'s is.
+pub unsafe extern "C" fn CFArrayCreateMutableCopy(
+    _allocator: CFAllocatorRef,
+    _capacity: CFIndex,
+    array: CFTypeRef,
+) -> CFTypeRef {
+    if let Some(a) = unsafe { collections::array(array) } {
+        return collections::new_array(&a.values.clone(), a.policy, true);
+    }
+    let Some(values) = (unsafe { array_elements_via_objc(array) }) else {
+        return std::ptr::null();
+    };
+    collections::new_array(&values, Policy::from_type_callbacks(), true)
+}
+
+/// Read elements from a toll-free bridged `NSArray` subclass (such as
+/// `NSConstantArray` or Swift's bridged arrays) via `-count` and
+/// `-objectAtIndex:`.
+unsafe fn array_elements_via_objc(array: CFTypeRef) -> Option<Vec<CFTypeRef>> {
+    if array.is_null() {
+        return None;
+    }
+    let class = objc::class::lookup(c"NSArray")?;
+    if !unsafe { crate::base::is_kind_of(array, class) } {
+        return None;
+    }
+    // SAFETY: `-count` and `-objectAtIndex:` are `NSArray`'s primitive methods.
+    unsafe {
+        let count_fn: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel) -> usize =
+            std::mem::transmute(objc::msg::entry());
+        let at_fn: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel, usize) -> objc::object::Id =
+            std::mem::transmute(objc::msg::entry());
+        let n = count_fn(array as objc::object::Id, objc::sel::get("count"));
+        let sel = objc::sel::get("objectAtIndex:");
+        Some(
+            (0..n)
+                .map(|i| at_fn(array as objc::object::Id, sel, i) as CFTypeRef)
+                .collect(),
+        )
+    }
 }
 
 pub unsafe extern "C" fn CFArrayInsertValueAtIndex(
@@ -4759,14 +4812,17 @@ pub unsafe extern "C" fn CFBagGetTypeID() -> CFTypeID {
 }
 
 /// `CFStringRef CFCopyTypeIDDescription(CFTypeID)`: the type's name, spelled
-/// as Apple's (`CFString`, not `__NSCFString`).
+/// as Apple's (`CFString`, not `__NSCFString` or `NSString`).
 pub unsafe extern "C" fn CFCopyTypeIDDescription(id: CFTypeID) -> CFTypeRef {
     let Some(name) = crate::base::type_name(id) else {
         return std::ptr::null();
     };
-    let name = match name.strip_prefix("__NSCF") {
-        Some(rest) => format!("CF{rest}"),
-        None => name.to_string(),
+    let name = if let Some(rest) = name.strip_prefix("__NSCF") {
+        format!("CF{rest}")
+    } else if let Some(rest) = name.strip_prefix("NS") {
+        format!("CF{rest}")
+    } else {
+        name.to_string()
     };
     string::from_bytes(name.as_bytes(), false)
 }

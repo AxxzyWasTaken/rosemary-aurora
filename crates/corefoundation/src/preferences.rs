@@ -5,13 +5,142 @@ use crate::base::CFTypeRef;
 
 pub const INTERFACE_STYLE: &str = "AppleInterfaceStyle";
 
-/// macOS omits this preference in light mode. Query SDL each time so a theme
-/// change is visible without restarting the guest or persisting a host setting.
-pub fn interface_style() -> Option<&'static str> {
+/// Optional explicit appearance override (`ROSEMARY_APPEARANCE=dark|light`).
+fn parse_appearance_override(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "dark" | "1" | "true" | "yes" => Some(true),
+        "light" | "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse a GTK `settings.ini` (`gtk-3.0` or `gtk-4.0`) for dark-theme preference.
+fn parse_gtk_settings_dark(contents: &str) -> Option<bool> {
+    let mut theme_dark = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[')
+        {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim().to_ascii_lowercase();
+        if key == "gtk-application-prefer-dark-theme" {
+            match value.as_str() {
+                "1" | "true" | "yes" => return Some(true),
+                "0" | "false" | "no" => return Some(false),
+                _ => {}
+            }
+        } else if key == "gtk-theme-name" {
+            theme_dark = Some(value.contains("dark"));
+        }
+    }
+    theme_dark
+}
+
+/// Parse KDE `kdeglobals` for a dark `ColorScheme` entry.
+fn parse_kdeglobals_dark(contents: &str) -> Option<bool> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "ColorScheme" {
+            return Some(value.trim().to_ascii_lowercase().contains("dark"));
+        }
+    }
+    None
+}
+
+/// Parse `COLORFGBG` (e.g. `"15;0"` -> dark background `0 < 7`).
+fn parse_colorfgbg_dark(value: &str) -> Option<bool> {
+    let bg = value.rsplit(';').next()?.trim().parse::<u8>().ok()?;
+    Some(bg < 7)
+}
+
+/// Resolve whether the desktop prefers Dark Mode from explicit override, SDL's
+/// portal/desktop theme, or Linux desktop config files when SDL reports
+/// `SystemTheme::Unknown` (common on wlroots/Hyprland without a portal theme).
+fn resolve_dark_preference(
+    override_env: Option<&str>,
+    sdl_theme: sdl3::video::SystemTheme,
+    gtk_theme_env: Option<&str>,
+    gtk4_ini: Option<&str>,
+    gtk3_ini: Option<&str>,
+    kdeglobals: Option<&str>,
+    colorfgbg_env: Option<&str>,
+) -> bool {
+    if let Some(dark) = override_env.and_then(parse_appearance_override) {
+        return dark;
+    }
+    match sdl_theme {
+        sdl3::video::SystemTheme::Dark => return true,
+        sdl3::video::SystemTheme::Light => return false,
+        sdl3::video::SystemTheme::Unknown => {}
+    }
+    if let Some(theme) = gtk_theme_env
+        && !theme.trim().is_empty()
+    {
+        return theme.to_ascii_lowercase().contains("dark");
+    }
+    if let Some(dark) = gtk4_ini.and_then(parse_gtk_settings_dark) {
+        return dark;
+    }
+    if let Some(dark) = gtk3_ini.and_then(parse_gtk_settings_dark) {
+        return dark;
+    }
+    if let Some(dark) = kdeglobals.and_then(parse_kdeglobals_dark) {
+        return dark;
+    }
+    if let Some(dark) = colorfgbg_env.and_then(parse_colorfgbg_dark) {
+        return dark;
+    }
+    false
+}
+
+/// Whether the host desktop prefers Dark Aqua.
+pub fn prefers_dark_appearance() -> bool {
     // SDL has no system theme until the video driver is initialized, even if
     // the application is asking before creating its first window.
     sdl3::video::init_video();
-    (sdl3::video::system_theme() == sdl3::video::SystemTheme::Dark).then_some("Dark")
+    let override_env = std::env::var("ROSEMARY_APPEARANCE").ok();
+    let sdl_theme = sdl3::video::system_theme();
+    if override_env.is_none() && sdl_theme != sdl3::video::SystemTheme::Unknown {
+        return sdl_theme == sdl3::video::SystemTheme::Dark;
+    }
+    let gtk_theme_env = std::env::var("GTK_THEME").ok();
+    let colorfgbg_env = std::env::var("COLORFGBG").ok();
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    let read = |rel: &str| {
+        config_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join(rel)).ok())
+    };
+    let gtk4 = read("gtk-4.0/settings.ini");
+    let gtk3 = read("gtk-3.0/settings.ini");
+    let kde = read("kdeglobals");
+    resolve_dark_preference(
+        override_env.as_deref(),
+        sdl_theme,
+        gtk_theme_env.as_deref(),
+        gtk4.as_deref(),
+        gtk3.as_deref(),
+        kde.as_deref(),
+        colorfgbg_env.as_deref(),
+    )
+}
+
+/// macOS omits this preference in light mode. Query the desktop theme each time
+/// so a theme change is visible without restarting the guest or persisting a
+/// host setting.
+pub fn interface_style() -> Option<&'static str> {
+    prefers_dark_appearance().then_some("Dark")
 }
 
 use std::collections::{BTreeMap, HashMap};
@@ -750,5 +879,107 @@ mod tests {
         let app = string(domain);
         CFPreferencesAppSynchronize(app);
         assert_eq!(value(domain, "Key"), Some(Value::Integer(2)));
+    }
+
+    #[test]
+    fn dark_preference_falls_back_cleanly_when_sdl_theme_is_unknown() {
+        use sdl3::video::SystemTheme;
+
+        // Explicit env override always wins.
+        assert!(resolve_dark_preference(
+            Some("dark"),
+            SystemTheme::Light,
+            None,
+            None,
+            None,
+            None,
+            None
+        ));
+        assert!(!resolve_dark_preference(
+            Some("light"),
+            SystemTheme::Dark,
+            Some("Adwaita:dark"),
+            None,
+            None,
+            None,
+            None
+        ));
+
+        // Explicit SDL portal theme wins over desktop fallbacks.
+        assert!(resolve_dark_preference(
+            None,
+            SystemTheme::Dark,
+            Some("Adwaita"),
+            None,
+            None,
+            None,
+            None
+        ));
+        assert!(!resolve_dark_preference(
+            None,
+            SystemTheme::Light,
+            Some("Adwaita:dark"),
+            None,
+            None,
+            None,
+            None
+        ));
+
+        // Hyprland / wlroots when SDL returns Unknown: GTK_THEME, GTK settings.ini,
+        // kdeglobals, and COLORFGBG all resolve accurately.
+        assert!(resolve_dark_preference(
+            None,
+            SystemTheme::Unknown,
+            Some("Adwaita:dark"),
+            None,
+            None,
+            None,
+            None
+        ));
+        assert!(resolve_dark_preference(
+            None,
+            SystemTheme::Unknown,
+            None,
+            Some("[Settings]\ngtk-application-prefer-dark-theme=1\n"),
+            None,
+            None,
+            None
+        ));
+        assert!(resolve_dark_preference(
+            None,
+            SystemTheme::Unknown,
+            None,
+            None,
+            Some("[Settings]\ngtk-theme-name=Catppuccin-Mocha-Dark\n"),
+            None,
+            None
+        ));
+        assert!(resolve_dark_preference(
+            None,
+            SystemTheme::Unknown,
+            None,
+            None,
+            None,
+            Some("[General]\nColorScheme=BreezeDark\n"),
+            None
+        ));
+        assert!(resolve_dark_preference(
+            None,
+            SystemTheme::Unknown,
+            None,
+            None,
+            None,
+            None,
+            Some("15;0")
+        ));
+        assert!(!resolve_dark_preference(
+            None,
+            SystemTheme::Unknown,
+            None,
+            Some("[Settings]\ngtk-application-prefer-dark-theme=0\n"),
+            None,
+            None,
+            Some("15;0")
+        ));
     }
 }

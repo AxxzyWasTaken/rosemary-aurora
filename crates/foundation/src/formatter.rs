@@ -1628,14 +1628,308 @@ fn calendar_class() -> &'static Class {
     unsafe { objc::class::from_ptr(p as *const Class).expect("a calendar class") }
 }
 
-/// Register the three classes, so that a guest binding `_OBJC_CLASS_$_NSCalendar`
-/// gets the same class this module allocates from.
+/// `NSByteCountFormatter`: formats byte counts (e.g. `"Zero KB"`, `"1.5 MB"`,
+/// `"1,024 bytes"`) following Apple's file/memory/decimal/binary conventions.
+mod byte_count_api {
+    use super::*;
+    use objc::sel::Sel;
+
+    const STYLE_FILE: isize = 0;
+    const STYLE_MEMORY: isize = 1;
+    const STYLE_BINARY: isize = 3;
+
+    const USE_BYTES: usize = 1 << 0;
+    const USE_KB: usize = 1 << 1;
+    const USE_MB: usize = 1 << 2;
+    const USE_GB: usize = 1 << 3;
+    const USE_TB: usize = 1 << 4;
+    const USE_PB: usize = 1 << 5;
+    const USE_EB: usize = 1 << 6;
+
+    #[derive(Clone, Debug)]
+    pub(super) struct ByteCountFormat {
+        pub allowed_units: usize,
+        pub count_style: isize,
+        pub allows_nonnumeric: bool,
+        pub includes_unit: bool,
+        pub includes_count: bool,
+        pub includes_actual_byte_count: bool,
+        pub adaptive: bool,
+        pub zero_pads_fraction_digits: bool,
+        pub formatting_context: isize,
+    }
+
+    impl Default for ByteCountFormat {
+        fn default() -> Self {
+            Self {
+                allowed_units: 0,
+                count_style: STYLE_FILE,
+                allows_nonnumeric: true,
+                includes_unit: true,
+                includes_count: true,
+                includes_actual_byte_count: false,
+                adaptive: true,
+                zero_pads_fraction_digits: false,
+                formatting_context: 0,
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct ByteCountBody {
+        isa: *const Class,
+        contents: *mut ByteCountFormat,
+    }
+
+    fn format_bytes(count: i64, cfg: &ByteCountFormat) -> String {
+        if count == 0 && cfg.allows_nonnumeric {
+            return match (cfg.includes_count, cfg.includes_unit) {
+                (true, true) => "Zero KB".to_string(),
+                (true, false) => "Zero".to_string(),
+                (false, true) => "KB".to_string(),
+                (false, false) => String::new(),
+            };
+        }
+
+        let base: f64 = match cfg.count_style {
+            STYLE_MEMORY | STYLE_BINARY => 1024.0,
+            _ => 1000.0,
+        };
+        let negative = count < 0;
+        let abs = count.unsigned_abs() as f64;
+
+        let units: &[(usize, &str, f64)] = &[
+            (USE_BYTES, "bytes", 1.0),
+            (USE_KB, "KB", base),
+            (USE_MB, "MB", base.powi(2)),
+            (USE_GB, "GB", base.powi(3)),
+            (USE_TB, "TB", base.powi(4)),
+            (USE_PB, "PB", base.powi(5)),
+            (USE_EB, "EB", base.powi(6)),
+        ];
+        let allowed = if cfg.allowed_units == 0 {
+            USE_BYTES | USE_KB | USE_MB | USE_GB | USE_TB | USE_PB | USE_EB
+        } else {
+            cfg.allowed_units
+        };
+
+        let mut chosen = units
+            .iter()
+            .copied()
+            .find(|(bit, _, _)| allowed & bit != 0)
+            .unwrap_or(units[0]);
+        for &(bit, label, scale) in units {
+            if allowed & bit == 0 {
+                continue;
+            }
+            if abs >= scale {
+                chosen = (bit, label, scale);
+            }
+        }
+
+        let (bit, unit_label, scale) = chosen;
+        let value = abs / scale;
+        let max_decimals = match (bit, cfg.adaptive) {
+            (USE_BYTES, _) => 0,
+            (USE_KB, true) => 0,
+            (USE_MB, true) => 1,
+            (_, true) => 2,
+            (_, false) => 1,
+        };
+
+        let number_str = if max_decimals == 0 {
+            let rounded = value.round() as u64;
+            if negative && rounded > 0 {
+                format!("-{rounded}")
+            } else {
+                format!("{rounded}")
+            }
+        } else {
+            let mut s = format!("{:.*}", max_decimals, if negative { -value } else { value });
+            if !cfg.zero_pads_fraction_digits {
+                while s.ends_with('0') {
+                    s.pop();
+                }
+                if s.ends_with('.') {
+                    s.pop();
+                }
+            }
+            s
+        };
+
+        let unit = if bit == USE_BYTES && count.unsigned_abs() == 1 {
+            "byte"
+        } else {
+            unit_label
+        };
+
+        let mut out = match (cfg.includes_count, cfg.includes_unit) {
+            (true, true) => format!("{number_str} {unit}"),
+            (true, false) => number_str,
+            (false, true) => unit.to_string(),
+            (false, false) => String::new(),
+        };
+        if cfg.includes_actual_byte_count && bit != USE_BYTES && !out.is_empty() {
+            out.push_str(&format!(" ({count} bytes)"));
+        }
+        out
+    }
+
+    unsafe fn state<'a>(receiver: Id) -> &'a mut ByteCountFormat {
+        let body = receiver as *mut ByteCountBody;
+        if unsafe { (*body).contents.is_null() } {
+            unsafe { (*body).contents = Box::into_raw(Box::new(ByteCountFormat::default())) };
+        }
+        unsafe { &mut *(*body).contents }
+    }
+
+    unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
+        let _ = unsafe { state(receiver) };
+        receiver
+    }
+
+    unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+        let body = receiver as *mut ByteCountBody;
+        if !unsafe { (*body).contents.is_null() } {
+            unsafe {
+                drop(Box::from_raw((*body).contents));
+                (*body).contents = std::ptr::null_mut();
+            }
+        }
+        objc::arc::finalize(receiver);
+    }
+
+    unsafe extern "C" fn class_string_from_byte_count(
+        _class: Id,
+        _sel: Sel,
+        count: i64,
+        style: isize,
+    ) -> Id {
+        let cfg = ByteCountFormat {
+            count_style: style,
+            ..Default::default()
+        };
+        let text = format_bytes(count, &cfg);
+        objc::arc::autorelease(crate::string::from_str(&text))
+    }
+
+    unsafe extern "C" fn string_from_byte_count(receiver: Id, _sel: Sel, count: i64) -> Id {
+        let text = format_bytes(count, unsafe { state(receiver) });
+        objc::arc::autorelease(crate::string::from_str(&text))
+    }
+
+    unsafe extern "C" fn string_for_object_value(receiver: Id, sel: Sel, object: Id) -> Id {
+        if object.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Some(value) = (unsafe { crate::number_of(object) }) else {
+            return std::ptr::null_mut();
+        };
+        unsafe { string_from_byte_count(receiver, sel, value) }
+    }
+
+    unsafe extern "C" fn allowed_units(receiver: Id, _sel: Sel) -> usize {
+        unsafe { state(receiver).allowed_units }
+    }
+    unsafe extern "C" fn set_allowed_units(receiver: Id, _sel: Sel, value: usize) {
+        unsafe { state(receiver).allowed_units = value };
+    }
+    unsafe extern "C" fn count_style(receiver: Id, _sel: Sel) -> isize {
+        unsafe { state(receiver).count_style }
+    }
+    unsafe extern "C" fn set_count_style(receiver: Id, _sel: Sel, value: isize) {
+        unsafe { state(receiver).count_style = value };
+    }
+    unsafe extern "C" fn allows_nonnumeric(receiver: Id, _sel: Sel) -> bool {
+        unsafe { state(receiver).allows_nonnumeric }
+    }
+    unsafe extern "C" fn set_allows_nonnumeric(receiver: Id, _sel: Sel, value: bool) {
+        unsafe { state(receiver).allows_nonnumeric = value };
+    }
+    unsafe extern "C" fn includes_unit(receiver: Id, _sel: Sel) -> bool {
+        unsafe { state(receiver).includes_unit }
+    }
+    unsafe extern "C" fn set_includes_unit(receiver: Id, _sel: Sel, value: bool) {
+        unsafe { state(receiver).includes_unit = value };
+    }
+    unsafe extern "C" fn includes_count(receiver: Id, _sel: Sel) -> bool {
+        unsafe { state(receiver).includes_count }
+    }
+    unsafe extern "C" fn set_includes_count(receiver: Id, _sel: Sel, value: bool) {
+        unsafe { state(receiver).includes_count = value };
+    }
+    unsafe extern "C" fn includes_actual_byte_count(receiver: Id, _sel: Sel) -> bool {
+        unsafe { state(receiver).includes_actual_byte_count }
+    }
+    unsafe extern "C" fn set_includes_actual_byte_count(receiver: Id, _sel: Sel, value: bool) {
+        unsafe { state(receiver).includes_actual_byte_count = value };
+    }
+    unsafe extern "C" fn is_adaptive(receiver: Id, _sel: Sel) -> bool {
+        unsafe { state(receiver).adaptive }
+    }
+    unsafe extern "C" fn set_adaptive(receiver: Id, _sel: Sel, value: bool) {
+        unsafe { state(receiver).adaptive = value };
+    }
+    unsafe extern "C" fn zero_pads_fraction_digits(receiver: Id, _sel: Sel) -> bool {
+        unsafe { state(receiver).zero_pads_fraction_digits }
+    }
+    unsafe extern "C" fn set_zero_pads_fraction_digits(receiver: Id, _sel: Sel, value: bool) {
+        unsafe { state(receiver).zero_pads_fraction_digits = value };
+    }
+    unsafe extern "C" fn formatting_context(receiver: Id, _sel: Sel) -> isize {
+        unsafe { state(receiver).formatting_context }
+    }
+    unsafe extern "C" fn set_formatting_context(receiver: Id, _sel: Sel, value: isize) {
+        unsafe { state(receiver).formatting_context = value };
+    }
+
+    pub(super) fn install() {
+        let formatter = objc::class::lookup(c"NSFormatter");
+        let class = corefoundation::base::register(
+            c"NSByteCountFormatter",
+            formatter,
+            size_of::<ByteCountBody>(),
+            false,
+        );
+        crate::define::class_methods!(class, {
+            "stringFromByteCount:countStyle:" => class_string_from_byte_count, c"@32@0:8q16q24";
+        });
+        crate::define::methods!(class, {
+            "init" => init, c"@16@0:8";
+            "dealloc" => dealloc, c"v16@0:8";
+            "stringFromByteCount:" => string_from_byte_count, c"@24@0:8q16";
+            "stringForObjectValue:" => string_for_object_value, c"@24@0:8@16";
+            "allowedUnits" => allowed_units, c"Q16@0:8";
+            "setAllowedUnits:" => set_allowed_units, c"v24@0:8Q16";
+            "countStyle" => count_style, c"q16@0:8";
+            "setCountStyle:" => set_count_style, c"v24@0:8q16";
+            "allowsNonnumericFormatting" => allows_nonnumeric, c"B16@0:8";
+            "setAllowsNonnumericFormatting:" => set_allows_nonnumeric, c"v20@0:8B16";
+            "includesUnit" => includes_unit, c"B16@0:8";
+            "setIncludesUnit:" => set_includes_unit, c"v20@0:8B16";
+            "includesCount" => includes_count, c"B16@0:8";
+            "setIncludesCount:" => set_includes_count, c"v20@0:8B16";
+            "includesActualByteCount" => includes_actual_byte_count, c"B16@0:8";
+            "setIncludesActualByteCount:" => set_includes_actual_byte_count, c"v20@0:8B16";
+            "isAdaptive" => is_adaptive, c"B16@0:8";
+            "setAdaptive:" => set_adaptive, c"v20@0:8B16";
+            "zeroPadsFractionDigits" => zero_pads_fraction_digits, c"B16@0:8";
+            "setZeroPadsFractionDigits:" => set_zero_pads_fraction_digits, c"v20@0:8B16";
+            "formattingContext" => formatting_context, c"q16@0:8";
+            "setFormattingContext:" => set_formatting_context, c"v24@0:8q16";
+        });
+    }
+}
+
+/// Register the formatter classes, so that a guest binding `_OBJC_CLASS_$_NSCalendar`
+/// or `_OBJC_CLASS_$_NSByteCountFormatter` gets the same class this module allocates from.
 pub fn install() {
     number_class();
     date_class();
     calendar_class();
     objc_api::install();
     number_api::install();
+    byte_count_api::install();
 }
 
 /// The C entry points, and the property keys that go with them.
@@ -2543,5 +2837,49 @@ mod tests {
         assert_eq!(first_weekday("DE"), 2);
         assert_eq!(first_weekday("FR"), 2);
         assert_eq!(first_weekday("JP"), 1);
+    }
+
+    #[test]
+    fn byte_count_formatter_formats_file_and_binary_counts() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let cls = objc::class::lookup(c"NSByteCountFormatter").expect("NSByteCountFormatter");
+        let fmt = objc::object::create_instance(cls, 0);
+        // SAFETY: live NSByteCountFormatter and registered selectors.
+        unsafe {
+            let init_fn: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let fmt = init_fn(fmt, objc::sel::get("init"));
+            let format_fn: unsafe extern "C" fn(Id, objc::sel::Sel, i64) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let class_format: unsafe extern "C" fn(Id, objc::sel::Sel, i64, isize) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let set_style: unsafe extern "C" fn(Id, objc::sel::Sel, isize) =
+                std::mem::transmute(objc::msg::entry());
+            let set_bool: unsafe extern "C" fn(Id, objc::sel::Sel, bool) =
+                std::mem::transmute(objc::msg::entry());
+
+            let zero = format_fn(fmt, objc::sel::get("stringFromByteCount:"), 0);
+            assert_eq!(crate::string::bytes(zero), b"Zero KB");
+
+            let file_mb = class_format(
+                objc::class::ptr(cls) as Id,
+                objc::sel::get("stringFromByteCount:countStyle:"),
+                1_500_000,
+                0,
+            );
+            assert_eq!(crate::string::bytes(file_mb), b"1.5 MB");
+
+            set_style(fmt, objc::sel::get("setCountStyle:"), 1); // Memory (1024)
+            let mem_mb = format_fn(fmt, objc::sel::get("stringFromByteCount:"), 1024 * 1024);
+            assert_eq!(crate::string::bytes(mem_mb), b"1 MB");
+
+            set_bool(fmt, objc::sel::get("setIncludesActualByteCount:"), true);
+            let with_actual = format_fn(fmt, objc::sel::get("stringFromByteCount:"), 2048);
+            assert_eq!(crate::string::bytes(with_actual), b"2 KB (2048 bytes)");
+
+            objc::arc::release(fmt);
+        }
+        objc::arc::pool_pop(pool);
     }
 }

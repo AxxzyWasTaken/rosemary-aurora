@@ -155,10 +155,11 @@ fn theme() -> &'static Theme {
     }
 }
 
-/// Follow the desktop's theme; true when it flipped. An unknown theme keeps
-/// the light chrome.
+/// Follow the desktop's theme; true when it flipped. Shares the resolver in
+/// `corefoundation::preferences` so window chrome and `NSAppearance` always
+/// agree (including Hyprland/GTK dark-mode fallbacks and `ROSEMARY_APPEARANCE`).
 fn follow_system_theme() -> bool {
-    let dark = sdl3::video::system_theme() == sdl3::video::SystemTheme::Dark;
+    let dark = corefoundation::preferences::prefers_dark_appearance();
     DARK.swap(dark, Ordering::Relaxed) != dark
 }
 
@@ -270,6 +271,19 @@ fn overlays_buttons(config: Config, facts: &Facts) -> bool {
     facts.full_size
         && overlaid_titlebar_height(config, facts.titled, facts.fullscreen) > 0.0
         && (facts.closable || facts.miniaturizable || facts.resizable)
+}
+
+/// Bottom edge (in window points) of the draggable titlebar band for SDL's
+/// hit test: includes the overlaid full-size titlebar height so
+/// `NSWindowStyleMaskFullSizeContentView` windows remain draggable even when
+/// `inset == 0.0` (no menu strip) or when a menu strip sits above the overlaid
+/// titlebar.
+fn drag_bottom_for(config: Config, facts: &Facts, inset: f32, overlaid: bool) -> f32 {
+    let extra = match overlaid {
+        true => overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32,
+        false => 0.0,
+    };
+    inset + extra
 }
 
 /// A window's chrome, painted: the top rows of its presentation.
@@ -1056,6 +1070,16 @@ pub(crate) fn pump() {
                 true,
                 false,
             );
+            if rounded && inset > 0.0 {
+                chrome::corners::stroke_top_rim(
+                    &mut pixels,
+                    size.0 as usize,
+                    size.1 as usize,
+                    size.0 as usize * 4,
+                    radius,
+                    theme.window_border,
+                );
+            }
             let generation = existing.map_or(1, |c| c.generation + 1);
             let overlay = titlebar
                 .as_ref()
@@ -1070,13 +1094,26 @@ pub(crate) fn pump() {
                 .chain(&strip_layout.parts)
                 .map(|(_, rect)| *rect)
                 .collect();
-            let pixels = Arc::new(Pixels {
-                width: size.0,
-                height: size.1,
-                pixels,
-                generation,
-                radius,
-            });
+            let pixels = if inset > 0.0 {
+                Arc::new(Pixels {
+                    width: size.0,
+                    height: size.1,
+                    pixels,
+                    generation,
+                    radius,
+                })
+            } else {
+                // Full-size content window with no top strip: keep zero rows
+                // so nothing opaque is composited over the app's custom
+                // titlebar while preserving the rounded-corner radius.
+                Arc::new(Pixels {
+                    width: 0,
+                    height: 0,
+                    pixels: Vec::new(),
+                    generation,
+                    radius,
+                })
+            };
             chromes.insert(
                 window as usize,
                 Chrome {
@@ -1102,16 +1139,20 @@ pub(crate) fn pump() {
         let Some((pixels, controls)) = painted else {
             continue;
         };
-        if revealed || inset <= 0.0 {
+        if revealed || (inset <= 0.0 && !overlaid) {
             // The content fills the window; nothing is composited over it.
             forget_sdl(sdl);
             continue;
         }
-        PIXELS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
-            .insert(sdl as usize, pixels);
+        if inset > 0.0 || rounded {
+            PIXELS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(sdl as usize, pixels);
+        } else if let Some(map) = PIXELS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&(sdl as usize));
+        }
         if config.decorations == Decorations::Client {
             let wayland = sdl3::video::wayland_surface(sdl);
             if let Some((display, _)) = wayland {
@@ -1120,7 +1161,7 @@ pub(crate) fn pump() {
             let map = HitMap {
                 width: width as f32,
                 height: height as f32,
-                drag_bottom: inset,
+                drag_bottom: drag_bottom_for(config, &facts, inset, overlaid),
                 controls,
                 resizable: facts.resizable,
                 surface: wayland.map_or(0, |(_, surface)| surface as usize),
@@ -2800,5 +2841,63 @@ mod tests {
         assert!(!parse_opaque(Some("")));
         assert!(!parse_opaque(Some("0")));
         assert!(!parse_opaque(Some("false")));
+    }
+
+    #[test]
+    fn full_size_content_overlaid_windows_keep_titlebar_drag_and_resize_hit_testing() {
+        use sdl3::video::HitTestResult as R;
+        let client_none = Config::parse(None, Some("none"));
+        let client_strip = Config::parse(None, Some("titlebar"));
+        let titlebar = theme().titlebar_height;
+        let strip = theme().strip_height;
+        let facts = Facts {
+            titled: true,
+            closable: true,
+            miniaturizable: true,
+            resizable: true,
+            shown: true,
+            full_size: true,
+            titlebar_color: Some([0x1e, 0x1e, 0x20, 0xff]),
+            ..Facts::default()
+        };
+        assert!(overlays_buttons(client_none, &facts));
+        assert_eq!(rows(client_none, &facts), (0.0, 0.0));
+        assert_eq!(drag_bottom_for(client_none, &facts, 0.0, true), titlebar);
+        assert_eq!(
+            drag_bottom_for(client_strip, &facts, strip, true),
+            strip + titlebar
+        );
+
+        let key = 0x5eee_usize;
+        HIT_MAPS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                key,
+                HitMap {
+                    width: 800.0,
+                    height: 600.0,
+                    drag_bottom: drag_bottom_for(client_none, &facts, 0.0, true),
+                    controls: vec![
+                        Rect::new(8.0, 8.0, 12.0, 12.0),
+                        Rect::new(28.0, 8.0, 12.0, 12.0),
+                        Rect::new(48.0, 8.0, 12.0, 12.0),
+                    ],
+                    resizable: true,
+                    surface: 0,
+                },
+            );
+        let at = |x, y| {
+            let point = sdl3::video::Point { x, y };
+            // SAFETY: synthetic window key used only for HitMap lookup.
+            unsafe { hit_test(key as sdl3::Window, &point, std::ptr::null_mut()) }
+        };
+        assert_eq!(at(400, 14), R::Draggable, "transparent full-size titlebar drags");
+        assert_eq!(at(14, 14), R::Normal, "overlaid close light is clickable");
+        assert_eq!(at(54, 14), R::Normal, "overlaid zoom light is clickable");
+        assert_eq!(at(400, 40), R::Normal, "below overlaid titlebar belongs to content");
+        assert_eq!(at(799, 599), R::ResizeBottomRight, "edges still resize");
+        HIT_MAPS.lock().unwrap().as_mut().unwrap().remove(&key);
     }
 }

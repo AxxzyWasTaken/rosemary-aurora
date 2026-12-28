@@ -18,7 +18,20 @@ fn register<T: 'static>(
     name: &'static std::ffi::CStr,
     superclass: &'static Class,
 ) -> &'static Class {
-    crate::base::note_type_class(superclass);
+    // Note the immutable root (`NSArray`, `NSDictionary`, `NSSet`, `NSData`)
+    // when `superclass` is the mutable half of a `mutable_pair`, so
+    // `CFGetTypeID` recognizes immutable subclasses such as
+    // `NSConstantDictionary` and Swift's bridged collection classes too.
+    let root = match superclass.superclass() {
+        Some(parent)
+            if objc::class::lookup(c"NSObject")
+                .is_none_or(|nsobject| !std::ptr::eq(parent, nsobject)) =>
+        {
+            parent
+        }
+        _ => superclass,
+    };
+    crate::base::note_type_class(root);
     crate::boxed::register::<T>(name, Some(superclass), false)
 }
 
