@@ -1,7 +1,5 @@
 # Rosemary Aurora (Apple Silicon Linux Fork)
 
-> **One-command setup for macOS Roblox on Apple Silicon Linux:** see **[AxxzyWasTaken/aurora-roblox](https://github.com/AxxzyWasTaken/aurora-roblox)** for the automated installer, tuned Quadra configuration, Retina 2x + 4x MSAA defaults, and optional `rosemary.ko` kernel module setup.
-
 This repository (`AxxzyWasTaken/rosemary-aurora`) is an Apple Silicon / Aurora Linux fork of [QuadraHQ/rosemary-fork](https://github.com/QuadraHQ/rosemary-fork) (`quadra-vr`), which itself builds on [microlift/rosemary](https://github.com/microlift/rosemary). Like upstream, the userspace runtime is licensed under **GPL-3.0-only** ([`LICENSE`](LICENSE)) and the Linux kernel module under `kernel/linux` is licensed under **GPL-2.0-only**.
 
 ## What This Fork Adds for Apple Silicon Linux
@@ -31,7 +29,7 @@ RUSTFLAGS="-C target-cpu=native" CFLAGS="-march=native" CXXFLAGS="-march=native"
   cargo build --bin rosemary --profile fullnative
 ```
 
-Or use the provided `./build_fullnative.sh` script (add `-C link-arg=-fuse-ld=mold` to `RUSTFLAGS` if `mold` is installed). For full Roblox setup with Quadra, tuned defaults, and optional `rosemary.ko`, use **[AxxzyWasTaken/aurora-roblox](https://github.com/AxxzyWasTaken/aurora-roblox)**.
+Or use the provided `./build_fullnative.sh` script (add `-C link-arg=-fuse-ld=mold` to `RUSTFLAGS` if `mold` is installed).
 
 ---
 
