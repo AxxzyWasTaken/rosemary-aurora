@@ -19,6 +19,10 @@ const SUCCESS: IOReturn = 0;
 /// `kIOReturnNoDevice`. The honest failure for a lookup in an empty registry,
 /// and distinct from `kIOReturnError` so a caller that tells them apart can.
 const NO_DEVICE: IOReturn = 0xe000_02c0u32 as i32;
+/// `kIOReturnBadArgument`.
+const BAD_ARGUMENT: IOReturn = 0xe000_02c2u32 as i32;
+/// `io_name_t` buffer length in `<IOKit/IOTypes.h>`.
+const IO_NAME_LEN: usize = 128;
 
 /// Iterator handles are kept separate from the positive SDL instance ids used
 /// as synthetic `io_service_t`s.
@@ -279,6 +283,26 @@ pub unsafe extern "C" fn IORegistryEntryGetRegistryEntryID(
     }
 }
 
+/// `kern_return_t IORegistryEntryGetName(io_registry_entry_t, io_name_t)`.
+pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_char) -> KernReturn {
+    if name.is_null() {
+        return BAD_ARGUMENT;
+    }
+    let Some(device) = crate::api::device_for_service(entry) else {
+        // SAFETY: `io_name_t` is a writable 128-byte char buffer.
+        unsafe { name.write(0) };
+        return NO_DEVICE;
+    };
+    let bytes = device.name.as_bytes();
+    let len = bytes.len().min(IO_NAME_LEN - 1);
+    // SAFETY: caller provides an `io_name_t` (`char[128]`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), name, len);
+        name.add(len).write(0);
+    }
+    SUCCESS
+}
+
 fn property(device: &crate::hid::Device, key: &[u8]) -> CFTypeRef {
     let number = |value: i64| collections::new_number(collections::Number::Integer(value));
     match key {
@@ -469,6 +493,9 @@ struct NotificationPort {
     /// The run loop source `IONotificationPortGetRunLoopSource` answers,
     /// made on first request and owned by the port.
     source: CFTypeRef,
+    /// Dispatch queue set by `IONotificationPortSetDispatchQueue`, retained
+    /// until replaced or the port is destroyed.
+    queue: objc::object::Id,
 }
 
 /// `IONotificationPortRef IONotificationPortCreate(mach_port_t)`.
@@ -479,6 +506,7 @@ struct NotificationPort {
 pub unsafe extern "C" fn IONotificationPortCreate(_port: u32) -> *mut c_void {
     Box::into_raw(Box::new(NotificationPort {
         source: std::ptr::null(),
+        queue: std::ptr::null_mut(),
     }))
     .cast()
 }
@@ -497,6 +525,28 @@ pub unsafe extern "C" fn IONotificationPortDestroy(port: *mut c_void) {
             corefoundation::api::CFRunLoopSourceInvalidate(port.source);
             corefoundation::api::CFRelease(port.source);
         }
+    }
+    if !port.queue.is_null() {
+        objc::arc::release(port.queue);
+    }
+}
+
+/// `void IONotificationPortSetDispatchQueue(IONotificationPortRef, dispatch_queue_t)`.
+pub unsafe extern "C" fn IONotificationPortSetDispatchQueue(
+    port: *mut c_void,
+    queue: objc::object::Id,
+) {
+    if port.is_null() {
+        return;
+    }
+    // SAFETY: a port `IONotificationPortCreate` made.
+    let port = unsafe { &mut *port.cast::<NotificationPort>() };
+    if !queue.is_null() {
+        objc::arc::retain(queue);
+    }
+    let old = std::mem::replace(&mut port.queue, queue);
+    if !old.is_null() {
+        objc::arc::release(old);
     }
 }
 
@@ -700,6 +750,55 @@ pub unsafe extern "C" fn IOServiceAddMatchingNotification(
     SUCCESS
 }
 
+/// `kern_return_t IOServiceAddInterestNotification(port, service, interestType,
+/// callback, refCon, io_object_t *)`.
+pub unsafe extern "C" fn IOServiceAddInterestNotification(
+    _port: *mut c_void,
+    service: IoObject,
+    _interest_type: *const c_char,
+    _callback: *const c_void,
+    _refcon: *mut c_void,
+    notification: *mut IoObject,
+) -> KernReturn {
+    if service == 0 {
+        if !notification.is_null() {
+            // SAFETY: caller's out-parameter.
+            unsafe { notification.write(0) };
+        }
+        return NO_DEVICE;
+    }
+    if !notification.is_null() {
+        // SAFETY: caller's out-parameter; `IOObjectRelease` accepts this handle.
+        unsafe { notification.write(service) };
+    }
+    SUCCESS
+}
+
+/// `kern_return_t IOServiceOpen(service, owningTask, type, io_connect_t *)`.
+///
+/// Refused because no kernel user-client drivers are exposed here.
+pub unsafe extern "C" fn IOServiceOpen(
+    _service: IoObject,
+    _owning_task: u32,
+    _kind: u32,
+    connect: *mut IoObject,
+) -> KernReturn {
+    if !connect.is_null() {
+        // SAFETY: caller's out-parameter.
+        unsafe { connect.write(0) };
+    }
+    UNSUPPORTED
+}
+
+/// `kern_return_t IOServiceClose(io_connect_t)`.
+pub unsafe extern "C" fn IOServiceClose(connect: IoObject) -> KernReturn {
+    match connect {
+        0 => BAD_ARGUMENT,
+        ROOT_POWER_DOMAIN => SUCCESS,
+        _ => NO_DEVICE,
+    }
+}
+
 /// `void IODispatchCalloutFromMessage(void *unused, mach_msg_header_t *, void *reference)`.
 ///
 /// Nothing here delivers an IOKit message, so there is never one to dispatch.
@@ -750,6 +849,7 @@ exports::exports! {
         "IOObjectIsEqualTo" => IOObjectIsEqualTo,
         "IORegistryEntryFromPath" => IORegistryEntryFromPath,
         "IORegistryEntryGetParentEntry" => IORegistryEntryGetParentEntry,
+        "IORegistryEntryGetName" => IORegistryEntryGetName,
         "IORegistryEntryGetRegistryEntryID" => IORegistryEntryGetRegistryEntryID,
         "IORegistryEntryCreateCFProperty" => IORegistryEntryCreateCFProperty,
         "IORegistryEntryCreateCFProperties" => IORegistryEntryCreateCFProperties,
@@ -757,7 +857,11 @@ exports::exports! {
         "IONotificationPortCreate" => IONotificationPortCreate,
         "IONotificationPortDestroy" => IONotificationPortDestroy,
         "IONotificationPortGetMachPort" => IONotificationPortGetMachPort,
+        "IONotificationPortSetDispatchQueue" => IONotificationPortSetDispatchQueue,
         "IOServiceAddMatchingNotification" => IOServiceAddMatchingNotification,
+        "IOServiceAddInterestNotification" => IOServiceAddInterestNotification,
+        "IOServiceOpen" => IOServiceOpen,
+        "IOServiceClose" => IOServiceClose,
         "IODispatchCalloutFromMessage" => IODispatchCalloutFromMessage,
         "IONotificationPortGetRunLoopSource" => IONotificationPortGetRunLoopSource,
         // `IOMainPort` is the same call under the name macOS 12 gave it.
@@ -771,5 +875,59 @@ exports::exports! {
         "IORegisterForSystemPower" => IORegisterForSystemPower,
         "IODeregisterForSystemPower" => IODeregisterForSystemPower,
         "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_port_dispatch_queue_and_service_lifecycle() {
+        unsafe {
+            let port = IONotificationPortCreate(0);
+            assert!(!port.is_null());
+            IONotificationPortSetDispatchQueue(port, std::ptr::null_mut());
+            IONotificationPortDestroy(port);
+
+            let mut name = [1 as c_char; IO_NAME_LEN];
+            assert_eq!(IORegistryEntryGetName(0, name.as_mut_ptr()), NO_DEVICE);
+            assert_eq!(name[0], 0);
+            assert_eq!(
+                IORegistryEntryGetName(0, std::ptr::null_mut()),
+                BAD_ARGUMENT
+            );
+
+            let mut connect = 42;
+            assert_eq!(IOServiceOpen(1, 0, 0, &mut connect), UNSUPPORTED);
+            assert_eq!(connect, 0);
+            assert_eq!(IOServiceClose(ROOT_POWER_DOMAIN), SUCCESS);
+            assert_eq!(IOServiceClose(0), BAD_ARGUMENT);
+
+            let mut notifier = 0;
+            assert_eq!(
+                IOServiceAddInterestNotification(
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut notifier,
+                ),
+                NO_DEVICE
+            );
+            assert_eq!(
+                IOServiceAddInterestNotification(
+                    std::ptr::null_mut(),
+                    ROOT_POWER_DOMAIN,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut notifier,
+                ),
+                SUCCESS
+            );
+            assert_eq!(notifier, ROOT_POWER_DOMAIN);
+        }
     }
 }
