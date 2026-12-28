@@ -505,6 +505,8 @@ pub(crate) fn install() {
         "interpretKeyEvents:" => interpret_key_events, c"v24@0:8@16";
         "tryToPerform:with:" => try_to_perform, c"c32@0:8:16@24";
         "doCommandBySelector:" => do_command_by_selector, c"v24@0:8:16";
+        "encodeRestorableStateWithCoder:" => ignored_sender, c"v24@0:8@16";
+        "restoreStateWithCoder:" => ignored_sender, c"v24@0:8@16";
     });
     let application = objc::class::lookup(c"NSApplication").expect("declared before its methods");
     methods!(application, {

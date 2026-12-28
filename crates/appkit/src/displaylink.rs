@@ -267,6 +267,7 @@ unsafe extern "C" fn display_link_with_target(
         (*object).range = FrameRateRange::default();
         (*object).paused = 0;
         (*object).invalidated = 0;
+        (*object).due = 0.0;
     }
     objc::arc::autorelease(object as Id)
 }

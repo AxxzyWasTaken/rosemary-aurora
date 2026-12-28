@@ -2816,6 +2816,20 @@ unsafe extern "C" fn make_key_window(receiver: Id, _sel: Sel) {
     }
 }
 
+/// `-becomeKeyWindow`: AppKit's notification entry point when a window becomes key.
+unsafe extern "C" fn become_key_window(receiver: Id, _sel: Sel) {
+    become_key(receiver);
+}
+
+/// `-resignKeyWindow`: clear key status on this window and notify its delegate
+/// (`windowDidResignKey:`) and observers.
+unsafe extern "C" fn resign_key_window(receiver: Id, _sel: Sel) {
+    if crate::event::forget(&KEY, receiver) {
+        follow_keys_with_text_input(receiver);
+    }
+    crate::event::resign_key(receiver);
+}
+
 unsafe extern "C" fn order_front_regardless(receiver: Id, _sel: Sel) {
     order_front(receiver, false);
 }
@@ -5190,6 +5204,8 @@ pub(crate) fn install() {
         "setTitle:" => set_title, c"v24@0:8@16";
         "makeKeyAndOrderFront:" => make_key_and_order_front, c"v24@0:8@16";
         "makeKeyWindow" => make_key_window, c"v16@0:8";
+        "becomeKeyWindow" => become_key_window, c"v16@0:8";
+        "resignKeyWindow" => resign_key_window, c"v16@0:8";
         "makeMainWindow" => make_main_window, c"v16@0:8";
         // Private. The number is SDL's window id and cannot be reassigned;
         // Gecko sets -1 then the old number back to reset a reshown popup in
@@ -7023,5 +7039,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn window_handles_key_state_and_restorable_state_selectors() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSWindow").expect("NSWindow");
+        for selector in [
+            "becomeKeyWindow",
+            "resignKeyWindow",
+            "encodeRestorableStateWithCoder:",
+            "restoreStateWithCoder:",
+        ] {
+            assert!(
+                class.method(objc::sel::get(selector)).is_some(),
+                "NSWindow missing -{selector}"
+            );
+        }
+
+        let window = objc::object::create_instance(class, 0);
+        // SAFETY: both selectors are `void (id, SEL)` on this window.
+        unsafe {
+            become_key_window(window, objc::sel::get("becomeKeyWindow"));
+            assert_eq!(key_window(), window);
+            resign_key_window(window, objc::sel::get("resignKeyWindow"));
+            assert_ne!(key_window(), window);
+        }
+        objc::arc::release(window);
     }
 }

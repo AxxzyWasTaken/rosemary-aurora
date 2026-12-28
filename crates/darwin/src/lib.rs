@@ -101,6 +101,8 @@ pub mod rosemary;
 pub mod sandbox;
 pub mod sched;
 pub mod select;
+#[cfg(not(target_os = "macos"))]
+pub mod sem;
 pub mod shm;
 pub mod signal;
 pub mod sip;
@@ -437,6 +439,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     uuid::MODULE,
     callback::MODULE,
     rlimit::MODULE,
+    sem::MODULE,
     shm::MODULE,
     oslog::MODULE,
     backtrace::MODULE,

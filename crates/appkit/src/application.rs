@@ -1429,6 +1429,18 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::for_program()
 }
 
+/// `-addWindowsItem:title:filename:` / `-changeWindowsItem:title:filename:`:
+/// Window menu maintenance. Accepted and ignored because Rosemary manages the
+/// window list directly.
+unsafe extern "C" fn ignored_windows_item(
+    _receiver: Id,
+    _sel: Sel,
+    _window: Id,
+    _title: Id,
+    _is_filename: u8,
+) {
+}
+
 /// `NSUserInterfaceLayoutDirectionLeftToRight`.
 const LEFT_TO_RIGHT: isize = 0;
 
@@ -1482,6 +1494,10 @@ pub(crate) fn install() {
         "setServicesMenu:" => set_menu_for, c"v24@0:8@16";
         "windowsMenu" => menu_for, c"@16@0:8";
         "setWindowsMenu:" => set_menu_for, c"v24@0:8@16";
+        "addWindowsItem:title:filename:" => ignored_windows_item, c"v36@0:8@16@24c32";
+        "changeWindowsItem:title:filename:" => ignored_windows_item, c"v36@0:8@16@24c32";
+        "removeWindowsItem:" => ignored_sender, c"v24@0:8@16";
+        "updateWindowsItem:" => ignored_sender, c"v24@0:8@16";
         "helpMenu" => menu_for, c"@16@0:8";
         "setHelpMenu:" => set_menu_for, c"v24@0:8@16";
         "dockMenu" => menu_for, c"@16@0:8";
@@ -2007,6 +2023,23 @@ mod tests {
         objc::arc::pool_pop(outer);
         loop_.remove_source(&source, corefoundation::runloop::DEFAULT_MODE);
         objc::arc::release(object);
+    }
+
+    #[test]
+    fn windows_menu_item_selectors_are_recognized_on_application() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSApplication").expect("NSApplication");
+        for name in [
+            "addWindowsItem:title:filename:",
+            "changeWindowsItem:title:filename:",
+            "removeWindowsItem:",
+            "updateWindowsItem:",
+        ] {
+            assert!(
+                class.method(objc::sel::get(name)).is_some(),
+                "NSApplication must respond to {name}"
+            );
+        }
     }
 }
 
