@@ -225,9 +225,32 @@ pub(super) unsafe extern "C" fn new_library_with_source(
     error: *mut Id,
 ) -> Id {
     // SAFETY: a guest `NSString`, and an options object or nil.
-    let (source, macros) = unsafe { source_inputs(source, options) };
+    let (source, snapshot) = unsafe { source_inputs_with_options(source, options) };
     // SAFETY: the caller's error slot.
-    unsafe { library_from_source(receiver, source.as_deref(), &macros, error) }
+    unsafe { library_from_source_with_options(receiver, source.as_deref(), &snapshot, error) }
+}
+
+/// What `newLibraryWithSource:options:` reads of its arguments: the source's
+/// bytes, `None` for nil, and the full [`gpucompiler::CompileOptionsSnapshot`].
+///
+/// # Safety
+///
+/// `source` must be null or an `NSString`, `options` null or an object.
+pub(super) unsafe fn source_inputs_with_options(
+    source: Id,
+    options: Id,
+) -> (Option<Vec<u8>>, gpucompiler::CompileOptionsSnapshot) {
+    // SAFETY: the caller's contract.
+    let source = (!source.is_null()).then(|| unsafe { foundation::string::bytes(source) });
+    let snapshot = if object::is_kind(options, c"MTLCompileOptions") {
+        // SAFETY: an options object of this crate's.
+        gpucompiler::CompileOptionsSnapshot::from_compile_options(unsafe {
+            object::body::<crate::pipeline::CompileOptions>(options)
+        })
+    } else {
+        gpucompiler::CompileOptionsSnapshot::default()
+    };
+    (source, snapshot)
 }
 
 /// What `newLibraryWithSource:options:` reads of its arguments: the source's
@@ -236,21 +259,14 @@ pub(super) unsafe extern "C" fn new_library_with_source(
 /// # Safety
 ///
 /// `source` must be null or an `NSString`, `options` null or an object.
+#[allow(dead_code)]
 pub(super) unsafe fn source_inputs(
     source: Id,
     options: Id,
 ) -> (Option<Vec<u8>>, Vec<(String, String)>) {
     // SAFETY: the caller's contract.
-    let source = (!source.is_null()).then(|| unsafe { foundation::string::bytes(source) });
-    let macros = if object::is_kind(options, c"MTLCompileOptions") {
-        // SAFETY: an options object of this crate's.
-        unsafe { object::body::<crate::pipeline::CompileOptions>(options) }
-            .macros
-            .clone()
-    } else {
-        Vec::new()
-    };
-    (source, macros)
+    let (source, snapshot) = unsafe { source_inputs_with_options(source, options) };
+    (source, snapshot.macros)
 }
 
 /// `newLibraryWithSource:options:error:` over the inputs it read.
@@ -258,12 +274,31 @@ pub(super) unsafe fn source_inputs(
 /// # Safety
 ///
 /// `receiver` must be an `RosemaryMTLDevice`, and `error` null or writable.
+#[cfg(test)]
 pub(super) unsafe fn library_from_source(
     receiver: Id,
     source: Option<&[u8]>,
     macros: &[(String, String)],
     error: *mut Id,
 ) -> Id {
+    let snapshot = gpucompiler::CompileOptionsSnapshot::from_macros(macros);
+    // SAFETY: the caller's contract.
+    unsafe { library_from_source_with_options(receiver, source, &snapshot, error) }
+}
+
+/// `newLibraryWithSource:options:error:` over the source bytes and captured
+/// `MTLCompileOptions` snapshot.
+///
+/// # Safety
+///
+/// `receiver` must be an `RosemaryMTLDevice`, and `error` null or writable.
+pub(super) unsafe fn library_from_source_with_options(
+    receiver: Id,
+    source: Option<&[u8]>,
+    options: &gpucompiler::CompileOptionsSnapshot,
+    error: *mut Id,
+) -> Id {
+    let macros = options.macros.as_slice();
     if !error.is_null() {
         // SAFETY: the caller's contract.
         unsafe { *error = std::ptr::null_mut() };
@@ -291,6 +326,11 @@ pub(super) unsafe fn library_from_source(
     dump_source_library(source);
     let force_psb = std::env::var("ROSEMARY_FORCE_LLVM_PSB").as_deref() == Ok("1");
     let gpu_supports_bda = gpu_of(receiver).is_some_and(|gpu| gpu.buffer_device_address);
+    let gpucompiler_policy = gpucompiler::GpuCompilerPolicy::from_env();
+
+    if gpucompiler_policy == gpucompiler::GpuCompilerPolicy::Force {
+        return compile_gpucompiler_library(receiver, source, options, target, error);
+    }
 
     if force_psb {
         if !gpu_supports_bda {
@@ -324,7 +364,8 @@ pub(super) unsafe fn library_from_source(
         }
         Err(translation_error) => {
             if gpu_supports_bda {
-                let psb_lib = compile_psb_library(receiver, source, macros, target, error);
+                let mut psb_err = std::ptr::null_mut();
+                let psb_lib = compile_psb_library(receiver, source, macros, target, &mut psb_err);
                 if !psb_lib.is_null() {
                     if !error.is_null() {
                         // SAFETY: caller's error slot.
@@ -332,7 +373,39 @@ pub(super) unsafe fn library_from_source(
                     }
                     return psb_lib;
                 }
+                if gpucompiler_policy == gpucompiler::GpuCompilerPolicy::Auto
+                    && gpucompiler::is_runtime_available()
+                {
+                    let mut gc_err = std::ptr::null_mut();
+                    let gc_lib =
+                        compile_gpucompiler_library(receiver, source, options, target, &mut gc_err);
+                    if !gc_lib.is_null() {
+                        if !error.is_null() {
+                            // SAFETY: caller's error slot.
+                            unsafe { *error = std::ptr::null_mut() };
+                        }
+                        return gc_lib;
+                    }
+                }
+                if !error.is_null() {
+                    // SAFETY: caller's error slot.
+                    unsafe { *error = psb_err };
+                }
                 return std::ptr::null_mut();
+            }
+            if gpucompiler_policy == gpucompiler::GpuCompilerPolicy::Auto
+                && gpucompiler::is_runtime_available()
+            {
+                let mut gc_err = std::ptr::null_mut();
+                let gc_lib =
+                    compile_gpucompiler_library(receiver, source, options, target, &mut gc_err);
+                if !gc_lib.is_null() {
+                    if !error.is_null() {
+                        // SAFETY: caller's error slot.
+                        unsafe { *error = std::ptr::null_mut() };
+                    }
+                    return gc_lib;
+                }
             }
             return fail_library(error, &translation_error.to_string());
         }
@@ -393,6 +466,34 @@ fn should_fallback_to_psb(translated: &metal_translate::TranslatedLibrary) -> bo
             && rejected.reason.contains("has no defined value for function");
         !deferred_for_constants
     })
+}
+
+/// Compile MSL source through Apple's `GPUCompiler.framework` fallback backend
+/// (`libGPUCompilerImplLazy.dylib` -> AIR -> `metal_translate::air` -> SPIR-V)
+/// with persistent on-disk AIR/SPIR-V caching.
+fn compile_gpucompiler_library(
+    receiver: Id,
+    source: &str,
+    options: &gpucompiler::CompileOptionsSnapshot,
+    target: &'static metal_translate::TargetProfile,
+    error: *mut Id,
+) -> Id {
+    let result = match gpucompiler::compile_msl_via_apple_gpucompiler(source, options, target) {
+        Ok(result) => result,
+        Err(message) => return fail_library(error, &message),
+    };
+    let input = (!result.translated.function_constants.is_empty()).then(|| LibraryInput::Air {
+        modules: result.modules,
+        entry_modules: result.entry_modules,
+    });
+    let library = retain_library(receiver, result.translated, input, Some(target));
+    if library.is_null() {
+        return fail_library(
+            error,
+            "an entry point requires a feature the Vulkan device did not enable",
+        );
+    }
+    library
 }
 
 /// Compile MSL source into a lazy PhysicalStorageBuffer64 `MTLLibrary`.
