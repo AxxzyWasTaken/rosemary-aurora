@@ -492,6 +492,7 @@ pub(super) struct KernelPlan {
     pub uses_workgroup_mem: bool,
     pub uses_bindless_textures: bool,
     pub uses_ray_query: bool,
+    pub ray_query_slots: BTreeSet<u32>,
 }
 
 impl KernelPlan {
@@ -510,6 +511,7 @@ impl KernelPlan {
         let mut uses_workgroup_mem = false;
         let mut uses_bindless_textures = false;
         let mut uses_ray_query = false;
+        let mut ray_query_slots: BTreeSet<u32> = BTreeSet::new();
 
         fn dfs(
             module: &PsbModule,
@@ -523,6 +525,7 @@ impl KernelPlan {
             uses_workgroup_mem: &mut bool,
             uses_bindless_textures: &mut bool,
             uses_ray_query: &mut bool,
+            ray_query_slots: &mut BTreeSet<u32>,
         ) {
             if !visited.insert(ctx.clone()) {
                 return;
@@ -577,6 +580,12 @@ impl KernelPlan {
                             }
                             if name.starts_with("__rosemary_rq_") {
                                 *uses_ray_query = true;
+                                let slot = args
+                                    .first()
+                                    .and_then(Operand::as_const)
+                                    .and_then(Constant::as_u128)
+                                    .unwrap_or(0) as u32;
+                                ray_query_slots.insert(slot);
                             }
                             if (name.contains("atomic_")
                                 || name.starts_with("llvm.memcpy.")
@@ -606,6 +615,7 @@ impl KernelPlan {
                                     uses_workgroup_mem,
                                     uses_bindless_textures,
                                     uses_ray_query,
+                                    ray_query_slots,
                                 );
                             }
                         }
@@ -635,6 +645,7 @@ impl KernelPlan {
             &mut uses_workgroup_mem,
             &mut uses_bindless_textures,
             &mut uses_ray_query,
+            &mut ray_query_slots,
         );
 
         // 2. Compute own scratch frame size for every reachable FuncContext.
@@ -749,6 +760,7 @@ impl KernelPlan {
             uses_workgroup_mem,
             uses_bindless_textures,
             uses_ray_query,
+            ray_query_slots,
         })
     }
 }
@@ -900,8 +912,6 @@ pub(super) struct FnEmitCtx<'a> {
     pub values: HashMap<ValueId, u32>,
     /// SPIR-V `OpVariable Function` ID + element [`SpvType`] for each `TypedLocal` alloca.
     pub typed_locals: HashMap<ValueId, (u32, SpvType)>,
-    /// SPIR-V `OpVariable Function` ID for each `OpTypeRayQueryKHR` slot used in this function.
-    pub ray_query_vars: HashMap<u32, u32>,
     /// SPIR-V entry label for each IR [`BlockId`].
     pub block_entry_labels: HashMap<BlockId, u32>,
     /// SPIR-V exit label for each IR [`BlockId`] (updated whenever mid-block
@@ -948,7 +958,7 @@ pub(super) struct PsbEmitter<'a> {
     pub sampled_img_ty: Option<u32>,
     pub as_ty: Option<u32>,
     pub rq_ty: Option<u32>,
-    pub ptr_fn_rq_ty: Option<u32>,
+    pub ray_query_vars: HashMap<u32, u32>,
     pub mat4x3_ty: Option<u32>,
     pub builtins: HashMap<BuiltIn, u32>,
     pub func_ids: HashMap<FuncContext, u32>,
@@ -1011,7 +1021,7 @@ impl<'a> PsbEmitter<'a> {
             sampled_img_ty: None,
             as_ty: None,
             rq_ty: None,
-            ptr_fn_rq_ty: None,
+            ray_query_vars: HashMap::new(),
             mat4x3_ty: None,
             builtins: HashMap::new(),
             func_ids: HashMap::new(),
@@ -1200,17 +1210,26 @@ impl<'a> PsbEmitter<'a> {
 
         // Ray query capability, extension, and opaque types (emitted ONLY when
         // this kernel actually invokes `__rosemary_rq_*` intrinsics).
+        // Allocate `OpTypeRayQueryKHR` variables in `StorageClass::Private` so
+        // non-inlined helpers (e.g. IFT dispatchers or traversal wrappers) share
+        // the exact same ray-query state as their caller!
         if self.plan.uses_ray_query {
             self.require_capability(Capability::RayQueryKHR);
             self.require_extension("SPV_KHR_ray_query");
             let as_ty = self.builder.type_acceleration_structure_khr();
             let rq_ty = self.builder.type_ray_query_khr();
-            let ptr_fn_rq_ty = self
+            let ptr_priv_rq_ty = self
                 .builder
-                .type_pointer(None, StorageClass::Function, rq_ty);
+                .type_pointer(None, StorageClass::Private, rq_ty);
             self.as_ty = Some(as_ty);
             self.rq_ty = Some(rq_ty);
-            self.ptr_fn_rq_ty = Some(ptr_fn_rq_ty);
+            for &slot in &self.plan.ray_query_slots {
+                let var = self
+                    .builder
+                    .variable(ptr_priv_rq_ty, None, StorageClass::Private, None);
+                self.ray_query_vars.insert(slot, var);
+                self.interface.push(var);
+            }
         }
 
         Ok(())
@@ -1941,7 +1960,6 @@ impl<'a> PsbEmitter<'a> {
             frame,
             values: HashMap::with_capacity(func.values.len()),
             typed_locals: HashMap::new(),
-            ray_query_vars: HashMap::new(),
             block_entry_labels: HashMap::with_capacity(func.blocks.len()),
             block_exit_labels: HashMap::with_capacity(func.blocks.len()),
             current_spv_block: 0,
@@ -2010,36 +2028,6 @@ impl<'a> PsbEmitter<'a> {
                             );
                             fn_ctx.typed_locals.insert(res, (var, elem_spv));
                         }
-                    }
-                }
-                if let Some(ptr_fn_rq_ty) = self.ptr_fn_rq_ty {
-                    let mut rq_slots: BTreeSet<u32> = BTreeSet::new();
-                    for b in &func.blocks {
-                        for inst in &b.insts {
-                            if let InstKind::Call {
-                                callee: Callee::Direct(cid),
-                                args,
-                                ..
-                            } = &inst.kind
-                                && self.module.func(*cid).name.starts_with("__rosemary_rq_")
-                            {
-                                let slot = args
-                                    .first()
-                                    .and_then(Operand::as_const)
-                                    .and_then(Constant::as_u128)
-                                    .unwrap_or(0) as u32;
-                                rq_slots.insert(slot);
-                            }
-                        }
-                    }
-                    for slot in rq_slots {
-                        let var = self.builder.variable(
-                            ptr_fn_rq_ty,
-                            None,
-                            StorageClass::Function,
-                            None,
-                        );
-                        fn_ctx.ray_query_vars.insert(slot, var);
                     }
                 }
             }

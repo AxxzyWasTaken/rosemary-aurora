@@ -2975,10 +2975,10 @@ impl<'a> PsbEmitter<'a> {
             .and_then(Operand::as_const)
             .and_then(Constant::as_u128)
             .unwrap_or(0) as u32;
-        let rq_var = fn_ctx
+        let rq_var = self
             .ray_query_vars
             .get(&slot)
-            .or_else(|| fn_ctx.ray_query_vars.get(&0))
+            .or_else(|| self.ray_query_vars.get(&0))
             .copied()
             .ok_or_else(|| {
                 emit_err(format!(

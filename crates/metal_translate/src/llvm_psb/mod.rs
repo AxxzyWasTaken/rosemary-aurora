@@ -815,6 +815,72 @@ kernel void rt_procedural_aabb(
     }
 
     #[test]
+    fn metalrt_noinline_helper_shares_private_ray_query_var() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+using namespace metal::raytracing;
+
+__attribute__((noinline))
+static uint query_candidate_prim() {
+    return __rosemary_rq_prim_id(0u, 0u) + __rosemary_rq_inst_id(0u, 0u);
+}
+
+kernel void rt_shared_rq_helper(
+    instance_acceleration_structure accel_struct [[buffer(0)]],
+    device const float4 *rays [[buffer(1)]],
+    device uint *out [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    __rosemary_rq_init(0u, accel_struct.handle, 2u, 0xFFu,
+                       rays[gid * 2].xyz, 0.001f, rays[gid * 2 + 1].xyz, 1000.0f);
+    uint acc = 0u;
+    while (__rosemary_rq_proceed(0u)) {
+        acc += query_candidate_prim();
+        __rosemary_rq_confirm(0u);
+    }
+    out[gid] = acc;
+}
+"#;
+        let lib = compile_msl_psb_library(msl, &[]).expect("rt_shared_rq_helper should compile");
+        let art = lib
+            .translate_kernel("rt_shared_rq_helper")
+            .expect("rt_shared_rq_helper should emit SPIR-V");
+        assert!(art.uses_ray_query);
+        validate_spirv_vulkan13(&art.name, &art.words)
+            .expect("rt_shared_rq_helper must pass spirv-val --target-env vulkan1.3");
+        let dis = disassemble_spirv(&art.words).expect("spirv-dis should succeed");
+        let rq_type = dis
+            .lines()
+            .find_map(|l| {
+                let (lhs, rhs) = l.split_once(" = ")?;
+                (rhs.trim() == "OpTypeRayQueryKHR").then(|| lhs.trim().to_string())
+            })
+            .expect("OpTypeRayQueryKHR missing");
+        let rq_ptr_priv = dis
+            .lines()
+            .find_map(|l| {
+                let (lhs, rhs) = l.split_once(" = ")?;
+                (rhs.trim() == format!("OpTypePointer Private {rq_type}"))
+                    .then(|| lhs.trim().to_string())
+            })
+            .expect("Private OpTypePointer to OpTypeRayQueryKHR missing");
+        let rq_vars: Vec<&str> = dis
+            .lines()
+            .filter(|l| l.contains(&format!("OpVariable {rq_ptr_priv} Private")))
+            .collect();
+        assert_eq!(
+            rq_vars.len(),
+            1,
+            "expected exactly one shared Private RayQueryKHR variable across caller and noinline helper:\n{dis}"
+        );
+        assert!(
+            !dis.contains(&format!("OpTypePointer Function {rq_type}")),
+            "must not allocate separate per-function Function-scoped RayQueryKHR variables:\n{dis}"
+        );
+    }
+
+    #[test]
     fn cycles_metalrt_kernels_compile_and_validate_spirv_vulkan13() {
         let cycles_path = std::path::Path::new("/home/gast/.cache/agent-tmp/cycles-msl.metal");
         if !cycles_path.is_file() {
