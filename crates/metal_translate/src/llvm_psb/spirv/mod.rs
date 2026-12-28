@@ -240,7 +240,18 @@ pub fn translate_llvm_psb_kernel_with_constants(
     // Ensure mixed pointer loads are unsunk even if the caller passed a freshly
     // decoded module directly without running `unsink_mixed_pointer_loads`.
     unsink_mixed_pointer_loads(&mut sub)?;
-    merge_call_sites(&mut sub, sub_kernel, &MergeConfig::default())?;
+    let merge_rep = merge_call_sites(&mut sub, sub_kernel, &MergeConfig::default())?;
+    if std::env::var_os("ROSEMARY_DEBUG_STRUCTURIZE").is_some() {
+        eprintln!(
+            "merge_calls {}: before={} -> after={} (uniq={}, merged={:?}, inlined_wrappers={})",
+            merge_rep.kernel_name,
+            merge_rep.before_inlined_insts,
+            merge_rep.after_inlined_insts,
+            merge_rep.unique_insts,
+            merge_rep.merged_callees,
+            merge_rep.inlined_wrappers,
+        );
+    }
     emit_kernel_spirv(&mut sub, sub_kernel)
 }
 
@@ -253,18 +264,38 @@ pub fn emit_kernel_spirv(
     let i32_ty = module.get_or_intern_type(LlvmType::Integer(32));
     let i1_ty = module.get_or_intern_type(LlvmType::Integer(1));
 
-    // Structurize every defined function in the extracted kernel module BEFORE
+    // Structurize every defined function reachable from `kernel_id` BEFORE
     // running provenance analysis, so any cloned instructions or inserted Phi
-    // values created during structurization receive exact provenance.
-    let defined_ids: Vec<FuncId> = module
-        .functions
-        .iter()
-        .enumerate()
-        .filter_map(|(i, f)| (!f.is_declaration).then_some(FuncId(i as u32)))
-        .collect();
+    // values created during structurization receive exact provenance (skipping
+    // dead wrapper functions that `merge_calls` already inlined away).
+    let mut reachable_fns: Vec<FuncId> = Vec::new();
+    let mut seen_fns: HashSet<FuncId> = HashSet::new();
+    let mut fn_stack: Vec<FuncId> = vec![kernel_id];
+    while let Some(fid) = fn_stack.pop() {
+        if !seen_fns.insert(fid) {
+            continue;
+        }
+        let f = module.func(fid);
+        if f.is_declaration {
+            continue;
+        }
+        reachable_fns.push(fid);
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let InstKind::Call {
+                    callee: Callee::Direct(cid),
+                    ..
+                } = &inst.kind
+                    && !module.func(*cid).is_declaration
+                {
+                    fn_stack.push(*cid);
+                }
+            }
+        }
+    }
     let mut structurized_cfgs: HashMap<FuncId, super::structurize::StructurizedCfg> =
-        HashMap::with_capacity(defined_ids.len());
-    for fid in defined_ids {
+        HashMap::with_capacity(reachable_fns.len());
+    for fid in reachable_fns {
         let mut cloned = module.func(fid).clone();
         let cfg = structurize_function(module, &mut cloned, i32_ty, i1_ty)?;
         module.functions[fid.0 as usize] = cloned;
@@ -2095,10 +2126,29 @@ impl<'a> PsbEmitter<'a> {
                         merge: m,
                         continue_target: c,
                     } => {
+                        if exit_lbl != entry_lbl {
+                            return Err(emit_err(format!(
+                                "loop header bb{} in {} split across SPIR-V blocks (%{} -> %{})",
+                                bid.0, func.name, entry_lbl, exit_lbl
+                            )));
+                        }
                         let m_lbl = fn_ctx.block_entry_labels[&m];
                         let c_lbl = fn_ctx.block_entry_labels[&c];
+                        // Mark loops that call user functions (including
+                        // `merge_calls` state-machine dispatchers) or exceed
+                        // 200 IR instructions as `DONT_UNROLL`: Clang `-O2`
+                        // has already unrolled profitable small loops, and
+                        // letting Mesa's `nir_opt_loop_unroll` unroll merged
+                        // call dispatchers or giant SVM loops duplicates huge
+                        // subtrees and triggers multi-GB compile blowups in
+                        // `nir_rematerialize_derefs_in_use_blocks_impl`.
+                        let loop_ctrl = if loop_should_dont_unroll(func, self.module, bid, m) {
+                            LoopControl::DONT_UNROLL
+                        } else {
+                            LoopControl::NONE
+                        };
                         self.builder
-                            .loop_merge(m_lbl, c_lbl, LoopControl::NONE, [])
+                            .loop_merge(m_lbl, c_lbl, loop_ctrl, [])
                             .map_err(|e| emit_err(format!("loop_merge: {e}")))?;
                     }
                 }
@@ -2596,4 +2646,70 @@ impl<'a> PsbEmitter<'a> {
         let ids: Vec<u32> = words.into_iter().map(|w| self.const_u32(w)).collect();
         Ok(self.builder.constant_composite(st_id, ids))
     }
+}
+
+/// Decide whether a structured loop starting at `header` (merging at `merge`)
+/// should carry `OpLoopMerge ... DontUnroll`.
+///
+/// Any loop containing a direct call to a defined helper function (which
+/// includes every `merge_calls` state-machine dispatcher loop) or exceeding
+/// 200 IR instructions must not be unrolled by Mesa's `nir_opt_loop_unroll`:
+/// Clang `-O2` already unrolled profitable small loops, whereas unrolling a
+/// call dispatcher or huge SVM loop undoes call-site merging and triggers
+/// multi-GB compile blowups in `nir_rematerialize_derefs_in_use_blocks_impl`.
+fn loop_should_dont_unroll(
+    func: &PsbFunction,
+    module: &PsbModule,
+    header: BlockId,
+    merge: BlockId,
+) -> bool {
+    const MAX_UNROLLABLE_LOOP_INSTS: usize = 1_000;
+    let mut visited: HashSet<BlockId> = HashSet::new();
+    let mut stack: Vec<BlockId> = vec![header];
+    visited.insert(header);
+    let mut total_insts: usize = 0;
+
+    while let Some(bid) = stack.pop() {
+        let Some(bb) = func.blocks.get(bid.0 as usize) else {
+            continue;
+        };
+        total_insts += bb.insts.len();
+        if total_insts > MAX_UNROLLABLE_LOOP_INSTS {
+            return true;
+        }
+        for inst in &bb.insts {
+            if let InstKind::Call {
+                callee: Callee::Direct(cid),
+                ..
+            } = &inst.kind
+                && !module.func(*cid).is_declaration
+            {
+                return true;
+            }
+        }
+        let mut push_succ = |succ: BlockId| {
+            if succ != merge && visited.insert(succ) {
+                stack.push(succ);
+            }
+        };
+        match &bb.term {
+            Terminator::Br(t) => push_succ(*t),
+            Terminator::CondBr {
+                true_bb, false_bb, ..
+            } => {
+                push_succ(*true_bb);
+                push_succ(*false_bb);
+            }
+            Terminator::Switch {
+                default_bb, cases, ..
+            } => {
+                push_succ(*default_bb);
+                for &(_, cbb) in cases {
+                    push_succ(cbb);
+                }
+            }
+            Terminator::Ret(_) | Terminator::Unreachable => {}
+        }
+    }
+    false
 }

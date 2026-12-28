@@ -44,13 +44,14 @@ impl Default for MergeConfig {
     fn default() -> Self {
         Self {
             // Merge only genuinely large multi-call callees (e.g. Cycles's
-            // `svm_eval_nodes` across `shade_shadow`/`shade_volume`, where
-            // duplicated inlining cost is 100k-3M instructions). Lower
-            // thresholds wrap small helpers into synthetic state-machine
-            // dispatch loops that bloat caller CFGs, spill live SSA values
-            // into multi-KB Private scratch, and force CFG linearization
-            // (causing 4x-40x GPU slowdowns on real Cycles scenes).
-            cost_threshold: 40_000,
+            // `svm_eval_nodes` and `volume_attribute_float4` across
+            // `shade_shadow`/`shade_volume`, where duplicated inlining cost is
+            // 100k-3M instructions). Lower thresholds wrap smaller helpers
+            // like `bsdf_microfacet_estimate_albedo` (~65k dup) or 2-call
+            // `svm_node_tex_noise` (~58k dup) into synthetic state-machine
+            // dispatch loops that bloat caller CFGs and spill live SSA values
+            // into Private scratch (causing 4x-8x GPU slowdowns on Cycles).
+            cost_threshold: 80_000,
             max_iterations: 256,
             max_wrapper_inline_insts: 16_000,
         }
@@ -387,6 +388,9 @@ pub fn merge_call_sites(
     let mut inlined_wrappers = 0usize;
 
     let effective_threshold = config.cost_threshold;
+    // Never wrap tiny math/helper functions in synthetic state-machine loops
+    // when using large production thresholds; scale down for small unit tests.
+    let min_callee_insts = (effective_threshold / 60).min(500);
 
     for _iter in 0..config.max_iterations {
         let metrics = compute_call_graph_metrics(module, kernel_id);
@@ -409,6 +413,9 @@ pub fn merge_call_sites(
                     continue;
                 }
                 let c_inl = metrics.inlined_size.get(&cid).copied().unwrap_or(1);
+                if c_inl < min_callee_insts {
+                    continue;
+                }
                 let dup_cost = eff_caller
                     .saturating_mul(cnt.saturating_sub(1))
                     .saturating_mul(c_inl);
@@ -433,7 +440,7 @@ pub fn merge_call_sites(
                 let eff = metrics.effective_calls.get(&fid).copied().unwrap_or(0);
                 let inl = metrics.inlined_size.get(&fid).copied().unwrap_or(0);
                 let dup = eff.saturating_sub(1).saturating_mul(inl);
-                if eff >= 2 && dup > effective_threshold {
+                if eff >= 2 && inl >= min_callee_insts && dup > effective_threshold {
                     Some((dup, fid))
                 } else {
                     None
@@ -465,6 +472,41 @@ pub fn merge_call_sites(
                 }
             }
 
+            // Walk down the unique single-call entry chain from `kernel_id`
+            // into `reaches_target`: every path from `kernel_id` to
+            // `target_fid` already passes through these nodes, so pulling any
+            // of them up into its caller brings zero new call sites together
+            // and only bloats the outer entry function.
+            let mut single_entry_chain: HashSet<FuncId> = HashSet::new();
+            let mut chain_cur = kernel_id;
+            loop {
+                let mut next_edge: Option<FuncId> = None;
+                let mut multi = false;
+                if let Some(callees) = metrics.direct_calls.get(&chain_cur) {
+                    for (&cid, &cnt) in callees {
+                        if !reaches_target.contains(&cid) {
+                            continue;
+                        }
+                        if cnt == 1 && next_edge.is_none() {
+                            next_edge = Some(cid);
+                        } else {
+                            multi = true;
+                            break;
+                        }
+                    }
+                }
+                if multi {
+                    break;
+                }
+                let Some(next) = next_edge else {
+                    break;
+                };
+                if next == target_fid || !single_entry_chain.insert(next) {
+                    break;
+                }
+                chain_cur = next;
+            }
+
             // Pick a wrapper `w != target_fid` in `reaches_target` that has
             // exactly 1 total direct call site across the entire reachable
             // graph (`parent -> w` with count 1) and whose own body is within
@@ -473,7 +515,7 @@ pub fn merge_call_sites(
             // `svm_eval_nodes` rather than bloating the top kernel first.
             let mut candidates: Vec<(usize, FuncId, FuncId)> = Vec::new();
             for &w in &reaches_target {
-                if w == target_fid || w == kernel_id {
+                if w == target_fid || w == kernel_id || single_entry_chain.contains(&w) {
                     continue;
                 }
                 let Some(w_callers) = metrics.callers.get(&w) else {
@@ -490,15 +532,39 @@ pub fn merge_call_sites(
                 if w_own > config.max_wrapper_inline_insts {
                     continue;
                 }
+                // Avoid wrapping a large entry/dispatcher function (e.g.
+                // `integrator_shade_shadow`, `~3k` own insts) in a synthetic
+                // state-machine loop + hundreds of Private scratch allocas just
+                // to collapse 2 sibling cold paths (`effective_calls == 2`).
+                // Only pull into a large outer LCA when the callee still has
+                // heavy multiplicative fan-out (`eff >= 3` or `dup > 400k`).
+                let parent_own = module.func(parent).inst_count();
+                let target_eff = metrics.effective_calls.get(&target_fid).copied().unwrap_or(0);
+                if effective_threshold >= 10_000
+                    && (parent == kernel_id || parent == chain_cur)
+                    && parent_own >= 2_000
+                    && target_eff <= 2
+                    && target_dup <= 400_000
+                {
+                    continue;
+                }
                 let directly_calls = metrics
                     .direct_calls
                     .get(&w)
                     .is_some_and(|m| m.contains_key(&target_fid));
-                let score = if directly_calls {
+                let mut score = if directly_calls {
                     w_own
                 } else {
                     w_own.saturating_add(100_000)
                 };
+                // Strongly prefer collapsing inside intermediate sub-wrappers
+                // (e.g. `volume_shadow_null_scattering`) before pulling heavy
+                // cold subgraphs into `kernel_id` or its single-entry LCA,
+                // keeping the kernel entry CFG clean and free of SSA-demotion
+                // scratch allocas on common fast paths.
+                if parent == kernel_id || parent == chain_cur {
+                    score = score.saturating_add(10_000_000);
+                }
                 candidates.push((score, parent, w));
             }
 
@@ -506,6 +572,49 @@ pub fn merge_call_sites(
             if let Some((_, parent, wrapper)) = candidates.first().copied() {
                 inline_single_call(module, parent, wrapper)?;
                 inlined_wrappers += 1;
+                pulled_up = true;
+                break 'hot_loop;
+            }
+
+            // Step B2: If no single-call wrapper exists in `reaches_target`,
+            // `target_fid` is multiplied through one or more multi-call
+            // ancestor edges (`parent -> w` with `cnt >= 2`) whose individual
+            // `dup_cost` fell below `effective_threshold`. Merge the highest-
+            // impact multi-call ancestor edge to break the multiplicative
+            // fan-out and unblock pull-up inlining on the next iteration.
+            let mut best_anc: Option<(usize, FuncId, FuncId, usize)> = None;
+            for &w in &reaches_target {
+                if w == kernel_id {
+                    continue;
+                }
+                let w_inl = metrics.inlined_size.get(&w).copied().unwrap_or(0);
+                if w_inl < min_callee_insts {
+                    continue;
+                }
+                let Some(w_callers) = metrics.callers.get(&w) else {
+                    continue;
+                };
+                for (&parent, &cnt) in w_callers {
+                    if cnt < 2 || parent == w {
+                        continue;
+                    }
+                    let eff_parent = metrics.effective_calls.get(&parent).copied().unwrap_or(0);
+                    if eff_parent == 0 {
+                        continue;
+                    }
+                    let dup_edge = eff_parent
+                        .saturating_mul(cnt.saturating_sub(1))
+                        .saturating_mul(w_inl);
+                    if best_anc.is_none_or(|(best_d, _, _, _)| dup_edge > best_d) {
+                        best_anc = Some((dup_edge, parent, w, cnt));
+                    }
+                }
+            }
+            if let Some((_, parent, w, cnt)) = best_anc {
+                let mut targets = HashSet::with_capacity(1);
+                targets.insert(w);
+                merged_callees.push((module.func(w).name.clone(), cnt));
+                merge_multi_calls_in_function(module, parent, &targets)?;
                 pulled_up = true;
                 break 'hot_loop;
             }
@@ -1059,20 +1168,32 @@ fn merge_multi_calls_in_function(
     // Assign state IDs for dispatch switch:
     //   0 -> old_entry (BlockId(2))
     //   1..=sites.len() -> continuation blocks
-    //   sites.len()+1.. -> broken loop headers
+    //   sites.len()+1.. -> shared call blocks (`bb_call_C`, each with a single
+    //                      predecessor `bb_dispatch` so CFG structurization can
+    //                      never clone a merged `OpFunctionCall` back into
+    //                      multiple switch cases!)
+    //   then -> broken loop headers
     let mut dispatch_cases: Vec<(u128, BlockId)> = Vec::new();
     dispatch_cases.push((0, BlockId(2)));
 
-    // Step 4: Wire each split call site (`before_bb` -> `bb_call_C`, `bb_dispatch` -> `cont_bb`).
+    let mut callee_call_state: BTreeMap<FuncId, u128> = BTreeMap::new();
+    for (ci, (&cid, &call_bb_id)) in callee_call_bb.iter().enumerate() {
+        let st = (sites.len() + 1 + ci) as u128;
+        callee_call_state.insert(cid, st);
+        dispatch_cases.push((st, call_bb_id));
+    }
+
+    // Step 4: Wire each split call site (`before_bb` -> `bb_dispatch` -> `bb_call_C` -> `bb_dispatch` -> `cont_bb`).
     for (si, site) in sites.iter().enumerate() {
         let cont_state = (si + 1) as u128;
         dispatch_cases.push((cont_state, BlockId(site.cont_bb as u32)));
 
         let arg_slots = &callee_arg_slots[&site.callee];
         let param_tys = &target_sigs[&site.callee].1;
-        let target_call_bb = callee_call_bb[&site.callee];
+        let call_state = callee_call_state[&site.callee];
 
-        // Store arguments and continuation state in `site.before_bb`, branch to `bb_call_C`.
+        // Store arguments, continuation state, and callee dispatch state in
+        // `site.before_bb`, then branch back to `bb_dispatch` (BlockId(1)).
         for (pi, arg) in site.args.iter().enumerate() {
             if let Some(Some(slot)) = arg_slots.get(pi) {
                 func.blocks[site.before_bb].insts.push(Inst {
@@ -1102,7 +1223,21 @@ fn merge_multi_calls_in_function(
                 atomic_ordering: None,
             },
         });
-        func.blocks[site.before_bb].term = Terminator::Br(target_call_bb);
+        func.blocks[site.before_bb].insts.push(Inst {
+            result: None,
+            kind: InstKind::Store {
+                ty: i32_ty,
+                ptr: Operand::Value(state_slot),
+                val: Operand::Const(Constant::Int {
+                    ty: i32_ty,
+                    value: call_state,
+                }),
+                align: 4,
+                volatile: false,
+                atomic_ordering: None,
+            },
+        });
+        func.blocks[site.before_bb].term = Terminator::Br(BlockId(1));
 
         // Reload call result at the top of `site.cont_bb`.
         if let (Some(res_vid), Some(rslot)) = (site.result, callee_res_slot[&site.callee]) {
@@ -1125,8 +1260,9 @@ fn merge_multi_calls_in_function(
     // Step 5: Demote Phis on `broken_headers` and redirect ALL edges into each
     // broken header `H` through `bb_dispatch` via per-edge trampoline blocks.
     let mut header_states: BTreeMap<usize, u128> = BTreeMap::new();
+    let header_state_base = sites.len() + 1 + callee_call_state.len();
     for (hi, &h) in broken_headers.iter().enumerate() {
-        let st = (sites.len() + 1 + hi) as u128;
+        let st = (header_state_base + hi) as u128;
         header_states.insert(h, st);
         dispatch_cases.push((st, BlockId(h as u32)));
     }

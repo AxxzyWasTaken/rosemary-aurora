@@ -310,7 +310,7 @@ fn specialize_function(
     let mut subst: HashMap<ValueId, Operand> = HashMap::new();
     let mut value_ptrs: HashMap<ValueId, (GlobalId, i64)> = HashMap::new();
 
-    for _round in 0..10 {
+    for _round in 0..32 {
         let mut changed = false;
 
         for bb in &mut func.blocks {
@@ -388,6 +388,10 @@ fn specialize_function(
                             && let Some(c) = fold_binop(layout_view, *op, *ty, lc, rc)
                         {
                             folded = Some(Operand::Const(c));
+                        } else if let Some(rep) =
+                            simplify_binop_one_const(layout_view, *op, *ty, lhs, rhs)
+                        {
+                            folded = Some(rep);
                         }
                     }
                     InstKind::ICmp {
@@ -400,6 +404,10 @@ fn specialize_function(
                             && let Some(c) = fold_icmp(layout_view, *pred, *ty, lc, rc, i1_ty)
                         {
                             folded = Some(Operand::Const(c));
+                        } else if let Some(rep) =
+                            simplify_icmp_identity(layout_view, *pred, *ty, lhs, rhs, i1_ty)
+                        {
+                            folded = Some(rep);
                         }
                     }
                     InstKind::Cast { op, dst_ty, val } => {
@@ -418,10 +426,10 @@ fn specialize_function(
                         }
                     }
                     InstKind::Select {
+                        ty,
                         cond,
                         true_val,
                         false_val,
-                        ..
                     } => {
                         if let Some(c) = cond.as_const().and_then(Constant::as_u128) {
                             folded = Some(if c != 0 {
@@ -429,6 +437,18 @@ fn specialize_function(
                             } else {
                                 false_val.clone()
                             });
+                        } else if true_val == false_val {
+                            // Short-circuit `runtime_cond || true_fc` and
+                            // `runtime_cond && false_fc` lower to
+                            // `select i1 %runtime, i1 true, i1 true` /
+                            // `select i1 %runtime, i1 false, i1 false` once
+                            // the function-constant operand folds.
+                            folded = Some(true_val.clone());
+                        } else if matches!(*layout_view.ty(*ty), LlvmType::Integer(1))
+                            && true_val.as_const().and_then(Constant::as_u128) == Some(1)
+                            && false_val.as_const().and_then(Constant::as_u128) == Some(0)
+                        {
+                            folded = Some(cond.clone());
                         }
                     }
                     InstKind::Freeze { val, .. } => {
@@ -721,6 +741,137 @@ fn fold_binop(
     })
 }
 
+fn simplify_binop_one_const(
+    layout_view: &PsbModule,
+    op: BinOp,
+    ty: TypeId,
+    lhs: &Operand,
+    rhs: &Operand,
+) -> Option<Operand> {
+    let LlvmType::Integer(bits) = *layout_view.ty(ty) else {
+        return None;
+    };
+    let all_ones = mask_u128(u128::MAX, bits);
+    let lc = lhs.as_const().and_then(Constant::as_u128).map(|v| mask_u128(v, bits));
+    let rc = rhs.as_const().and_then(Constant::as_u128).map(|v| mask_u128(v, bits));
+    let c_int = |value: u128| Operand::Const(Constant::Int { ty, value });
+    match op {
+        BinOp::And => {
+            if lc == Some(0) || rc == Some(0) {
+                Some(c_int(0))
+            } else if lc == Some(all_ones) {
+                Some(rhs.clone())
+            } else if rc == Some(all_ones) || lhs == rhs {
+                Some(lhs.clone())
+            } else {
+                None
+            }
+        }
+        BinOp::Or => {
+            if lc == Some(all_ones) || rc == Some(all_ones) {
+                Some(c_int(all_ones))
+            } else if lc == Some(0) {
+                Some(rhs.clone())
+            } else if rc == Some(0) || lhs == rhs {
+                Some(lhs.clone())
+            } else {
+                None
+            }
+        }
+        BinOp::Xor => {
+            if lc == Some(0) {
+                Some(rhs.clone())
+            } else if rc == Some(0) {
+                Some(lhs.clone())
+            } else if lhs == rhs {
+                Some(c_int(0))
+            } else {
+                None
+            }
+        }
+        BinOp::Add => {
+            if lc == Some(0) {
+                Some(rhs.clone())
+            } else if rc == Some(0) {
+                Some(lhs.clone())
+            } else {
+                None
+            }
+        }
+        BinOp::Sub => {
+            if rc == Some(0) {
+                Some(lhs.clone())
+            } else if lhs == rhs {
+                Some(c_int(0))
+            } else {
+                None
+            }
+        }
+        BinOp::Mul => {
+            if lc == Some(0) || rc == Some(0) {
+                Some(c_int(0))
+            } else if lc == Some(1) {
+                Some(rhs.clone())
+            } else if rc == Some(1) {
+                Some(lhs.clone())
+            } else {
+                None
+            }
+        }
+        BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+            if rc == Some(0) {
+                Some(lhs.clone())
+            } else if lc == Some(0) {
+                Some(c_int(0))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn simplify_icmp_identity(
+    layout_view: &PsbModule,
+    pred: ICmpPred,
+    res_ty: TypeId,
+    lhs: &Operand,
+    rhs: &Operand,
+    i1_ty: TypeId,
+) -> Option<Operand> {
+    if !matches!(*layout_view.ty(res_ty), LlvmType::Integer(1)) {
+        return None;
+    }
+    if lhs == rhs {
+        let val = matches!(
+            pred,
+            ICmpPred::Eq | ICmpPred::Ule | ICmpPred::Uge | ICmpPred::Sle | ICmpPred::Sge
+        );
+        return Some(Operand::Const(Constant::Int {
+            ty: i1_ty,
+            value: u128::from(val),
+        }));
+    }
+    // `icmp ne i1 x, false` and `icmp eq i1 x, true` simplify to `x`.
+    let check_i1 = |other: &Operand, c: &Constant| -> Option<Operand> {
+        if !matches!(*layout_view.ty(c.ty()), LlvmType::Integer(1)) {
+            return None;
+        }
+        let cv = mask_u128(c.as_u128()?, 1);
+        match (pred, cv) {
+            (ICmpPred::Ne, 0) | (ICmpPred::Eq, 1) => Some(other.clone()),
+            _ => None,
+        }
+    };
+    if let Some(rc) = rhs.as_const() {
+        return check_i1(lhs, rc);
+    }
+    if let Some(lc) = lhs.as_const() {
+        return check_i1(rhs, lc);
+    }
+    None
+}
+
 fn fold_icmp(
     layout_view: &PsbModule,
     pred: ICmpPred,
@@ -871,5 +1022,108 @@ mod tests {
                 .as_u128(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn folds_short_circuit_select_and_one_const_binop_identities() {
+        use super::super::ir::{BasicBlock, Inst, Param, PsbFunction};
+        let mut m = PsbModule {
+            triple: String::new(),
+            datalayout: String::new(),
+            types: Vec::new(),
+            globals: Vec::new(),
+            functions: Vec::new(),
+            function_constants: Vec::new(),
+        };
+        let i1_ty = m.get_or_intern_type(LlvmType::Integer(1));
+        let i64_ty = m.get_or_intern_type(LlvmType::Integer(64));
+        let void_ty = m.get_or_intern_type(LlvmType::Void);
+
+        // Build: %and0 = and i64 %arg0, 0
+        //        %cmp0 = icmp eq i64 %and0, 0          -> true
+        //        %sel  = select i1 %arg1, i1 true, i1 %cmp0 -> true!
+        //        br i1 %sel, label %ret, label %dead
+        let mut func = PsbFunction {
+            id: super::super::ir::FuncId(0),
+            name: "test_fn".to_string(),
+            fn_ty: void_ty,
+            ret_ty: void_ty,
+            params: vec![
+                Param {
+                    value: ValueId(0),
+                    ty: i64_ty,
+                },
+                Param {
+                    value: ValueId(1),
+                    ty: i1_ty,
+                },
+            ],
+            values: vec![i64_ty, i1_ty, i64_ty, i1_ty, i1_ty],
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    insts: vec![
+                        Inst {
+                            result: Some(ValueId(2)),
+                            kind: InstKind::BinOp {
+                                op: BinOp::And,
+                                ty: i64_ty,
+                                lhs: Operand::Value(ValueId(0)),
+                                rhs: Operand::Const(Constant::Int {
+                                    ty: i64_ty,
+                                    value: 0,
+                                }),
+                                flags: 0,
+                            },
+                        },
+                        Inst {
+                            result: Some(ValueId(3)),
+                            kind: InstKind::ICmp {
+                                pred: ICmpPred::Eq,
+                                ty: i1_ty,
+                                lhs: Operand::Value(ValueId(2)),
+                                rhs: Operand::Const(Constant::Int {
+                                    ty: i64_ty,
+                                    value: 0,
+                                }),
+                            },
+                        },
+                        Inst {
+                            result: Some(ValueId(4)),
+                            kind: InstKind::Select {
+                                ty: i1_ty,
+                                cond: Operand::Value(ValueId(1)),
+                                true_val: Operand::Const(Constant::Int {
+                                    ty: i1_ty,
+                                    value: 1,
+                                }),
+                                false_val: Operand::Value(ValueId(3)),
+                            },
+                        },
+                    ],
+                    term: Terminator::CondBr {
+                        cond: Operand::Value(ValueId(4)),
+                        true_bb: BlockId(1),
+                        false_bb: BlockId(2),
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    insts: Vec::new(),
+                    term: Terminator::Ret(None),
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    insts: Vec::new(),
+                    term: Terminator::Unreachable,
+                },
+            ],
+            is_declaration: false,
+            is_kernel: true,
+        };
+        specialize_function(&m, &[], &mut func, &HashMap::new(), &HashSet::new(), i1_ty);
+        // Dead block %2 must be pruned and entry must branch unconditionally to %1.
+        assert_eq!(func.blocks.len(), 2);
+        assert_eq!(func.blocks[0].term, Terminator::Br(BlockId(1)));
     }
 }

@@ -63,8 +63,18 @@ pub fn structurize_function(
     // needs the zero-cloning topological linearizer fallback.
     let baseline = func.clone();
 
-    if let Ok(cfg) = try_native_structurize(module, func, i32_ty, i1_ty) {
-        return Ok(cfg);
+    match try_native_structurize(module, func, i32_ty, i1_ty) {
+        Ok(cfg) => return Ok(cfg),
+        Err(e) => {
+            if std::env::var_os("ROSEMARY_DEBUG_STRUCTURIZE").is_some() {
+                eprintln!(
+                    "structurize: native fallback for {} ({} blocks): {}",
+                    baseline.name,
+                    baseline.blocks.len(),
+                    e
+                );
+            }
+        }
     }
 
     let (linearized, cfg) = linearize_reducible_cfg(&baseline, i32_ty, i1_ty);
@@ -87,8 +97,9 @@ fn try_native_structurize(
     //    the loop header). Multi-exit loops get a single exit demux block.
     normalize_loop_exits(func, i32_ty)?;
 
-    // 5. Ensure no loop header also acts as a selection/switch header.
-    normalize_loop_headers(func);
+    // 5. Ensure no loop header also acts as a selection/switch header or
+    //    contains instructions that mid-block-split during SPIR-V emission.
+    normalize_loop_headers(module, func);
 
     // 6. Ensure every `Switch` target is dominated by the switch header (or is
     //    its merge block) by inserting trampoline blocks where needed, and
@@ -131,7 +142,7 @@ fn try_native_structurize(
             trace.push("iso_loop_merge");
             continue;
         }
-        if normalize_loop_headers(func) {
+        if normalize_loop_headers(module, func) {
             trace.push("loop_hdr");
             continue;
         }
@@ -164,6 +175,7 @@ fn try_native_structurize(
         validate_switch_constructs(func, &merges)?;
         verify_function(func)?;
         let order = compute_rpo_order(func, &merges);
+        validate_rpo_backedges(func, &merges, &order)?;
         return Ok(StructurizedCfg { merges, order });
     }
 
@@ -695,9 +707,22 @@ fn loop_region_and_exits(
                 }
             }
             if all_contained && !visited.is_empty() {
-                body.extend(visited);
-                absorbed = true;
-                break;
+                // Single-entry loop invariant: absorbing `visited` into `body`
+                // is only valid if no block outside `body ∪ visited` branches
+                // into `visited`. Otherwise `route_multi_exit_loop` would
+                // redirect an exit of `visited` to `demux`, turning a path
+                // `demux -> other_exit -> ... -> u ∈ visited -> demux` into a
+                // two-entry irreducible CFG cycle!
+                let single_entry = visited.iter().all(|&u| {
+                    cfg.preds[u]
+                        .iter()
+                        .all(|p| !cfg.reachable[*p] || body.contains(p) || visited.contains(p))
+                });
+                if single_entry {
+                    body.extend(visited);
+                    absorbed = true;
+                    break;
+                }
             }
         }
         if absorbed {
@@ -749,8 +774,15 @@ fn loop_region_and_exits(
                     }
                 }
                 if all_pure_br && !visited.is_empty() {
-                    body.extend(visited);
-                    continue;
+                    let single_entry = visited.iter().all(|&u| {
+                        cfg.preds[u]
+                            .iter()
+                            .all(|p| !cfg.reachable[*p] || body.contains(p) || visited.contains(p))
+                    });
+                    if single_entry {
+                        body.extend(visited);
+                        continue;
+                    }
                 }
             }
         }
@@ -1199,8 +1231,11 @@ fn route_multi_exit_loop(
     func.blocks[demux_id.0 as usize].term = demux_term;
 }
 
-/// Ensure no loop header also acts as a selection or switch header.
-fn normalize_loop_headers(func: &mut PsbFunction) -> bool {
+/// Ensure no loop header also acts as a selection or switch header, and no
+/// loop header contains instructions that emit mid-block SPIR-V control-flow
+/// splits (which would shift `OpLoopMerge` away from the loop-header entry
+/// label targeted by back-edges).
+fn normalize_loop_headers(module: &PsbModule, func: &mut PsbFunction) -> bool {
     let mut changed = false;
     let limit = func.blocks.len().max(1);
     for _ in 0..limit {
@@ -1224,21 +1259,37 @@ fn normalize_loop_headers(func: &mut PsbFunction) -> bool {
             } else {
                 None
             };
-            let needs_split = match &func.blocks[h].term {
-                Terminator::Switch { .. } => true,
-                Terminator::CondBr {
-                    true_bb, false_bb, ..
-                } => {
-                    let t = true_bb.0 as usize;
-                    let f = false_bb.0 as usize;
-                    let touches_exit_or_latch = Some(t) == loop_merge
-                        || Some(f) == loop_merge
-                        || t == *latch
-                        || f == *latch;
-                    !touches_exit_or_latch
-                }
-                _ => false,
-            };
+            let has_mid_block_split = func.blocks[h].insts.iter().any(|inst| {
+                matches!(
+                    &inst.kind,
+                    InstKind::Call {
+                        callee: super::ir::Callee::Direct(cid),
+                        ..
+                    } if {
+                        let name = module.func(*cid).name.as_str();
+                        name.starts_with("llvm.memcpy.")
+                            || name.starts_with("llvm.memmove.")
+                            || name.starts_with("llvm.memset.")
+                            || (name.contains("texture2d") && name.contains("sample"))
+                    }
+                )
+            });
+            let needs_split = has_mid_block_split
+                || match &func.blocks[h].term {
+                    Terminator::Switch { .. } => true,
+                    Terminator::CondBr {
+                        true_bb, false_bb, ..
+                    } => {
+                        let t = true_bb.0 as usize;
+                        let f = false_bb.0 as usize;
+                        let touches_exit_or_latch = Some(t) == loop_merge
+                            || Some(f) == loop_merge
+                            || t == *latch
+                            || f == *latch;
+                        !touches_exit_or_latch
+                    }
+                    _ => false,
+                };
             if needs_split {
                 let preds: Vec<BlockId> = cfg.preds[h]
                     .iter()
@@ -2433,6 +2484,38 @@ fn validate_switch_constructs(
     Ok(())
 }
 
+/// Verify that every CFG edge `u -> v` that points backwards (or to self) in
+/// the final SPIR-V block emission `order` targets a `StructuredMerge::Loop`
+/// header (required by SPIR-V structured control flow validation).
+fn validate_rpo_backedges(
+    func: &PsbFunction,
+    merges: &HashMap<BlockId, StructuredMerge>,
+    order: &[BlockId],
+) -> Result<(), TranslateError> {
+    let mut pos: HashMap<BlockId, usize> = HashMap::with_capacity(order.len());
+    for (idx, &bb) in order.iter().enumerate() {
+        pos.insert(bb, idx);
+    }
+    for &u in order {
+        let up = pos[&u];
+        for v in func.blocks[u.0 as usize].term.successors() {
+            if let Some(&vp) = pos.get(&v)
+                && vp <= up
+                && !matches!(merges.get(&v), Some(StructuredMerge::Loop { .. }))
+            {
+                return Err(struct_err(format!(
+                    "non-loop back-edge bb{} (pos {up}) -> bb{} (pos {vp}) in {} (v merge={:?})",
+                    u.0,
+                    v.0,
+                    func.name,
+                    merges.get(&v)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Collect all blocks reachable from `start` strictly within `dom(sw)` before
 /// reaching `sw_merge` or any enclosing loop boundary.
 fn switch_subregion(
@@ -2845,10 +2928,6 @@ fn isolate_shared_selection_paths(
                 enclosing_loop_targets.insert(lh);
                 enclosing_loop_targets.insert(lm);
                 enclosing_loop_targets.insert(lc);
-            } else if !(cfg.dom(h, lh) && lh != h) {
-                // Never absorb or clone the latch of any loop not strictly
-                // nested inside `h` (cloning a latch duplicates its backedge).
-                enclosing_loop_targets.insert(lc);
             }
         }
         // Collect `inside` via structural dominator subtree of `h`, pruning
@@ -2903,13 +2982,25 @@ fn isolate_shared_selection_paths(
             if redirects.is_empty() {
                 continue;
             }
-            if region.len() >= 16
+            let has_direct_call = region.iter().any(|&b| {
+                func.blocks[b].insts.iter().any(|inst| {
+                    matches!(
+                        inst.kind,
+                        InstKind::Call {
+                            callee: super::ir::Callee::Direct(_),
+                            ..
+                        }
+                    )
+                })
+            });
+            if (region.len() >= 16 || has_direct_call)
                 && try_wrap_redirects_in_break_loop(
                     func,
                     cfg,
                     &loop_constructs,
                     merges,
                     &redirects,
+                    region.len(),
                     i1_ty,
                 )
             {
@@ -2968,16 +3059,13 @@ fn isolate_shared_selection_paths(
             lca = cur;
         }
         // Collect merge/continue targets of all loops enclosing `inner` so we
-        // NEVER treat a legal loop `break` or `continue` as a sibling escape,
-        // and never clone the latch of a loop not strictly nested inside `inner`.
+        // NEVER treat a legal loop `break` or `continue` as a sibling escape.
         let mut loop_targets: HashSet<usize> = HashSet::new();
         for &(lh, lm, lc) in &loop_constructs {
             if cfg.dom(lh, inner) && !cfg.dom(lm, inner) {
                 loop_targets.insert(lm);
                 loop_targets.insert(lc);
                 loop_targets.insert(lh);
-            } else if !(cfg.dom(inner, lh) && lh != inner) {
-                loop_targets.insert(lc);
             }
         }
         let mut redirects = Vec::new();
@@ -3032,6 +3120,7 @@ fn isolate_shared_selection_paths(
                 &loop_constructs,
                 merges,
                 &redirects,
+                region.len(),
                 i1_ty,
             ) {
                 return true;
@@ -3106,10 +3195,6 @@ fn isolate_shared_selection_paths(
                 enclosing_loop_targets.insert(lh);
                 enclosing_loop_targets.insert(lm);
                 enclosing_loop_targets.insert(lc);
-            } else if !(cfg.dom(h, lh) && lh != h) {
-                // Never absorb or clone the latch of any loop not strictly
-                // nested inside `h` (cloning a latch duplicates its backedge).
-                enclosing_loop_targets.insert(lc);
             }
         }
         let mut inside: BTreeSet<usize> = BTreeSet::new();
@@ -3176,6 +3261,7 @@ fn isolate_shared_selection_paths(
                 &loop_constructs,
                 merges,
                 &escape_redirects,
+                region.len(),
                 i1_ty,
             ) {
                 return true;
@@ -3215,6 +3301,7 @@ fn try_wrap_redirects_in_break_loop(
     loop_constructs: &[(usize, usize, usize)],
     merges: &HashMap<BlockId, StructuredMerge>,
     redirects: &[(usize, usize)],
+    region_len: usize,
     i1_ty: TypeId,
 ) -> bool {
     let mut loop_special: HashSet<usize> = HashSet::new();
@@ -3361,9 +3448,16 @@ fn try_wrap_redirects_in_break_loop(
                     st.extend(cfg.succs[u].iter().copied());
                 }
                 if ok && !vis.is_empty() {
-                    nat_body.extend(vis);
-                    absorbed = true;
-                    break;
+                    let single_entry = vis.iter().all(|&u| {
+                        cfg.preds[u]
+                            .iter()
+                            .all(|p| !cfg.reachable[*p] || nat_body.contains(p) || vis.contains(p))
+                    });
+                    if single_entry {
+                        nat_body.extend(vis);
+                        absorbed = true;
+                        break;
+                    }
                 }
             }
             if !absorbed {
@@ -3378,7 +3472,13 @@ fn try_wrap_redirects_in_break_loop(
                 }
             }
         }
-        if other_exits.len() > 24 {
+        // Wrapping adds 3 loop blocks + 1 demux + at most `other_exits.len()`
+        // empty edge blocks with ZERO instruction duplication and resolves ALL
+        // `reach_preds` at once, whereas falling back to `clone_region`
+        // duplicates up to `region_len * (reach_preds.len() - 1)` real blocks.
+        let est_clone_blocks = region_len.saturating_mul(reach_preds.len().saturating_sub(1));
+        let max_other_exits = 24usize.max(est_clone_blocks / 2).min(256);
+        if other_exits.len() > max_other_exits {
             continue;
         }
 
@@ -3923,10 +4023,6 @@ fn split_shared_merges(
             if cfg.dom(lh, h) && !cfg.dom(lm, h) {
                 enclosing_loop_targets.insert(lh);
                 enclosing_loop_targets.insert(lm);
-                enclosing_loop_targets.insert(lc);
-            } else if !(cfg.dom(h, lh) && lh != h) {
-                // Never absorb or clone the latch of any loop not strictly
-                // nested inside `h` (cloning a latch duplicates its backedge).
                 enclosing_loop_targets.insert(lc);
             }
         }
@@ -6384,5 +6480,330 @@ mod tests {
             orig_blocks,
             func.blocks.len()
         );
+    }
+
+    #[test]
+    fn isolate_shared_selection_with_sibling_loop_preserves_reducibility() {
+        let (mut module, i32_ty, i1_ty) = make_empty_module();
+        let fn_ty = module.get_or_intern_type(LlvmType::Function {
+            ret: i32_ty,
+            params: vec![i1_ty, i1_ty, i32_ty],
+            vararg: false,
+        });
+        // Selection `bb0` branches to `bb1` (inner selection) or `bb3` (shared
+        // sibling loop header). `bb1` escapes into `bb3` on one arm and jumps
+        // to `bb6` (shared merge) on the other:
+        //   bb0: condbr %c0, bb1, bb3
+        //   bb1: condbr %c1, bb3, bb6
+        //   bb3 (loop hdr): %i = phi [(%n, bb0), (%n, bb1), (%next, bb4)]; br bb4
+        //   bb4 (loop body/latch): %next = add %i, 1; %done = icmp eq %next, 10; condbr %done, bb5, bb3
+        //   bb5: br bb6
+        //   bb6: %res = phi [(0, bb1), (%next, bb5)]; ret %res
+        // Cloning the shared path starting at `bb3` must clone the ENTIRE
+        // sibling loop `{bb3, bb4, bb5}` (never excluding its latch `bb4`,
+        // which would slice the loop in half and create an irreducible cycle).
+        let mut func = PsbFunction {
+            id: FuncId(0),
+            name: "sibling_loop_clone_test".to_string(),
+            fn_ty,
+            ret_ty: i32_ty,
+            params: vec![
+                Param { value: ValueId(0), ty: i1_ty },
+                Param { value: ValueId(1), ty: i1_ty },
+                Param { value: ValueId(2), ty: i32_ty },
+            ],
+            is_declaration: false,
+            is_kernel: false,
+            values: vec![i1_ty, i1_ty, i32_ty],
+            blocks: Vec::new(),
+        };
+        let c0 = ValueId(0);
+        let c1 = ValueId(1);
+        let n = ValueId(2);
+        let i_val = func.alloc_value(i32_ty);
+        let next_val = func.alloc_value(i32_ty);
+        let done = func.alloc_value(i1_ty);
+        let res = func.alloc_value(i32_ty);
+        let k = |v: u128| Operand::Const(Constant::Int { ty: i32_ty, value: v });
+
+        func.blocks = vec![
+            BasicBlock {
+                id: BlockId(0),
+                insts: Vec::new(),
+                term: Terminator::CondBr {
+                    cond: Operand::Value(c0),
+                    true_bb: BlockId(1),
+                    false_bb: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                insts: Vec::new(),
+                term: Terminator::CondBr {
+                    cond: Operand::Value(c1),
+                    true_bb: BlockId(2),
+                    false_bb: BlockId(5),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                insts: vec![Inst {
+                    result: Some(i_val),
+                    kind: InstKind::Phi {
+                        ty: i32_ty,
+                        incoming: vec![
+                            (Operand::Value(n), BlockId(0)),
+                            (Operand::Value(n), BlockId(1)),
+                            (Operand::Value(next_val), BlockId(3)),
+                        ],
+                    },
+                }],
+                term: Terminator::Br(BlockId(3)),
+            },
+            BasicBlock {
+                id: BlockId(3),
+                insts: vec![
+                    Inst {
+                        result: Some(next_val),
+                        kind: InstKind::BinOp {
+                            op: BinOp::Add,
+                            ty: i32_ty,
+                            lhs: Operand::Value(i_val),
+                            rhs: k(1),
+                            flags: 0,
+                        },
+                    },
+                    Inst {
+                        result: Some(done),
+                        kind: InstKind::ICmp {
+                            ty: i1_ty,
+                            pred: ICmpPred::Eq,
+                            lhs: Operand::Value(next_val),
+                            rhs: k(10),
+                        },
+                    },
+                ],
+                term: Terminator::CondBr {
+                    cond: Operand::Value(done),
+                    true_bb: BlockId(4),
+                    false_bb: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(4),
+                insts: Vec::new(),
+                term: Terminator::Br(BlockId(5)),
+            },
+            BasicBlock {
+                id: BlockId(5),
+                insts: vec![Inst {
+                    result: Some(res),
+                    kind: InstKind::Phi {
+                        ty: i32_ty,
+                        incoming: vec![
+                            (k(0), BlockId(1)),
+                            (Operand::Value(next_val), BlockId(4)),
+                        ],
+                    },
+                }],
+                term: Terminator::Ret(Some(Operand::Value(res))),
+            },
+        ];
+
+        verify_function(&func).expect("initial sibling-loop CFG must be valid SSA");
+        try_native_structurize(&module, &mut func, i32_ty, i1_ty)
+            .expect("sibling loop inside shared selection path must structurize natively");
+        verify_function(&func).expect("structurized sibling-loop CFG must remain reducible & valid SSA");
+    }
+
+    #[test]
+    fn loop_region_does_not_absorb_multi_entry_exit_subgraph() {
+        let (mut module, i32_ty, i1_ty) = make_empty_module();
+        let fn_ty = module.get_or_intern_type(LlvmType::Function {
+            ret: i32_ty,
+            params: vec![i1_ty, i1_ty, i32_ty],
+            vararg: false,
+        });
+        // Multi-exit loop `bb1` with exits `bb2` (dominated by `bb1`), `bb3`
+        // (dominated by `bb1`), and `bb5`:
+        //   bb0 -> bb1 (header)
+        //   bb1: switch %x -> default bb2, 0 -> bb3, 1 -> bb4 (latch -> bb1)
+        //   bb2 (exit 1): condbr %c0, bb3, bb5
+        //   bb3 (exit 2): br bb5
+        //   bb4 (latch): br bb1
+        //   bb5: ret %x
+        // `bb3` is dominated by `bb1` and reaches exit `bb5`, BUT `bb3` ALSO
+        // has predecessor `bb2` (outside `body`)! Absorbing `bb3` into `body`
+        // without `bb2` would violate the single-entry loop invariant and make
+        // `route_multi_exit_loop` create a two-entry irreducible cycle
+        // `demux -> bb2 -> bb3 -> demux`.
+        let mut func = PsbFunction {
+            id: FuncId(0),
+            name: "multi_entry_exit_absorption_test".to_string(),
+            fn_ty,
+            ret_ty: i32_ty,
+            params: vec![
+                Param { value: ValueId(0), ty: i1_ty },
+                Param { value: ValueId(1), ty: i1_ty },
+                Param { value: ValueId(2), ty: i32_ty },
+            ],
+            is_declaration: false,
+            is_kernel: false,
+            values: vec![i1_ty, i1_ty, i32_ty],
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    insts: Vec::new(),
+                    term: Terminator::Br(BlockId(1)),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    insts: Vec::new(),
+                    term: Terminator::Switch {
+                        cond: Operand::Value(ValueId(2)),
+                        default_bb: BlockId(2),
+                        cases: vec![(0, BlockId(3)), (1, BlockId(4))],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    insts: Vec::new(),
+                    term: Terminator::CondBr {
+                        cond: Operand::Value(ValueId(0)),
+                        true_bb: BlockId(3),
+                        false_bb: BlockId(5),
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    insts: Vec::new(),
+                    term: Terminator::Br(BlockId(5)),
+                },
+                BasicBlock {
+                    id: BlockId(4),
+                    insts: Vec::new(),
+                    term: Terminator::Br(BlockId(1)),
+                },
+                BasicBlock {
+                    id: BlockId(5),
+                    insts: Vec::new(),
+                    term: Terminator::Ret(Some(Operand::Value(ValueId(2)))),
+                },
+            ],
+        };
+
+        verify_function(&func).expect("initial multi-exit CFG must be valid");
+        let cfg = CfgInfo::build(&func);
+        let (body, exits) = loop_region_and_exits(&func, &cfg, 1, &[4]);
+        assert!(
+            !body.contains(&3),
+            "bb3 has external predecessor bb2 and must not be absorbed into loop body"
+        );
+        assert!(exits.contains(&2) && exits.contains(&3));
+        try_native_structurize(&module, &mut func, i32_ty, i1_ty)
+            .expect("multi-exit loop must structurize natively without creating irreducible cycle");
+        verify_function(&func).expect("post-structurization CFG must remain reducible");
+    }
+
+    #[test]
+    fn normalize_loop_headers_splits_header_with_mid_block_split_intrinsic() {
+        let (mut module, i32_ty, i1_ty) = make_empty_module();
+        let void_ty = module.get_or_intern_type(LlvmType::Void);
+        let ptr_ty = module.get_or_intern_type(LlvmType::Pointer { addrspace: 0 });
+        let i64_ty = module.get_or_intern_type(LlvmType::Integer(64));
+        let memcpy_fn_ty = module.get_or_intern_type(LlvmType::Function {
+            ret: void_ty,
+            params: vec![ptr_ty, ptr_ty, i64_ty, i1_ty],
+            vararg: false,
+        });
+        let memcpy_fid = FuncId(0);
+        module.functions.push(PsbFunction {
+            id: memcpy_fid,
+            name: "llvm.memcpy.p0.p0.i64".to_string(),
+            fn_ty: memcpy_fn_ty,
+            ret_ty: void_ty,
+            params: Vec::new(),
+            is_declaration: true,
+            is_kernel: false,
+            values: Vec::new(),
+            blocks: Vec::new(),
+        });
+
+        let fn_ty = module.get_or_intern_type(LlvmType::Function {
+            ret: void_ty,
+            params: vec![ptr_ty, ptr_ty, i1_ty],
+            vararg: false,
+        });
+        let mut func = PsbFunction {
+            id: FuncId(1),
+            name: "loop_header_memcpy_test".to_string(),
+            fn_ty,
+            ret_ty: void_ty,
+            params: vec![
+                Param { value: ValueId(0), ty: ptr_ty },
+                Param { value: ValueId(1), ty: ptr_ty },
+                Param { value: ValueId(2), ty: i1_ty },
+            ],
+            is_declaration: false,
+            is_kernel: false,
+            values: vec![ptr_ty, ptr_ty, i1_ty],
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    insts: Vec::new(),
+                    term: Terminator::Br(BlockId(1)),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    insts: vec![Inst {
+                        result: None,
+                        kind: InstKind::Call {
+                            callee: super::super::ir::Callee::Direct(memcpy_fid),
+                            fn_ty: memcpy_fn_ty,
+                            args: vec![
+                                Operand::Value(ValueId(0)),
+                                Operand::Value(ValueId(1)),
+                                Operand::Const(Constant::Int { ty: i64_ty, value: 64 }),
+                                Operand::Const(Constant::Int { ty: i1_ty, value: 0 }),
+                            ],
+                            ret_ty: void_ty,
+                            is_tail: false,
+                        },
+                    }],
+                    term: Terminator::CondBr {
+                        cond: Operand::Value(ValueId(2)),
+                        true_bb: BlockId(1),
+                        false_bb: BlockId(2),
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    insts: Vec::new(),
+                    term: Terminator::Ret(None),
+                },
+            ],
+        };
+
+        let scfg = try_native_structurize(&module, &mut func, i32_ty, i1_ty)
+            .expect("loop header containing llvm.memcpy must structurize natively");
+        verify_function(&func).expect("structurized loop must be valid SSA");
+        for (&hdr, &merge) in &scfg.merges {
+            if matches!(merge, StructuredMerge::Loop { .. }) {
+                let has_memcpy = func.blocks[hdr.0 as usize].insts.iter().any(|inst| {
+                    matches!(
+                        &inst.kind,
+                        InstKind::Call {
+                            callee: super::super::ir::Callee::Direct(cid),
+                            ..
+                        } if *cid == memcpy_fid
+                    )
+                });
+                assert!(
+                    !has_memcpy,
+                    "loop header bb{} must not retain mid-block-splitting llvm.memcpy",
+                    hdr.0
+                );
+            }
+        }
     }
 }
