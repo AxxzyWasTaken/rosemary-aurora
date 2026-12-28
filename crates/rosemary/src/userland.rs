@@ -88,6 +88,11 @@ impl<S: DylibSource> DylibSource for BaseLibraries<S> {
             trace_overlay_hit(request.install_name, &overlay);
             return Ok(Some(fetched));
         }
+        // When `ROSEMARY_MACOS_DSC` is active and provides this userspace
+        // library, defer to `DscProvider` rather than loading a stale root copy.
+        if crate::dsc::provides_for_flavor(request.install_name, self.flavor) {
+            return Ok(None);
+        }
         let root = self.root_candidate(request.install_name);
         if let Some(fetched) = self.try_load(&root) {
             return Ok(Some(fetched));

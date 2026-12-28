@@ -650,6 +650,8 @@ pub(crate) struct HostProviders {
     eager: machish::resolve::SyntheticDylib,
     /// What only lifted code is given. See [`crate::shims::ldt`].
     emulation: machish::resolve::SyntheticDylib,
+    /// Optional opt-in macOS `dyld_shared_cache` provider (`ROSEMARY_MACOS_DSC`).
+    dsc: Option<crate::dsc::DscProvider>,
     native: NativeDylibProvider,
 }
 
@@ -676,6 +678,10 @@ pub(crate) fn announce_strict() {
 
 impl HostProviders {
     pub(crate) fn new() -> Self {
+        Self::for_cpu_type(machish::spec::constants::CPU_TYPE_X86_64)
+    }
+
+    pub(crate) fn for_cpu_type(cpu_type: i32) -> Self {
         let mut native = NativeDylibProvider::system();
         // Symbols whose Darwin and host ABIs differ, or that would be handed
         // one of `darwin`'s own structures, must not become an address by
@@ -684,7 +690,8 @@ impl HostProviders {
         crate::objc::host::deny_foreign_classes(&mut native);
         crate::frameworks::deny_host_frameworks(&mut native);
         crate::gl::deny_host_gl(&mut native);
-        HostProviders {
+        let dsc = crate::dsc::DscProvider::for_cpu_type(cpu_type);
+        let hosts = HostProviders {
             runtime: crate::shims::runtime::provider(),
             darwin: darwin::provider(),
             objc: crate::objc::dispatch::provider(),
@@ -696,8 +703,19 @@ impl HostProviders {
             opengl: crate::gl::provider(),
             eager: eager_binding_shims(),
             emulation: crate::shims::ldt::emulation_provider(),
+            dsc,
             native,
+        };
+        if let Some(dsc) = &hosts.dsc {
+            let bottom_floor: [&dyn SymbolProvider; 4] = [
+                &hosts.runtime,
+                &hosts.darwin,
+                &hosts.dyld,
+                &hosts.frameworks,
+            ];
+            dsc.runtime().patch_bottom_floor_once(&bottom_floor);
         }
+        hosts
     }
 
     /// The chain, with `extra` consulted ahead of everything.
@@ -709,6 +727,16 @@ impl HostProviders {
         let mut providers: Vec<&dyn SymbolProvider> = extra.to_vec();
         providers.push(&self.runtime);
         providers.push(&self.darwin);
+        providers.push(&self.dyld);
+        // When `ROSEMARY_MACOS_DSC` is active for this guest architecture,
+        // non-bottom-floor userspace frameworks (`libobjc.A.dylib`,
+        // `CoreFoundation`, `Foundation`, `libswift*`, `SwiftUI`, etc.) resolve
+        // from the mapped DSC ahead of Rosemary's partial built-in framework
+        // stubs, while bottom-floor libraries (`libSystem*`, `libdispatch`,
+        // `Metal`, `IOSurface`, `SkyLight`, etc.) still fall through to shims.
+        if let Some(dsc) = &self.dsc {
+            providers.push(dsc);
+        }
         providers.push(&self.objc);
         providers.push(&self.frameworks);
         providers.extend(
@@ -716,7 +744,6 @@ impl HostProviders {
                 .iter()
                 .map(|lib| lib as &dyn SymbolProvider),
         );
-        providers.push(&self.dyld);
         providers.push(&self.steam);
         providers.push(&self.opengl);
         providers.push(&self.openal);
@@ -1164,6 +1191,8 @@ impl<M: Regions> Program<M> {
             || crate::retstub::contains(va)
             // Or `tlv_get_addr`, which every thread-local read calls.
             || crate::tls::contains(va)
+            // Or an opt-in mapped macOS dyld shared cache (`ROSEMARY_MACOS_DSC`).
+            || crate::dsc::contains(va)
     }
 
     /// The file and slide of the image, linked or loaded since, whose code holds `va`.
@@ -1190,6 +1219,7 @@ impl<M: Regions> Program<M> {
             .or_else(|| crate::trampoline::locate(va))
             .or_else(|| crate::retstub::locate(va))
             .or_else(|| crate::tls::locate(va))
+            .or_else(|| crate::dsc::locate(va))
     }
 
     /// Record what each import slot holds once the link has finished writing
