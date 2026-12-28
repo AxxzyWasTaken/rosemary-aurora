@@ -93,6 +93,7 @@ pub mod script;
 mod scroll;
 mod segmented;
 mod sheet;
+pub mod skylight;
 mod slider;
 mod split;
 mod status;
@@ -203,9 +204,6 @@ exports::exports! {
         "CGDisplayRestoreColorSyncSettings" => screen::CGDisplayRestoreColorSyncSettings,
         "CGRestorePermanentDisplayConfiguration" => screen::CGRestorePermanentDisplayConfiguration,
         "CGDisplayIsInMirrorSet" => screen::CGDisplayIsInMirrorSet,
-        "CGSMainConnectionID" => screen::CGSMainConnectionID,
-        "CGSSetWindowBackgroundBlurRadius" => screen::CGSSetWindowBackgroundBlurRadius,
-        "CGSGetCursorScale" => screen::CGSGetCursorScale,
         "CGDisplayCreateImage" => screen::CGDisplayCreateImage,
         "CGDisplayStreamCreate" => screen::CGDisplayStreamCreate,
         "CGDisplayStreamGetRunLoopSource" => screen::CGDisplayStreamGetRunLoopSource,
@@ -1556,16 +1554,16 @@ mod tests {
             corefoundation::api::CFRelease(win_list);
             assert_eq!(screen::CGDisplayIsInMirrorSet(0), 0);
             screen::CGRestorePermanentDisplayConfiguration();
-            assert_ne!(screen::CGSMainConnectionID(), 0);
-            assert_eq!(screen::CGSSetWindowBackgroundBlurRadius(1, 1, 12), 0);
+            assert_ne!(skylight::SLSMainConnectionID(), 0);
+            assert_eq!(skylight::SLSSetWindowBackgroundBlurRadius(1, 1, 12), 0);
             let mut cursor_scale = 0.0f64;
             assert_eq!(
-                screen::CGSGetCursorScale(screen::CGSMainConnectionID(), &mut cursor_scale),
+                skylight::SLSGetCursorScale(skylight::SLSMainConnectionID(), &mut cursor_scale),
                 0
             );
             assert_eq!(cursor_scale, 1.0);
             assert_ne!(
-                screen::CGSGetCursorScale(screen::CGSMainConnectionID(), std::ptr::null_mut()),
+                skylight::SLSGetCursorScale(skylight::SLSMainConnectionID(), std::ptr::null_mut()),
                 0
             );
             assert_eq!(

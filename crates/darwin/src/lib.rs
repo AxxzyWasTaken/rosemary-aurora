@@ -133,6 +133,7 @@ mod unfair_lock;
 pub mod utmpx;
 pub mod uuid;
 pub mod vararg;
+pub mod variant;
 #[cfg(not(target_os = "macos"))]
 pub mod vis;
 pub mod vmmap;
@@ -417,6 +418,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     printf_l::MODULE,
     sprintf::MODULE,
     strfmt::MODULE,
+    variant::MODULE,
     xpc::MODULE,
 ];
 

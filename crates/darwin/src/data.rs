@@ -19,6 +19,19 @@ struct DefaultLog([u8; 8]);
 #[cfg(not(target_os = "macos"))]
 static DEFAULT_LOG: DefaultLog = DefaultLog([0; 8]);
 
+/// Storage for `OS_LOG_DISABLED` (`_os_log_disabled`).
+#[cfg(not(target_os = "macos"))]
+static DISABLED_LOG: DefaultLog = DefaultLog([1; 8]);
+
+/// Storage for `OS_ACTIVITY_CURRENT` (`_os_activity_current`).
+#[cfg(not(target_os = "macos"))]
+static CURRENT_ACTIVITY: DefaultLog = DefaultLog([2; 8]);
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn disabled_log_address() -> usize {
+    &raw const DISABLED_LOG as usize
+}
+
 /// A `const char *const` global.
 #[cfg(not(target_os = "macos"))]
 #[repr(transparent)]
@@ -43,6 +56,8 @@ exports::exports! {
     data {
         "__res" => (&raw const RESOLVER_STATE).cast::<u8>() as usize as u64,
         "__os_log_default" => &raw const DEFAULT_LOG as usize as u64,
+        "__os_log_disabled" => &raw const DISABLED_LOG as usize as u64,
+        "__os_activity_current" => &raw const CURRENT_ACTIVITY as usize as u64,
         "_kOSThermalNotificationPressureLevelName" =>
             &raw const THERMAL_PRESSURE_LEVEL_NAME as usize as u64,
     }

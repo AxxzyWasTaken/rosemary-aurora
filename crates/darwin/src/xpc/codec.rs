@@ -102,7 +102,11 @@ pub fn encode(value: &Value, out: &mut Vec<u8>, ports: &mut Vec<Name>) -> Result
             out.extend_from_slice(&(ports.len() as u32).to_le_bytes());
             ports.push(endpoint.port());
         }
-        Value::Error(_) | Value::Connection(_) => return Err(Unencodable),
+        Value::Error(_)
+        | Value::Connection(_)
+        | Value::Fd(_)
+        | Value::Shmem(_)
+        | Value::Transaction(_) => return Err(Unencodable),
     }
     Ok(())
 }

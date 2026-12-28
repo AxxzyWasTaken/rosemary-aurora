@@ -74,6 +74,49 @@ unsafe extern "C" fn continuous_time() -> u64 {
     nanoseconds(crate::clock::CONTINUOUS_TIME)
 }
 
+/// `uint64_t mach_approximate_time(void)`.
+unsafe extern "C" fn approximate_time() -> u64 {
+    absolute_time_nanos()
+}
+
+/// `uint64_t mach_continuous_approximate_time(void)`.
+unsafe extern "C" fn continuous_approximate_time() -> u64 {
+    nanoseconds(crate::clock::CONTINUOUS_TIME)
+}
+
+/// `kern_return_t mach_get_times(uint64_t *absolute_time, uint64_t *continuous_time,
+/// struct timespec *tp)`: fills any non-null out pointers consistently.
+///
+/// # Safety
+///
+/// Each non-null out pointer must be writable for its respective type.
+unsafe extern "C" fn get_times(
+    abs_out: *mut u64,
+    cont_out: *mut u64,
+    tp_out: *mut libc::timespec,
+) -> i32 {
+    if !abs_out.is_null() {
+        // SAFETY: caller states `abs_out` is writable.
+        unsafe { abs_out.write(absolute_time_nanos()) };
+    }
+    if !cont_out.is_null() {
+        // SAFETY: caller states `cont_out` is writable.
+        unsafe { cont_out.write(nanoseconds(crate::clock::CONTINUOUS_TIME)) };
+    }
+    if !tp_out.is_null() {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid `timespec` pointer.
+        if unsafe { crate::syscall::clock_gettime(libc::CLOCK_REALTIME, &mut ts) } == 0 {
+            // SAFETY: caller states `tp_out` is writable.
+            unsafe { tp_out.write(ts) };
+        }
+    }
+    kern::KERN_SUCCESS
+}
+
 /// `kern_return_t mach_timebase_info(mach_timebase_info_t)`.
 unsafe extern "C" fn timebase_info(info: *mut c_void) -> i32 {
     if info.is_null() {
@@ -105,6 +148,9 @@ exports::exports! {
     functions in crate::library::SYSTEM_KERNEL {
         "mach_absolute_time" => absolute_time,
         "mach_continuous_time" => continuous_time,
+        "mach_approximate_time" => approximate_time,
+        "mach_continuous_approximate_time" => continuous_approximate_time,
+        "mach_get_times" => get_times,
         "mach_timebase_info" => timebase_info,
         "mach_wait_until" => wait_until,
 
@@ -195,6 +241,7 @@ exports::exports! {
         "vm_remap" | "mach_vm_remap" => vm::mach_vm_remap,
         "mach_make_memory_entry" | "mach_make_memory_entry_64" => entry::mach_make_memory_entry_64,
         "vm_copy" | "mach_vm_copy" => vm::vm_copy,
+        "vm_purgable_control" | "mach_vm_purgable_control" => vm::mach_vm_purgable_control,
 
         "mach_msg" => msg::mach_msg,
         "mach_msg_send" => msg::mach_msg_send,
@@ -337,5 +384,31 @@ mod tests {
             before <= media && media <= after,
             "{before} <= {media} <= {after}"
         );
+    }
+
+    #[test]
+    fn mach_get_times_and_purgable_control_succeed() {
+        let mut abs = 0u64;
+        let mut cont = 0u64;
+        let mut tp = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: writable stack variables.
+        unsafe {
+            assert_eq!(get_times(&mut abs, &mut cont, &mut tp), kern::KERN_SUCCESS);
+            assert!(abs > 0);
+            assert!(cont > 0);
+            assert!(tp.tv_sec > 0);
+            assert!(approximate_time() > 0);
+            assert!(continuous_approximate_time() > 0);
+
+            let mut state = 42i32;
+            assert_eq!(
+                vm::mach_vm_purgable_control(space::TASK_SELF, 0, 0, &mut state),
+                kern::KERN_SUCCESS
+            );
+            assert_eq!(state, 0);
+        }
     }
 }

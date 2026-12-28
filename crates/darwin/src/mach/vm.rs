@@ -1172,6 +1172,30 @@ pub extern "C" fn vm_copy(task: Name, source: u64, size: u64, dest: u64) -> i32 
     }
 }
 
+/// `kern_return_t mach_vm_purgable_control(vm_map_t target_task,
+/// mach_vm_address_t address, vm_purgable_t control, int *state)`.
+///
+/// Linux mappings are never automatically purged like XNU volatile pages;
+/// report `VM_PURGABLE_NONVOLATILE` (`0`) so caches (`CoreFoundation`,
+/// `CoreImage`, `RenderBox`, `AppKit`, `libobjc`) keep their buffers intact.
+///
+/// # Safety
+///
+/// `state` is null or a writable `i32`.
+pub unsafe extern "C" fn mach_vm_purgable_control(
+    _target_task: Name,
+    _address: u64,
+    _control: i32,
+    state: *mut i32,
+) -> i32 {
+    if !state.is_null() {
+        // `VM_PURGABLE_NONVOLATILE` = 0.
+        // SAFETY: caller states `state` is writable.
+        unsafe { state.write(0) };
+    }
+    KERN_SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

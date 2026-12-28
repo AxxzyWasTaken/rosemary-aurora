@@ -226,6 +226,108 @@ pub unsafe extern "C" fn os_unfair_lock_assert_not_owner(lock_ptr: *mut c_void) 
     check(assert_owner(unsafe { word(lock_ptr) }, me(), false));
 }
 
+/// Private no-TSD entry points used by `libobjc` and `libsystem_malloc`.
+pub unsafe extern "C" fn os_unfair_lock_lock_no_tsd(
+    lock_ptr: *mut c_void,
+    options: u32,
+    _mach_thread: u32,
+) {
+    // SAFETY: `lock_ptr` is a writable, aligned `os_unfair_lock`.
+    unsafe { os_unfair_lock_lock_with_options(lock_ptr, options) };
+}
+
+pub unsafe extern "C" fn os_unfair_lock_unlock_no_tsd(lock_ptr: *mut c_void, _mach_thread: u32) {
+    // SAFETY: `lock_ptr` is a writable, aligned `os_unfair_lock`.
+    unsafe { os_unfair_lock_unlock(lock_ptr) };
+}
+
+/// `os_unfair_recursive_lock`, from `<os/lock_private.h>`: an `os_unfair_lock`
+/// followed by a `uint32_t` recursion count (`0` when acquired once).
+#[repr(C)]
+struct RecursiveLock {
+    lock: AtomicU32,
+    count: u32,
+}
+
+/// # Safety
+///
+/// `lock_ptr` is a writable, aligned `os_unfair_recursive_lock`.
+#[inline(always)]
+unsafe fn recursive_lock<'a>(lock_ptr: *mut c_void) -> &'a mut RecursiveLock {
+    unsafe { &mut *(lock_ptr.cast::<RecursiveLock>()) }
+}
+
+/// `void os_unfair_recursive_lock_lock_with_options(os_unfair_recursive_lock_t, os_unfair_lock_options_t)`.
+pub unsafe extern "C" fn os_unfair_recursive_lock_lock_with_options(
+    lock_ptr: *mut c_void,
+    options: u32,
+) {
+    let owner = me();
+    // SAFETY: caller provides a writable `os_unfair_recursive_lock`.
+    let rlock = unsafe { recursive_lock(lock_ptr) };
+    if rlock.lock.load(Ordering::Relaxed) & !WAITERS == owner {
+        rlock.count = rlock.count.checked_add(1).expect("recursive lock overflow");
+        return;
+    }
+    check(lock(&rlock.lock, owner, options & ADAPTIVE_SPIN != 0));
+    rlock.count = 0;
+}
+
+/// `bool os_unfair_recursive_lock_trylock(os_unfair_recursive_lock_t)`.
+pub unsafe extern "C" fn os_unfair_recursive_lock_trylock(lock_ptr: *mut c_void) -> bool {
+    let owner = me();
+    // SAFETY: caller provides a writable `os_unfair_recursive_lock`.
+    let rlock = unsafe { recursive_lock(lock_ptr) };
+    if rlock.lock.load(Ordering::Relaxed) & !WAITERS == owner {
+        rlock.count = rlock.count.checked_add(1).expect("recursive lock overflow");
+        return true;
+    }
+    if try_lock(&rlock.lock, owner) {
+        rlock.count = 0;
+        return true;
+    }
+    false
+}
+
+/// `void os_unfair_recursive_lock_unlock(os_unfair_recursive_lock_t)`.
+pub unsafe extern "C" fn os_unfair_recursive_lock_unlock(lock_ptr: *mut c_void) {
+    let owner = me();
+    // SAFETY: caller provides a writable `os_unfair_recursive_lock`.
+    let rlock = unsafe { recursive_lock(lock_ptr) };
+    if rlock.lock.load(Ordering::Relaxed) & !WAITERS != owner {
+        die(Misuse::NotOwner);
+    }
+    if rlock.count > 0 {
+        rlock.count -= 1;
+        return;
+    }
+    check(unlock(&rlock.lock, owner));
+}
+
+/// `bool os_unfair_recursive_lock_tryunlock4objc(os_unfair_recursive_lock_t)`:
+/// unlocks and returns `true` if owned by the current thread, otherwise `false`.
+pub unsafe extern "C" fn os_unfair_recursive_lock_tryunlock4objc(lock_ptr: *mut c_void) -> bool {
+    let owner = me();
+    // SAFETY: caller provides a writable `os_unfair_recursive_lock`.
+    let rlock = unsafe { recursive_lock(lock_ptr) };
+    if rlock.lock.load(Ordering::Relaxed) & !WAITERS != owner {
+        return false;
+    }
+    if rlock.count > 0 {
+        rlock.count -= 1;
+        return true;
+    }
+    unlock(&rlock.lock, owner).is_ok()
+}
+
+/// `bool os_unfair_recursive_lock_owned(os_unfair_recursive_lock_t)`.
+pub unsafe extern "C" fn os_unfair_recursive_lock_owned(lock_ptr: *mut c_void) -> bool {
+    let owner = me();
+    // SAFETY: caller provides a readable `os_unfair_recursive_lock`.
+    let rlock = unsafe { recursive_lock(lock_ptr) };
+    rlock.lock.load(Ordering::Relaxed) & !WAITERS == owner
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_PLATFORM {
         "os_unfair_lock_lock" => os_unfair_lock_lock,
@@ -234,6 +336,13 @@ exports::exports! {
         "os_unfair_lock_unlock" => os_unfair_lock_unlock,
         "os_unfair_lock_assert_owner" => os_unfair_lock_assert_owner,
         "os_unfair_lock_assert_not_owner" => os_unfair_lock_assert_not_owner,
+        "os_unfair_lock_lock_no_tsd" => os_unfair_lock_lock_no_tsd,
+        "os_unfair_lock_unlock_no_tsd" => os_unfair_lock_unlock_no_tsd,
+        "os_unfair_recursive_lock_lock_with_options" => os_unfair_recursive_lock_lock_with_options,
+        "os_unfair_recursive_lock_trylock" => os_unfair_recursive_lock_trylock,
+        "os_unfair_recursive_lock_unlock" => os_unfair_recursive_lock_unlock,
+        "os_unfair_recursive_lock_tryunlock4objc" => os_unfair_recursive_lock_tryunlock4objc,
+        "os_unfair_recursive_lock_owned" => os_unfair_recursive_lock_owned,
     }
 }
 
@@ -324,5 +433,28 @@ mod tests {
         }
         assert_eq!(count.load(Ordering::Relaxed), 8000);
         assert_eq!(w.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn recursive_lock_tracks_nested_acquisitions_and_objc_tryunlock() {
+        let mut raw = [0u32; 2];
+        let p = raw.as_mut_ptr().cast::<c_void>();
+        // SAFETY: `raw` has the exact layout and alignment of `RecursiveLock`.
+        unsafe {
+            assert!(!os_unfair_recursive_lock_owned(p));
+            assert!(!os_unfair_recursive_lock_tryunlock4objc(p));
+            os_unfair_recursive_lock_lock_with_options(p, 0);
+            assert!(os_unfair_recursive_lock_owned(p));
+            assert!(os_unfair_recursive_lock_trylock(p));
+            os_unfair_recursive_lock_lock_with_options(p, ADAPTIVE_SPIN);
+            assert_eq!(raw[1], 2);
+            os_unfair_recursive_lock_unlock(p);
+            assert!(os_unfair_recursive_lock_owned(p));
+            assert!(os_unfair_recursive_lock_tryunlock4objc(p));
+            assert!(os_unfair_recursive_lock_owned(p));
+            assert!(os_unfair_recursive_lock_tryunlock4objc(p));
+            assert!(!os_unfair_recursive_lock_owned(p));
+            assert_eq!(raw, [0, 0]);
+        }
     }
 }

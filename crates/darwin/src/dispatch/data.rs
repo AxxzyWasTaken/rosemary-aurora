@@ -25,6 +25,29 @@ pub struct Data {
     queue: u64,
 }
 
+/// Copy the bytes of a `dispatch_data_t` (for `xpc_data_create_with_dispatch_data`).
+///
+/// # Safety
+///
+/// `handle` is null or a live dispatch object of this crate's.
+pub(crate) unsafe fn copy_bytes(handle: u64) -> Option<Vec<u8>> {
+    // SAFETY: caller's guarantee.
+    unsafe { super::object::typed(handle, Kind::Data) }?;
+    // SAFETY: `typed` verified `Kind::Data`.
+    let data = unsafe { &*(handle as *const Data) };
+    if data.size == 0 {
+        return Some(Vec::new());
+    }
+    if !data.owned.is_empty() {
+        return Some(data.owned.clone());
+    }
+    if !data.borrowed.is_null() {
+        // SAFETY: `borrowed` stays alive for the lifetime of `Data`.
+        return Some(unsafe { std::slice::from_raw_parts(data.borrowed.cast::<u8>(), data.size) }.to_vec());
+    }
+    Some(Vec::new())
+}
+
 /// `DISPATCH_DATA_DESTRUCTOR_FREE`, which asks for plain `free` rather than a block.
 ///
 /// Darwin spells it as the address of a known block, so a guest passes a pointer this

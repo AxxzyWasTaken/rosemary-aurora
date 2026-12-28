@@ -617,33 +617,6 @@ pub unsafe extern "C" fn CGRestorePermanentDisplayConfiguration() {
     unsafe { CGDisplayRestoreColorSyncSettings() };
 }
 
-/// `CGSConnectionID CGSMainConnectionID(void)`: private WindowServer connection
-/// identifier queried by terminal/window utilities (e.g. winit/Alacritty).
-#[allow(non_snake_case)]
-pub extern "C" fn CGSMainConnectionID() -> u32 {
-    1
-}
-
-/// `CGError CGSSetWindowBackgroundBlurRadius(CGSConnectionID, NSInteger, int)`:
-/// no-op returning `kCGErrorSuccess` (0).
-#[allow(non_snake_case)]
-pub extern "C" fn CGSSetWindowBackgroundBlurRadius(_cid: u32, _wid: isize, _radius: i32) -> i32 {
-    0
-}
-
-/// `CGError CGSGetCursorScale(CGSConnectionID, CGFloat *scale)`: private
-/// WindowServer SPI queried by apps such as Blender (`GHOST_SystemCocoa`) to
-/// scale software cursors according to macOS Accessibility pointer size.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn CGSGetCursorScale(_cid: u32, out_scale: *mut f64) -> i32 {
-    if out_scale.is_null() {
-        return 1001; // kCGErrorIllegalArgument
-    }
-    // SAFETY: caller passed a writable `CGFloat *` (`double *` on 64-bit).
-    unsafe { out_scale.write(1.0) };
-    0
-}
-
 /// `CGImageRef CGDisplayCreateImage(CGDirectDisplayID)`: returns NULL when
 /// desktop screen capture is not exposed to the guest.
 #[allow(non_snake_case)]

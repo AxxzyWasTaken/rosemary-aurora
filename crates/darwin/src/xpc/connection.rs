@@ -1388,6 +1388,58 @@ pub unsafe extern "C" fn xpc_connection_copy_entitlement_value(
     0
 }
 
+pub(crate) fn current_audit_token() -> [u32; 8] {
+    // SAFETY: POSIX process identity queries.
+    let (euid, egid, ruid, rgid, pid) = unsafe {
+        (
+            libc::geteuid(),
+            libc::getegid(),
+            libc::getuid(),
+            libc::getgid(),
+            libc::getpid() as u32,
+        )
+    };
+    [euid, euid, egid, ruid, rgid, pid, pid, 0]
+}
+
+pub(crate) fn audit_token_of(handle: Handle) -> [u32; 8] {
+    let peer = peer_of(handle);
+    if peer.pid == 0 {
+        return current_audit_token();
+    }
+    [
+        peer.euid,
+        peer.euid,
+        peer.egid,
+        peer.euid,
+        peer.egid,
+        peer.pid as u32,
+        peer.asid as u32,
+        0,
+    ]
+}
+
+/// `void xpc_connection_get_audit_token(xpc_connection_t, audit_token_t *)`.
+pub unsafe extern "C" fn xpc_connection_get_audit_token(handle: Handle, token: *mut u32) {
+    if token.is_null() {
+        return;
+    }
+    let words = audit_token_of(handle);
+    // SAFETY: `audit_token_t` is `unsigned int val[8]`.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), token, 8) };
+}
+
+/// `void xpc_connection_set_legacy(xpc_connection_t)`.
+pub extern "C" fn xpc_connection_set_legacy(_handle: Handle) {}
+
+/// `void xpc_connection_set_privileged(xpc_connection_t)`.
+pub extern "C" fn xpc_connection_set_privileged(_handle: Handle) {}
+
+/// `int xpc_connection_get_bs_type(xpc_connection_t)`.
+pub extern "C" fn xpc_connection_get_bs_type(_handle: Handle) -> i32 {
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

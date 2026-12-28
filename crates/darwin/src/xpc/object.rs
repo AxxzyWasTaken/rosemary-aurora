@@ -5,9 +5,10 @@
 //! here therefore begins with dispatch's [`Header`], so `xpc_retain`,
 //! `os_retain`, `dispatch_retain` and `objc_retain` all move one count.
 
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::dispatch::object::{self as dispatch, Header, Kind};
 
@@ -92,6 +93,52 @@ impl Type {
 /// One word per type; only the addresses matter.
 static TYPE_TOKENS: [u64; TYPES.len()] = [0; TYPES.len()];
 
+/// An owned file descriptor duplicated by `xpc_fd_create`, closed on drop.
+pub struct OwnedFd(i32);
+
+impl OwnedFd {
+    pub fn from_dup(fd: i32) -> Option<Self> {
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open fd safely, returning -1 on EBADF.
+        let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        (duped >= 0).then_some(Self(duped))
+    }
+
+    pub fn dup(&self) -> i32 {
+        // SAFETY: `self.0` is a valid open fd owned by `self`.
+        unsafe { libc::fcntl(self.0, libc::F_DUPFD_CLOEXEC, 0) }
+    }
+
+    pub fn raw(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: owned by this `OwnedFd`.
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+/// Shared memory payload captured by `xpc_shmem_create`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Shmem(Box<[u8]>);
+
+impl Shmem {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// What an object holds.
 pub enum Value {
     Null,
@@ -104,6 +151,9 @@ pub enum Value {
     Data(Box<[u8]>),
     String(CString),
     Uuid([u8; 16]),
+    Fd(OwnedFd),
+    Shmem(Shmem),
+    Transaction(CString),
     Array(Array),
     Dictionary(Dictionary),
     /// What a connection's handler receives when the connection breaks:
@@ -116,7 +166,7 @@ pub enum Value {
 impl Value {
     pub fn kind(&self) -> Type {
         match self {
-            Value::Null => Type::Null,
+            Value::Null | Value::Transaction(_) => Type::Null,
             Value::Bool(_) => Type::Bool,
             Value::Int64(_) => Type::Int64,
             Value::Uint64(_) => Type::Uint64,
@@ -125,6 +175,8 @@ impl Value {
             Value::Data(_) => Type::Data,
             Value::String(_) => Type::String,
             Value::Uuid(_) => Type::Uuid,
+            Value::Fd(_) => Type::Fd,
+            Value::Shmem(_) => Type::Shmem,
             Value::Array(_) => Type::Array,
             Value::Dictionary(_) => Type::Dictionary,
             Value::Error(_) => Type::Error,
@@ -395,6 +447,194 @@ pub unsafe extern "C" fn xpc_uuid_get_bytes(object: Handle) -> *const u8 {
     }
 }
 
+/// `xpc_object_t xpc_fd_create(int fd)`.
+pub extern "C" fn xpc_fd_create(fd: i32) -> Handle {
+    OwnedFd::from_dup(fd).map_or(0, |owned| new(Value::Fd(owned)))
+}
+
+/// `int xpc_fd_dup(xpc_object_t xfd)`.
+pub unsafe extern "C" fn xpc_fd_dup(object: Handle) -> i32 {
+    match unsafe { value(object) } {
+        Some(Value::Fd(fd)) => fd.dup(),
+        _ => -1,
+    }
+}
+
+/// `xpc_object_t xpc_shmem_create(void *region, size_t length)`.
+pub unsafe extern "C" fn xpc_shmem_create(region: *const c_void, length: usize) -> Handle {
+    if region.is_null() || length == 0 {
+        return 0;
+    }
+    // SAFETY: caller provides `length` readable bytes at `region`.
+    let copy = unsafe { slice(region.cast::<u8>(), length) }.into();
+    new(Value::Shmem(Shmem(copy)))
+}
+
+/// `size_t xpc_shmem_map(xpc_object_t xshmem, void **region)`:
+/// allocates a fresh `mmap` mapping populated with the shared memory bytes so
+/// the caller can release it with `munmap(region, size)` as Darwin documents.
+pub unsafe extern "C" fn xpc_shmem_map(object: Handle, region: *mut *mut c_void) -> usize {
+    let Some(Value::Shmem(shmem)) = (unsafe { value(object) }) else {
+        if !region.is_null() {
+            // SAFETY: caller states `region` is writable.
+            unsafe { region.write(std::ptr::null_mut()) };
+        }
+        return 0;
+    };
+    let len = shmem.len();
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: anonymous private mapping of `len` bytes.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        if !region.is_null() {
+            unsafe { region.write(std::ptr::null_mut()) };
+        }
+        return 0;
+    }
+    // SAFETY: `mapped` is writable for `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(shmem.bytes().as_ptr(), mapped.cast::<u8>(), len) };
+    if !region.is_null() {
+        // SAFETY: caller states `region` is writable.
+        unsafe { region.write(mapped) };
+    }
+    len
+}
+
+/// `xpc_object_t xpc_data_create_with_dispatch_data(dispatch_data_t ddata)`.
+pub unsafe extern "C" fn xpc_data_create_with_dispatch_data(ddata: u64) -> Handle {
+    let bytes = unsafe { crate::dispatch::data::copy_bytes(ddata) }.unwrap_or_default();
+    new(Value::Data(bytes.into_boxed_slice()))
+}
+
+static TRANSACTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// `void xpc_transaction_begin(void)`.
+pub extern "C" fn xpc_transaction_begin() {
+    TRANSACTIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `void xpc_transaction_end(void)`.
+pub extern "C" fn xpc_transaction_end() {
+    let _ = TRANSACTIONS.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_sub(1))
+    });
+}
+
+/// `os_transaction_t os_transaction_create(const char *description)`.
+pub unsafe extern "C" fn os_transaction_create(description: *const c_char) -> Handle {
+    let text = unsafe { c_string(description) }
+        .unwrap_or(c"")
+        .to_owned();
+    xpc_transaction_begin();
+    new(Value::Transaction(text))
+}
+
+/// `char *os_transaction_copy_description(os_transaction_t transaction)`.
+pub unsafe extern "C" fn os_transaction_copy_description(transaction: Handle) -> *mut c_char {
+    match unsafe { value(transaction) } {
+        Some(Value::Transaction(text)) => guest_string(&text.to_string_lossy()),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// `xpc_object_t xpc_copy_entitlements_for_self(void)`.
+pub extern "C" fn xpc_copy_entitlements_for_self() -> Handle {
+    new(Value::Dictionary(Dictionary::new()))
+}
+
+/// `xpc_object_t xpc_copy_entitlements_for_pid(pid_t pid)`.
+pub extern "C" fn xpc_copy_entitlements_for_pid(_pid: i32) -> Handle {
+    new(Value::Dictionary(Dictionary::new()))
+}
+
+/// `xpc_object_t xpc_copy_entitlement_for_self(const char *entitlement)`.
+pub unsafe extern "C" fn xpc_copy_entitlement_for_self(_entitlement: *const c_char) -> Handle {
+    0
+}
+
+/// `bool _xpc_runtime_is_app_sandboxed(void)`.
+pub extern "C" fn _xpc_runtime_is_app_sandboxed() -> bool {
+    false
+}
+
+/// `xpc_object_t xpc_copy_bootstrap(void)`.
+pub extern "C" fn xpc_copy_bootstrap() -> Handle {
+    new(Value::Dictionary(Dictionary::new()))
+}
+
+/// `xpc_object_t xpc_copy_event(const char *stream, const char *name)`.
+pub unsafe extern "C" fn xpc_copy_event(_stream: *const c_char, _name: *const c_char) -> Handle {
+    0
+}
+
+/// `void xpc_set_event(const char *stream, const char *name, xpc_object_t descriptor)`.
+pub unsafe extern "C" fn xpc_set_event(
+    _stream: *const c_char,
+    _name: *const c_char,
+    _descriptor: Handle,
+) {
+}
+
+/// `void xpc_set_event_stream_handler(const char *stream, dispatch_queue_t targetq,
+/// xpc_handler_t handler)`.
+pub unsafe extern "C" fn xpc_set_event_stream_handler(
+    _stream: *const c_char,
+    _targetq: u64,
+    _handler: u64,
+) {
+}
+
+/// `xpc_object_t xpc_create_from_plist(const void *data, size_t size)`.
+pub unsafe extern "C" fn xpc_create_from_plist(_data: *const c_void, _size: usize) -> Handle {
+    0
+}
+
+/// Private `xpc_pipe_*` SPI used by `CFPreferences` (`cfprefsd`) and
+/// `libsystem_info`. Returning `NULL` / `EPIPE` makes stock `CoreFoundation`
+/// fall back cleanly to local filesystem preferences without crashing.
+pub unsafe extern "C" fn xpc_pipe_create(_name: *const c_char, _flags: u64) -> Handle {
+    0
+}
+
+pub extern "C" fn xpc_pipe_create_from_port(_port: u32, _flags: u64) -> Handle {
+    0
+}
+
+pub unsafe extern "C" fn xpc_pipe_routine(
+    _pipe: Handle,
+    _message: Handle,
+    reply: *mut Handle,
+) -> i32 {
+    if !reply.is_null() {
+        // SAFETY: caller states `reply` is writable.
+        unsafe { reply.write(0) };
+    }
+    libc::EPIPE
+}
+
+pub unsafe extern "C" fn xpc_pipe_routine_with_flags(
+    pipe: Handle,
+    message: Handle,
+    reply: *mut Handle,
+    _flags: u64,
+) -> i32 {
+    // SAFETY: forwards directly to `xpc_pipe_routine`.
+    unsafe { xpc_pipe_routine(pipe, message, reply) }
+}
+
+pub extern "C" fn xpc_pipe_invalidate(_pipe: Handle) {}
+
 /// `xpc_object_t xpc_copy(xpc_object_t)`: an equal object the caller owns.
 ///
 /// Collections are copied whole. A connection has no copy and answers `NULL`;
@@ -418,6 +658,9 @@ pub fn copy(handle: Handle, value: &Value) -> Handle {
         Value::Data(bytes) => new(Value::Data(bytes.clone())),
         Value::String(string) => new(Value::String(string.clone())),
         Value::Uuid(bytes) => new(Value::Uuid(*bytes)),
+        Value::Fd(fd) => OwnedFd::from_dup(fd.raw()).map_or(0, |d| new(Value::Fd(d))),
+        Value::Shmem(shmem) => new(Value::Shmem(shmem.clone())),
+        Value::Transaction(_) => retain(handle),
         Value::Array(array) => new(Value::Array(array.deep_copy())),
         Value::Dictionary(dictionary) => new(Value::Dictionary(dictionary.deep_copy())),
         Value::Endpoint(endpoint) => new(Value::Endpoint(endpoint.clone())),
@@ -447,6 +690,9 @@ pub fn equal(a: &Value, b: &Value) -> bool {
         (Value::Data(a), Value::Data(b)) => a == b,
         (Value::String(a), Value::String(b)) => a == b,
         (Value::Uuid(a), Value::Uuid(b)) => a == b,
+        (Value::Fd(a), Value::Fd(b)) => a.raw() == b.raw(),
+        (Value::Shmem(a), Value::Shmem(b)) => a == b,
+        (Value::Transaction(a), Value::Transaction(b)) => a == b,
         (Value::Array(a), Value::Array(b)) => a.equal(b),
         (Value::Dictionary(a), Value::Dictionary(b)) | (Value::Error(a), Value::Error(b)) => {
             a.equal(b)
@@ -477,6 +723,9 @@ fn hash(value: &Value) -> u64 {
         Value::Data(bytes) => bytes.hash(&mut hasher),
         Value::String(string) => string.hash(&mut hasher),
         Value::Uuid(bytes) => bytes.hash(&mut hasher),
+        Value::Fd(fd) => fd.raw().hash(&mut hasher),
+        Value::Shmem(shmem) => shmem.len().hash(&mut hasher),
+        Value::Transaction(text) => text.hash(&mut hasher),
         // Order-independent for dictionaries, as their equality is.
         Value::Array(array) => array.count().hash(&mut hasher),
         Value::Dictionary(dictionary) | Value::Error(dictionary) => {
@@ -511,6 +760,9 @@ pub fn describe(handle: Handle, value: &Value) -> String {
         Value::Data(bytes) => format!("{} bytes", bytes.len()),
         Value::String(string) => format!("\"{}\"", string.to_string_lossy()),
         Value::Uuid(bytes) => bytes.iter().map(|b| format!("{b:02X}")).collect(),
+        Value::Fd(fd) => format!("fd = {}", fd.raw()),
+        Value::Shmem(shmem) => format!("{} bytes", shmem.len()),
+        Value::Transaction(text) => text.to_string_lossy().into_owned(),
         Value::Array(array) => array.describe(),
         Value::Dictionary(dictionary) | Value::Error(dictionary) => dictionary.describe(),
         Value::Connection(connection) => connection.describe(),
