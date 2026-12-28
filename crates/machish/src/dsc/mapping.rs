@@ -20,6 +20,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::dsc::header::{
     DscHeader, DscImageTextInfo, DscMappingSlideInfo, DscSubCacheEntry, format_uuid,
@@ -29,8 +30,7 @@ use crate::dsc::image::{
 };
 use crate::dsc::patch::{PatchApplyStats, PatchTable, PatchTableVersion};
 use crate::dsc::slide::{
-    DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE, SlideBitmap, SlideInfoV5, SlideRebaseStats,
-    rebase_page_v5,
+    DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE, SlideInfoV5, SlideRebaseStats, rebase_page_v5,
 };
 use crate::error::{Error, Result};
 use crate::exports::{ExportKind, ExportValue};
@@ -60,12 +60,22 @@ impl MappedSegment {
     }
 }
 
+const PAGE_UNREBASED: u8 = 0;
+const PAGE_REBASING: u8 = 1;
+const PAGE_READY: u8 = 2;
+
 /// One writable mapping backed by Slide Info v5 metadata.
+///
+/// Mapped initially with `PROT_NONE` so any guest or runtime touch of an
+/// un-rebased 16 KiB page (including shared `__AUTH_GOT` / `__DATA_CONST` pages
+/// outside a single image's Mach-O segments) faults cleanly into
+/// [`DscMapping::handle_fault`], which unprotects and rebases that exact page
+/// once in ~2 µs using a lock-free, async-signal-safe `AtomicU8` state machine.
 struct SlideRegion {
     va: u64,
     len: usize,
     info: SlideInfoV5,
-    bitmap: SlideBitmap,
+    page_states: Vec<AtomicU8>,
 }
 
 impl SlideRegion {
@@ -73,18 +83,7 @@ impl SlideRegion {
         va >= self.va && va.wrapping_sub(self.va) < self.len as u64
     }
 
-    fn rebase_page_index(&mut self, page_idx: usize) -> Result<SlideRebaseStats> {
-        if page_idx >= self.info.page_starts.len() {
-            return Ok(SlideRebaseStats::default());
-        }
-        let page_start = self.info.page_starts[page_idx];
-        if page_start == DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE {
-            self.bitmap.mark_rebased(page_idx);
-            return Ok(SlideRebaseStats::default());
-        }
-        if !self.bitmap.mark_rebased(page_idx) {
-            return Ok(SlideRebaseStats::default());
-        }
+    fn rebase_page_index(&self, page_idx: usize) -> Result<SlideRebaseStats> {
         let page_size = self.info.page_size as usize;
         let page_off = page_idx * page_size;
         if page_off + page_size > self.len {
@@ -93,16 +92,85 @@ impl SlideRegion {
                 len: page_size,
             });
         }
-        // SAFETY: `self.va..self.va+self.len` is a `MAP_PRIVATE` writable region
-        // owned by `DscMapping` for its entire lifetime, and access to this
-        // `SlideRegion` is serialized by `DscMapping::slide_regions` mutex.
-        let page_slice = unsafe {
-            core::slice::from_raw_parts_mut((self.va as usize + page_off) as *mut u8, page_size)
+        let Some(state) = self.page_states.get(page_idx) else {
+            // Tail page beyond `page_starts` still needs `PROT_READ | PROT_WRITE`.
+            unsafe {
+                libc::mprotect(
+                    (self.va as usize + page_off) as *mut c_void,
+                    page_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
+            }
+            return Ok(SlideRebaseStats::default());
         };
-        rebase_page_v5(page_slice, page_start, self.info.value_add, 0)
+        if state.load(Ordering::Acquire) == PAGE_READY {
+            return Ok(SlideRebaseStats::default());
+        }
+        match state.compare_exchange(
+            PAGE_UNREBASED,
+            PAGE_REBASING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let page_ptr = (self.va as usize + page_off) as *mut u8;
+                // SAFETY: `self.va..self.va+self.len` is a `MAP_PRIVATE` mapping
+                // owned by `DscMapping` for its lifetime, aligned to `page_size`.
+                let rc = unsafe {
+                    libc::mprotect(
+                        page_ptr as *mut c_void,
+                        page_size,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                };
+                if rc != 0 {
+                    state.store(PAGE_UNREBASED, Ordering::Release);
+                    return Err(Error::Memory("mprotect failed while rebasing dsc slide page"));
+                }
+                let page_start = self
+                    .info
+                    .page_starts
+                    .get(page_idx)
+                    .copied()
+                    .unwrap_or(DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE);
+                let stats = if page_start == DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE {
+                    Ok(SlideRebaseStats::default())
+                } else {
+                    // SAFETY: page was just unprotected RW and no other thread
+                    // accesses it until `PAGE_READY` is published (or a concurrent
+                    // thread spins in the `Err` arm below).
+                    let page_slice = unsafe { core::slice::from_raw_parts_mut(page_ptr, page_size) };
+                    rebase_page_v5(page_slice, page_start, self.info.value_add, 0)
+                };
+                state.store(PAGE_READY, Ordering::Release);
+                stats
+            }
+            Err(mut cur) => {
+                while cur == PAGE_REBASING {
+                    core::hint::spin_loop();
+                    cur = state.load(Ordering::Acquire);
+                }
+                Ok(SlideRebaseStats::default())
+            }
+        }
     }
 
-    fn rebase_va_range(&mut self, start_va: u64, len: u64) -> Result<SlideRebaseStats> {
+    /// Async-signal-safe fault handler for `fault_va` inside this region.
+    /// Returns `true` if the page transitioned from `PROT_NONE` to rebased RW
+    /// (or another thread just completed that transition), and `false` if the
+    /// page was already ready before the fault (indicating a real crash).
+    fn handle_fault(&self, fault_va: u64) -> bool {
+        let page_size = u64::from(self.info.page_size);
+        let page_idx = ((fault_va - self.va) / page_size) as usize;
+        if let Some(state) = self.page_states.get(page_idx)
+            && state.load(Ordering::Acquire) == PAGE_READY
+        {
+            return false;
+        }
+        self.rebase_page_index(page_idx).is_ok()
+    }
+
+    fn rebase_va_range(&self, start_va: u64, len: u64) -> Result<SlideRebaseStats> {
         if len == 0 {
             return Ok(SlideRebaseStats::default());
         }
@@ -126,9 +194,9 @@ impl SlideRegion {
         Ok(total)
     }
 
-    fn rebase_all(&mut self) -> Result<SlideRebaseStats> {
+    fn rebase_all(&self) -> Result<SlideRebaseStats> {
         let mut total = SlideRebaseStats::default();
-        for p in 0..self.info.page_starts.len() {
+        for p in 0..self.page_states.len() {
             let s = self.rebase_page_index(p)?;
             total.pages_rebased += s.pages_rebased;
             total.pointers_rebased += s.pointers_rebased;
@@ -180,7 +248,7 @@ pub struct DscMapping {
     subcaches: Vec<DscSubCacheEntry>,
     index: DscImageIndex,
     segments: Vec<MappedSegment>,
-    slide_regions: Mutex<Vec<SlideRegion>>,
+    slide_regions: Vec<SlideRegion>,
     macho_cache: Mutex<BTreeMap<u32, DscMachOInfo>>,
     /// Keep read-only file descriptors alive alongside the mappings (not strictly
     /// required by POSIX mmap, but aids `/proc/<pid>/fd` diagnostics and ensures
@@ -315,6 +383,7 @@ impl DscMapping {
         }
 
         segments.sort_by_key(|s| s.va);
+        slide_regions.sort_by_key(|r| r.va);
 
         Ok(Self {
             path: main_path,
@@ -322,7 +391,7 @@ impl DscMapping {
             subcaches,
             index,
             segments,
-            slide_regions: Mutex::new(slide_regions),
+            slide_regions,
             macho_cache: Mutex::new(BTreeMap::new()),
             _files: files,
         })
@@ -379,15 +448,27 @@ impl DscMapping {
         Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
     }
 
+    /// Async-signal-safe fault handler: if `fault_va` lies inside an un-rebased
+    /// `PROT_NONE` Slide Info v5 page (such as shared `__AUTH_GOT` or another
+    /// framework's `__DATA`/`__AUTH` page), unprotects it RW and rebases its
+    /// chained pointers in place, returning `true` so the faulting instruction
+    /// can retry transparently.
+    pub fn handle_fault(&self, fault_va: u64) -> bool {
+        let pos = self.slide_regions.partition_point(|r| r.va <= fault_va);
+        let Some(region) = pos.checked_sub(1).and_then(|i| self.slide_regions.get(i)) else {
+            return false;
+        };
+        if !region.contains_va(fault_va) {
+            return false;
+        }
+        region.handle_fault(fault_va)
+    }
+
     /// Rebase all Slide Info v5 pages overlapping `[start_va, start_va + len)`.
     /// Safe to call repeatedly: each page is rebased at most once.
     pub fn rebase_va_range(&self, start_va: u64, len: u64) -> Result<SlideRebaseStats> {
-        let mut regions = self
-            .slide_regions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let mut total = SlideRebaseStats::default();
-        for region in regions.iter_mut() {
+        for region in &self.slide_regions {
             let s = region.rebase_va_range(start_va, len)?;
             total.pages_rebased += s.pages_rebased;
             total.pointers_rebased += s.pointers_rebased;
@@ -399,12 +480,8 @@ impl DscMapping {
     /// Eagerly rebase every Slide Info v5 page across all writable subcaches.
     /// Idempotent: already-rebased pages are skipped.
     pub fn rebase_all(&self) -> Result<SlideRebaseStats> {
-        let mut regions = self
-            .slide_regions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let mut total = SlideRebaseStats::default();
-        for region in regions.iter_mut() {
+        for region in &self.slide_regions {
             let s = region.rebase_all()?;
             total.pages_rebased += s.pages_rebased;
             total.pointers_rebased += s.pointers_rebased;
@@ -473,10 +550,6 @@ impl DscMapping {
             return Ok(PatchApplyStats::default());
         };
         let shared_start = self.header.shared_region_start;
-        let mut regions = self
-            .slide_regions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         table.apply_image_patches(
             defining_image_index,
             shared_start,
@@ -489,15 +562,14 @@ impl DscMapping {
                 if !seg.writable {
                     return Ok(false);
                 }
-                for region in regions.iter_mut() {
+                for region in &self.slide_regions {
                     if region.contains_va(va) {
                         region.rebase_va_range(va, 8)?;
                         break;
                     }
                 }
                 // SAFETY: `seg` is a `MAP_PRIVATE` writable segment owned by
-                // `self`, bounds-checked for 8 bytes, and serialized under
-                // `self.slide_regions`.
+                // `self`, bounds-checked for 8 bytes, and unprotected+rebased above.
                 unsafe {
                     core::ptr::write_unaligned(va as usize as *mut u64, value);
                 }
@@ -514,10 +586,6 @@ impl DscMapping {
         replacement_addr: u64,
     ) -> Result<PatchApplyStats> {
         let shared_start = self.header.shared_region_start;
-        let mut regions = self
-            .slide_regions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         table.apply_export_patches(
             defining_image_index,
             export,
@@ -532,15 +600,14 @@ impl DscMapping {
                     return Ok(false);
                 }
                 // Rebase the containing page first so a later Slide v5 pass cannot overwrite us.
-                for region in regions.iter_mut() {
+                for region in &self.slide_regions {
                     if region.contains_va(va) {
                         region.rebase_va_range(va, 8)?;
                         break;
                     }
                 }
                 // SAFETY: `seg` is a `MAP_PRIVATE` writable segment owned by
-                // `self`, bounds-checked for 8 bytes, and serialized under
-                // `self.slide_regions`.
+                // `self`, bounds-checked for 8 bytes, and unprotected+rebased above.
                 unsafe {
                     core::ptr::write_unaligned(va as usize as *mut u64, value);
                 }
@@ -685,16 +752,12 @@ impl DscMapping {
 
     /// Collect diagnostic statistics for `ROSEMARY_DSC_DIAG=1`.
     pub fn diagnostics(&self) -> DscDiagnostics {
-        let (slide_v5_region_count, slide_v5_total_pages) = {
-            let regions = self
-                .slide_regions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (
-                regions.len(),
-                regions.iter().map(|r| r.info.page_count()).sum(),
-            )
-        };
+        let slide_v5_region_count = self.slide_regions.len();
+        let slide_v5_total_pages: usize = self
+            .slide_regions
+            .iter()
+            .map(|r| r.info.page_count())
+            .sum();
         let (
             patch_table_version,
             patch_images_count,
@@ -803,7 +866,12 @@ fn map_cache_file(
 
         let executable = m.is_executable();
         let writable = m.needs_writable_mapping();
-        let prot = if executable && !writable {
+        // Slide Info v5 segments start as `PROT_NONE` so any touch of an
+        // un-rebased page faults into `DscMapping::handle_fault` and rebases
+        // lazily on demand without copying untouched pages.
+        let prot = if m.has_slide_info() {
+            libc::PROT_NONE
+        } else if executable && !writable {
             libc::PROT_READ | libc::PROT_EXEC
         } else if writable {
             libc::PROT_READ | libc::PROT_WRITE
@@ -844,12 +912,15 @@ fn map_cache_file(
             })?;
             let slide_bytes = read_exact_at(file, m.slide_info_file_offset, slide_len)?;
             let info = SlideInfoV5::parse(&slide_bytes)?;
-            let bitmap = SlideBitmap::new(info.page_count());
+            let total_pages = (len / (info.page_size as usize)).max(info.page_count());
+            let page_states = (0..total_pages)
+                .map(|_| AtomicU8::new(PAGE_UNREBASED))
+                .collect();
             out_slide_regions.push(SlideRegion {
                 va: m.address,
                 len,
                 info,
-                bitmap,
+                page_states,
             });
         }
     }

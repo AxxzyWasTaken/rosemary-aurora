@@ -756,7 +756,9 @@ pub(crate) fn fault_filter(
     info: *mut libc::siginfo_t,
     context: *mut libc::c_void,
 ) -> bool {
-    is_guarded_write(signal, info) || crate::recover::intercept(signal, info, context)
+    is_guarded_write(signal, info)
+        || crate::dsc::on_fault(signal, info)
+        || crate::recover::intercept(signal, info, context)
 }
 
 /// The handler. Prints, restores the previous disposition, and returns.
@@ -765,6 +767,11 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
     // and let the store retry. First, and before any lock, since the store may be a
     // host `memcpy` as easily as lifted code. See [`crate::smc`].
     if is_guarded_write(signal, info) {
+        return;
+    }
+    // Lazy demand-rebasing of `PROT_NONE` dyld_shared_cache Slide Info v5 pages
+    // (shared `__AUTH_GOT`, `__DATA_CONST`, `__AUTH`, `__DATA`). Async-signal-safe.
+    if crate::dsc::on_fault(signal, info) {
         return;
     }
     // A fault in translated code that the guest handles itself is the guest's.

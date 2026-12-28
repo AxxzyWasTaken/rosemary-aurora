@@ -479,6 +479,29 @@ pub fn provides_for_flavor(install_name: &str, flavor: Flavor) -> bool {
     runtime().is_some_and(|rt| rt.matches_cpu_type(cpu) && rt.provides(install_name))
 }
 
+/// Async-signal-safe fault handler for `PROT_NONE` Slide Info v5 DSC pages
+/// (shared `__AUTH_GOT`, `__DATA_CONST`, `__AUTH`, `__DATA`, `__TPRO_CONST`).
+///
+/// Unprotects and rebases the exact faulting 16 KiB page on first touch so
+/// stock macOS frameworks never read raw chained pointers and untouched pages
+/// cost zero CoW RAM.
+#[inline]
+pub fn on_fault(signal: i32, info: *mut libc::siginfo_t) -> bool {
+    if !DSC_ACTIVE.load(Ordering::Relaxed) || (signal != libc::SIGSEGV && signal != libc::SIGBUS) {
+        return false;
+    }
+    // SAFETY: kernel-provided `siginfo_t` is live for the handler.
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return false;
+    };
+    let Some(rt) = RUNTIME.get().and_then(|o| o.as_ref()) else {
+        return false;
+    };
+    // SAFETY: `si_addr` is defined for `SIGSEGV` and `SIGBUS`.
+    let addr = unsafe { darwin::signal::fault_address(info) };
+    rt.mapping().handle_fault(addr)
+}
+
 /// True if `va` lies inside a mapped DSC segment. Zero-cost when DSC is inactive.
 #[inline]
 pub fn contains(va: u64) -> bool {
