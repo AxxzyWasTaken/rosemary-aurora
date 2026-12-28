@@ -705,8 +705,26 @@ pub unsafe extern "C" fn CGContextSetShouldAntialias(context: CFTypeRef, antiali
     }
 }
 
-/// The font-rendering switches, none of which change what an outline fills
-/// here: there is no subpixel positioning or LCD smoothing to turn off.
+pub unsafe extern "C" fn CGContextSetAllowsAntialiasing(context: CFTypeRef, allows: u8) {
+    if let Some(state) = state_of(context) {
+        state.allows_antialiasing = allows != 0;
+    }
+}
+
+pub unsafe extern "C" fn CGContextSetShouldSmoothFonts(context: CFTypeRef, smooth: u8) {
+    if let Some(state) = gstate(context) {
+        state.should_smooth_fonts = smooth != 0;
+    }
+}
+
+pub unsafe extern "C" fn CGContextSetAllowsFontSmoothing(context: CFTypeRef, allows: u8) {
+    if let Some(state) = state_of(context) {
+        state.allows_font_smoothing = allows != 0;
+    }
+}
+
+/// Subpixel font positioning and quantization switches, which have no effect
+/// on the outline rasterizer here.
 unsafe extern "C" fn ignored_flag(_context: CFTypeRef, _value: u8) {}
 
 //
@@ -1601,7 +1619,10 @@ exports::exports! {
         "CGContextSetCompositeOperation" => CGContextSetCompositeOperation,
         "CGContextSetInterpolationQuality" => CGContextSetInterpolationQuality,
         "CGContextSetShouldAntialias" => CGContextSetShouldAntialias,
-        "CGContextSetAllowsAntialiasing" | "CGContextSetShouldSmoothFonts" | "CGContextSetAllowsFontSmoothing" | "CGContextSetShouldSubpixelPositionFonts" | "CGContextSetAllowsFontSubpixelPositioning" | "CGContextSetShouldSubpixelQuantizeFonts" | "CGContextSetAllowsFontSubpixelQuantization" => ignored_flag,
+        "CGContextSetAllowsAntialiasing" => CGContextSetAllowsAntialiasing,
+        "CGContextSetShouldSmoothFonts" => CGContextSetShouldSmoothFonts,
+        "CGContextSetAllowsFontSmoothing" => CGContextSetAllowsFontSmoothing,
+        "CGContextSetShouldSubpixelPositionFonts" | "CGContextSetAllowsFontSubpixelPositioning" | "CGContextSetShouldSubpixelQuantizeFonts" | "CGContextSetAllowsFontSubpixelQuantization" => ignored_flag,
         "CGContextBeginPath" => CGContextBeginPath,
         "CGContextMoveToPoint" => CGContextMoveToPoint,
         "CGContextAddLineToPoint" => CGContextAddLineToPoint,

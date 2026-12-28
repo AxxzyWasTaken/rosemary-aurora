@@ -20,6 +20,7 @@ chrome.workspace = true
 gamecontroller.workspace = true
 iosurface.workspace = true
 static_init.workspace = true
+clearstem.workspace = true
 owned_ttf_parser.workspace = true
 tiny-skia.workspace = true
 serde.workspace = true
