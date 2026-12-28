@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ir::{
     BasicBlock, BlockId, Constant, ICmpPred, Inst, InstKind, LlvmType, Operand, PsbFunction,
-    PsbModule, Terminator, TypeId, ValueId, compute_idom, compute_reachable,
+    PsbModule, Terminator, TypeId, ValueId, compute_idom, compute_reachable, verify_function,
 };
 use crate::{Diagnostic, Phase, TranslateError};
 
@@ -152,6 +152,7 @@ fn try_native_structurize(
             continue;
         }
         validate_switch_constructs(func, &merges)?;
+        verify_function(func)?;
         let order = compute_rpo_order(func, &merges);
         return Ok(StructurizedCfg { merges, order });
     }
@@ -1008,7 +1009,16 @@ fn route_multi_exit_loop(
             continue;
         }
         for inst in &bb.insts {
-            if matches!(inst.kind, InstKind::Phi { .. }) {
+            if let InstKind::Phi { incoming, .. } = &inst.kind {
+                for (op, inc_bb) in incoming {
+                    if *inc_bb != demux_id
+                        && !body.contains(&(inc_bb.0 as usize))
+                        && let Some(v) = op.as_value()
+                        && def_in_body.contains_key(&v)
+                    {
+                        needs_demux_phi.insert(v);
+                    }
+                }
                 continue;
             }
             inst.kind.visit_operands(|op| {
@@ -1059,7 +1069,16 @@ fn route_multi_exit_loop(
                 continue;
             }
             for inst in &mut bb.insts {
-                if matches!(inst.kind, InstKind::Phi { .. }) {
+                if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                    for (op, inc_bb) in incoming.iter_mut() {
+                        if *inc_bb != demux_id
+                            && !body.contains(&(inc_bb.0 as usize))
+                            && let Operand::Value(v) = op
+                            && let Some(&nv) = val_remap.get(v)
+                        {
+                            *v = nv;
+                        }
+                    }
                     continue;
                 }
                 inst.kind.visit_operands_mut(|op| {
@@ -2175,11 +2194,13 @@ fn clone_region(func: &mut PsbFunction, region: &BTreeSet<usize>, redirects: &[(
     }
 
     let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut def_in_region: HashMap<ValueId, usize> = HashMap::new();
     let mut to_alloc: Vec<(ValueId, TypeId)> = Vec::new();
     for &b in region {
         for inst in &func.blocks[b].insts {
             if let Some(res) = inst.result {
                 to_alloc.push((res, func.value_ty(res)));
+                def_in_region.insert(res, b);
             }
         }
     }
@@ -2259,6 +2280,310 @@ fn clone_region(func: &mut PsbFunction, region: &BTreeSet<usize>, redirects: &[(
     }
 
     func.blocks.extend(clones);
+
+    // Reconstruct SSA for any value defined inside `region` that is used
+    // outside `region ∪ region'` (including `Phi` operands whose incoming block
+    // lies outside `region ∪ region'`). Cloning splits paths through `region`
+    // and `region'`, so a definition inside `region` may no longer dominate
+    // post-region uses (for example, a loop header `Phi` reading a value
+    // defined in a cloned pre-latch through the shared continue block).
+    repair_cloned_ssa(func, region, &block_map, &val_map, &def_in_region);
+}
+
+/// Repair SSA dominance after [`clone_region`] duplicates `region` into
+/// `region'`, inserting minimal pruned-IDF `Phi` nodes for every value defined
+/// inside `region` that is used outside `region ∪ region'`.
+fn repair_cloned_ssa(
+    func: &mut PsbFunction,
+    region: &BTreeSet<usize>,
+    block_map: &HashMap<BlockId, BlockId>,
+    val_map: &HashMap<ValueId, ValueId>,
+    def_in_region: &HashMap<ValueId, usize>,
+) {
+    if def_in_region.is_empty() {
+        return;
+    }
+
+    let cloned_blocks: HashSet<usize> = block_map.values().map(|id| id.0 as usize).collect();
+
+    // Collect external use points for every value defined inside `region`.
+    // For a non-Phi / terminator use in block `bi`, the use point is `bi`.
+    // For a `Phi` incoming `(v, inc_bb)` with `inc_bb ∉ region ∪ region'`, the
+    // value must dominate `inc_bb`, so the use point is `inc_bb`.
+    let mut use_blocks: BTreeMap<ValueId, BTreeSet<usize>> = BTreeMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let in_orig = region.contains(&bi);
+        let in_clone = cloned_blocks.contains(&bi);
+        if !in_orig && !in_clone {
+            for inst in &bb.insts {
+                if matches!(inst.kind, InstKind::Phi { .. }) {
+                    continue;
+                }
+                inst.kind.visit_operands(|op| {
+                    if let Some(v) = op.as_value()
+                        && def_in_region.contains_key(&v)
+                    {
+                        use_blocks.entry(v).or_default().insert(bi);
+                    }
+                });
+            }
+            bb.term.visit_operands(|op| {
+                if let Some(v) = op.as_value()
+                    && def_in_region.contains_key(&v)
+                {
+                    use_blocks.entry(v).or_default().insert(bi);
+                }
+            });
+        }
+        if !in_clone {
+            for inst in &bb.insts {
+                if let InstKind::Phi { incoming, .. } = &inst.kind {
+                    for (op, inc_bb) in incoming {
+                        let pi = inc_bb.0 as usize;
+                        if !region.contains(&pi)
+                            && !cloned_blocks.contains(&pi)
+                            && let Some(v) = op.as_value()
+                            && def_in_region.contains_key(&v)
+                        {
+                            use_blocks.entry(v).or_default().insert(pi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if use_blocks.is_empty() {
+        return;
+    }
+
+    let cfg = CfgInfo::build(func);
+
+    let mut direct_remap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut needs_idf: Vec<(ValueId, Vec<usize>, usize, usize, ValueId)> = Vec::new();
+
+    for (v, uses) in use_blocks {
+        let reach_uses: Vec<usize> = uses
+            .into_iter()
+            .filter(|&u| u < cfg.n && cfg.reachable[u])
+            .collect();
+        if reach_uses.is_empty() {
+            continue;
+        }
+
+        let d = def_in_region[&v];
+        let d_clone = block_map[&BlockId(d as u32)].0 as usize;
+        let v_clone = val_map[&v];
+
+        let d_reach = cfg.reachable[d];
+        let dc_reach = cfg.reachable[d_clone];
+        if !d_reach && !dc_reach {
+            continue;
+        }
+
+        // Fast paths when a single definition still dominates all external uses.
+        if d_reach && (!dc_reach || reach_uses.iter().all(|&u| cfg.dom(d, u))) {
+            continue;
+        }
+        if dc_reach && (!d_reach || reach_uses.iter().all(|&u| cfg.dom(d_clone, u))) {
+            direct_remap.insert(v, v_clone);
+            continue;
+        }
+
+        needs_idf.push((v, reach_uses, d, d_clone, v_clone));
+    }
+
+    if direct_remap.is_empty() && needs_idf.is_empty() {
+        return;
+    }
+
+    let mut idf_defs: HashMap<ValueId, HashMap<usize, ValueId>> =
+        HashMap::with_capacity(needs_idf.len());
+    let mut inserted_phis: HashSet<ValueId> = HashSet::new();
+
+    if !needs_idf.is_empty() {
+        // Compute dominance frontiers on reachable blocks (Cooper-Harvey-Kennedy).
+        let mut df: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); cfg.n];
+        for b in 0..cfg.n {
+            if !cfg.reachable[b] {
+                continue;
+            }
+            let mut reach_preds: Vec<usize> = Vec::new();
+            for &p in &cfg.preds[b] {
+                if cfg.reachable[p] && !reach_preds.contains(&p) {
+                    reach_preds.push(p);
+                }
+            }
+            if reach_preds.len() < 2 {
+                continue;
+            }
+            let Some(b_idom) = cfg.idom[b] else {
+                continue;
+            };
+            for p in reach_preds {
+                let mut runner = p;
+                while runner != b_idom {
+                    df[runner].insert(b);
+                    match cfg.idom[runner] {
+                        Some(parent) if parent != runner => runner = parent,
+                        _ => break,
+                    }
+                }
+            }
+        }
+
+        for (v, reach_uses, d, d_clone, v_clone) in needs_idf {
+            let v_ty = func.value_ty(v);
+
+            // Backward liveness from external use blocks stopping at `{d, d_clone}`.
+            let mut live: HashSet<usize> = HashSet::new();
+            let mut work: Vec<usize> = reach_uses;
+            for &u in &work {
+                live.insert(u);
+            }
+            while let Some(x) = work.pop() {
+                if x == d || x == d_clone {
+                    continue;
+                }
+                for &p in &cfg.preds[x] {
+                    if cfg.reachable[p] && live.insert(p) {
+                        work.push(p);
+                    }
+                }
+            }
+
+            // Pruned Iterated Dominance Frontier of `{d, d_clone}`.
+            let mut phi_blocks: BTreeSet<usize> = BTreeSet::new();
+            let mut idf_work: Vec<usize> = vec![d, d_clone];
+            while let Some(b) = idf_work.pop() {
+                for &y in &df[b] {
+                    if y != d && y != d_clone && live.contains(&y) && phi_blocks.insert(y) {
+                        idf_work.push(y);
+                    }
+                }
+            }
+
+            let mut defs: HashMap<usize, ValueId> = HashMap::with_capacity(phi_blocks.len() + 2);
+            defs.insert(d, v);
+            defs.insert(d_clone, v_clone);
+            for &y in &phi_blocks {
+                let fresh = func.alloc_value(v_ty);
+                defs.insert(y, fresh);
+                inserted_phis.insert(fresh);
+            }
+
+            for &y in &phi_blocks {
+                let fresh = defs[&y];
+                let mut incoming: Vec<(Operand, BlockId)> = Vec::new();
+                let mut seen_preds: HashSet<usize> = HashSet::new();
+                for &p in &cfg.preds[y] {
+                    if !seen_preds.insert(p) {
+                        continue;
+                    }
+                    let op = if cfg.reachable[p] {
+                        match lookup_dom_def(&cfg, &defs, p) {
+                            Some(val) => Operand::Value(val),
+                            None => Operand::Const(Constant::Poison(v_ty)),
+                        }
+                    } else {
+                        Operand::Const(Constant::Poison(v_ty))
+                    };
+                    incoming.push((op, BlockId(p as u32)));
+                }
+                func.blocks[y].insts.insert(
+                    0,
+                    Inst {
+                        result: Some(fresh),
+                        kind: InstKind::Phi {
+                            ty: v_ty,
+                            incoming,
+                        },
+                    },
+                );
+            }
+
+            idf_defs.insert(v, defs);
+        }
+    }
+
+    // Single pass over all blocks to rewrite every external use of repaired values.
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        if !cfg.reachable[bi] {
+            continue;
+        }
+        let in_orig = region.contains(&bi);
+        let in_clone = cloned_blocks.contains(&bi);
+        if !in_orig && !in_clone {
+            for inst in &mut bb.insts {
+                if matches!(inst.kind, InstKind::Phi { .. }) {
+                    continue;
+                }
+                inst.kind.visit_operands_mut(|op| {
+                    if let Operand::Value(v) = op {
+                        if let Some(&nv) = direct_remap.get(v) {
+                            *v = nv;
+                        } else if let Some(defs) = idf_defs.get(v)
+                            && let Some(nv) = lookup_dom_def(&cfg, defs, bi)
+                        {
+                            *v = nv;
+                        }
+                    }
+                });
+            }
+            bb.term.visit_operands_mut(|op| {
+                if let Operand::Value(v) = op {
+                    if let Some(&nv) = direct_remap.get(v) {
+                        *v = nv;
+                    } else if let Some(defs) = idf_defs.get(v)
+                        && let Some(nv) = lookup_dom_def(&cfg, defs, bi)
+                    {
+                        *v = nv;
+                    }
+                }
+            });
+        }
+        if !in_clone {
+            for inst in &mut bb.insts {
+                if let Some(res) = inst.result
+                    && inserted_phis.contains(&res)
+                {
+                    continue;
+                }
+                if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                    for (op, inc_bb) in incoming.iter_mut() {
+                        let pi = inc_bb.0 as usize;
+                        if pi < cfg.n
+                            && cfg.reachable[pi]
+                            && !region.contains(&pi)
+                            && !cloned_blocks.contains(&pi)
+                            && let Operand::Value(v) = op
+                        {
+                            if let Some(&nv) = direct_remap.get(v) {
+                                *v = nv;
+                            } else if let Some(defs) = idf_defs.get(v)
+                                && let Some(nv) = lookup_dom_def(&cfg, defs, pi)
+                            {
+                                *v = nv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lookup_dom_def(cfg: &CfgInfo, defs: &HashMap<usize, ValueId>, start: usize) -> Option<ValueId> {
+    let mut cur = start;
+    loop {
+        if let Some(&val) = defs.get(&cur) {
+            return Some(val);
+        }
+        match cfg.idom[cur] {
+            Some(parent) if parent != cur => cur = parent,
+            _ => return None,
+        }
+    }
 }
 
 fn remap_op(op: &mut Operand, val_map: &HashMap<ValueId, ValueId>) {
@@ -3437,5 +3762,529 @@ impl<'a> Linearizer<'a> {
         }
 
         Some((cur_bb, cur_next, cur_prev))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llvm_psb::ir::{BinOp, FuncId, Param};
+
+    fn make_empty_module() -> (PsbModule, TypeId, TypeId) {
+        let mut module = PsbModule {
+            triple: "spir64-unknown-unknown".to_string(),
+            datalayout: String::new(),
+            types: Vec::new(),
+            globals: Vec::new(),
+            functions: Vec::new(),
+            function_constants: Vec::new(),
+        };
+        let i32_ty = module.get_or_intern_type(LlvmType::Integer(32));
+        let i1_ty = module.get_or_intern_type(LlvmType::Integer(1));
+        (module, i32_ty, i1_ty)
+    }
+
+    #[test]
+    fn clone_region_repairs_escaped_phi_and_non_phi_dominance() {
+        let (mut module, i32_ty, i1_ty) = make_empty_module();
+        let fn_ty = module.get_or_intern_type(LlvmType::Function {
+            ret: i32_ty,
+            params: vec![i1_ty, i32_ty],
+            vararg: false,
+        });
+        // CFG before cloning `region = {bb4 (pre_latch), bb5 (tramp)}`:
+        //   bb0 (entry) -> bb1 (loop_hdr)
+        //   bb1 (loop_hdr): %acc = phi [(%init, bb0), (%p, bb6)], condbr %c, bb2, bb3
+        //   bb2 (fast): %v_a = add %acc, 1 -> bb4
+        //   bb3 (slow): %v_b = add %acc, 2 -> bb4
+        //   bb4 (pre_latch): %p = phi [(%v_a, bb2), (%v_b, bb3)]; %d = add %p, 10 -> bb5
+        //   bb5 (tramp): br bb6
+        //   bb6 (continue_bb): %u = add %d, 1; condbr %c, bb1, bb7
+        //   bb7 (exit): ret %u
+        let mut func = PsbFunction {
+            id: FuncId(0),
+            name: "clone_region_ssa_test".to_string(),
+            fn_ty,
+            ret_ty: i32_ty,
+            params: vec![
+                Param {
+                    value: ValueId(0),
+                    ty: i1_ty,
+                },
+                Param {
+                    value: ValueId(1),
+                    ty: i32_ty,
+                },
+            ],
+            is_declaration: false,
+            is_kernel: false,
+            values: vec![i1_ty, i32_ty],
+            blocks: Vec::new(),
+        };
+        let cond = ValueId(0);
+        let init = ValueId(1);
+        let acc = func.alloc_value(i32_ty);
+        let v_a = func.alloc_value(i32_ty);
+        let v_b = func.alloc_value(i32_ty);
+        let p_val = func.alloc_value(i32_ty);
+        let d_val = func.alloc_value(i32_ty);
+        let u_val = func.alloc_value(i32_ty);
+
+        let c1 = Operand::Const(Constant::Int {
+            ty: i32_ty,
+            value: 1,
+        });
+        let c2 = Operand::Const(Constant::Int {
+            ty: i32_ty,
+            value: 2,
+        });
+        let c10 = Operand::Const(Constant::Int {
+            ty: i32_ty,
+            value: 10,
+        });
+
+        func.blocks = vec![
+            BasicBlock {
+                id: BlockId(0),
+                insts: Vec::new(),
+                term: Terminator::Br(BlockId(1)),
+            },
+            BasicBlock {
+                id: BlockId(1),
+                insts: vec![Inst {
+                    result: Some(acc),
+                    kind: InstKind::Phi {
+                        ty: i32_ty,
+                        incoming: vec![
+                            (Operand::Value(init), BlockId(0)),
+                            (Operand::Value(p_val), BlockId(6)),
+                        ],
+                    },
+                }],
+                term: Terminator::CondBr {
+                    cond: Operand::Value(cond),
+                    true_bb: BlockId(2),
+                    false_bb: BlockId(3),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                insts: vec![Inst {
+                    result: Some(v_a),
+                    kind: InstKind::BinOp {
+                        op: BinOp::Add,
+                        ty: i32_ty,
+                        lhs: Operand::Value(acc),
+                        rhs: c1.clone(),
+                        flags: 0,
+                    },
+                }],
+                term: Terminator::Br(BlockId(4)),
+            },
+            BasicBlock {
+                id: BlockId(3),
+                insts: vec![Inst {
+                    result: Some(v_b),
+                    kind: InstKind::BinOp {
+                        op: BinOp::Add,
+                        ty: i32_ty,
+                        lhs: Operand::Value(acc),
+                        rhs: c2,
+                        flags: 0,
+                    },
+                }],
+                term: Terminator::Br(BlockId(4)),
+            },
+            BasicBlock {
+                id: BlockId(4),
+                insts: vec![
+                    Inst {
+                        result: Some(p_val),
+                        kind: InstKind::Phi {
+                            ty: i32_ty,
+                            incoming: vec![
+                                (Operand::Value(v_a), BlockId(2)),
+                                (Operand::Value(v_b), BlockId(3)),
+                            ],
+                        },
+                    },
+                    Inst {
+                        result: Some(d_val),
+                        kind: InstKind::BinOp {
+                            op: BinOp::Add,
+                            ty: i32_ty,
+                            lhs: Operand::Value(p_val),
+                            rhs: c10,
+                            flags: 0,
+                        },
+                    },
+                ],
+                term: Terminator::Br(BlockId(5)),
+            },
+            BasicBlock {
+                id: BlockId(5),
+                insts: Vec::new(),
+                term: Terminator::Br(BlockId(6)),
+            },
+            BasicBlock {
+                id: BlockId(6),
+                insts: vec![Inst {
+                    result: Some(u_val),
+                    kind: InstKind::BinOp {
+                        op: BinOp::Add,
+                        ty: i32_ty,
+                        lhs: Operand::Value(d_val),
+                        rhs: c1,
+                        flags: 0,
+                    },
+                }],
+                term: Terminator::CondBr {
+                    cond: Operand::Value(cond),
+                    true_bb: BlockId(1),
+                    false_bb: BlockId(7),
+                },
+            },
+            BasicBlock {
+                id: BlockId(7),
+                insts: Vec::new(),
+                term: Terminator::Ret(Some(Operand::Value(u_val))),
+            },
+        ];
+
+        verify_function(&func).expect("initial CFG must be valid SSA");
+
+        // Clone `region = {bb4, bb5}` for incoming edge `(bb3 -> bb4)`.
+        let region = BTreeSet::from([4usize, 5usize]);
+        clone_region(&mut func, &region, &[(3usize, 4usize)]);
+
+        verify_function(&func)
+            .expect("post-clone CFG must preserve SSA dominance for both Phi and non-Phi uses");
+
+        // Verify `bb6` received repair Phis merging both original (`bb5`) and
+        // cloned (`bb9`) paths, and `bb1`'s loop Phi was updated to use the
+        // repair Phi rather than the non-dominating `%p` in `bb4`.
+        let bb6_phis: Vec<ValueId> = func.blocks[6]
+            .insts
+            .iter()
+            .filter_map(|inst| match (inst.result, &inst.kind) {
+                (Some(res), InstKind::Phi { incoming, .. }) => {
+                    assert_eq!(incoming.len(), 2, "repair Phi in bb6 must merge both paths");
+                    assert_ne!(
+                        incoming[0].0, incoming[1].0,
+                        "repair Phi must merge original and cloned values"
+                    );
+                    Some(res)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bb6_phis.len(), 2, "expected repair Phis for %p and %d in bb6");
+
+        let InstKind::Phi { incoming, .. } = &func.blocks[1].insts[0].kind else {
+            panic!("expected loop Phi in bb1");
+        };
+        let back_op = incoming
+            .iter()
+            .find(|(_, pred)| *pred == BlockId(6))
+            .map(|(op, _)| op)
+            .expect("expected backedge from bb6");
+        assert!(
+            matches!(back_op, Operand::Value(v) if bb6_phis.contains(v)),
+            "bb1 loop Phi must consume bb6's repair Phi, got {back_op:?}"
+        );
+    }
+
+    #[test]
+    fn native_structurize_multi_backedge_loop_with_breaks_preserves_ssa() {
+        let (mut module, i32_ty, i1_ty) = make_empty_module();
+        let fn_ty = module.get_or_intern_type(LlvmType::Function {
+            ret: i32_ty,
+            params: vec![i32_ty],
+            vararg: false,
+        });
+        // Mirrors the exact loop-latch cloning pattern from Cycles'
+        // `cycles_metal_integrator_intersect_volume_stack`:
+        //   bb0 -> bb1 (loop header with two distinct back-edges: bb2 and bb4)
+        //   bb1: %acc = phi [(%init, bb0), (%x_fast, bb2), (%x_slow, bb4)]
+        //        %c1 = icmp eq %acc, 0; condbr %c1, bb3, bb2
+        //   bb2: %x_fast = add %acc, 1 -> bb1 (back-edge 1)
+        //   bb3: %c2 = icmp sgt %acc, 10; condbr %c2, bb4, bb5 (break 1)
+        //   bb4: %x_slow = add %acc, 2; %c3 = icmp eq %x_slow, 5; condbr %c3, bb5, bb1 (break 2 / back-edge 2)
+        //   bb5: ret %acc
+        let mut func = PsbFunction {
+            id: FuncId(0),
+            name: "intersect_volume_stack_pattern".to_string(),
+            fn_ty,
+            ret_ty: i32_ty,
+            params: vec![Param {
+                value: ValueId(0),
+                ty: i32_ty,
+            }],
+            is_declaration: false,
+            is_kernel: false,
+            values: vec![i32_ty],
+            blocks: Vec::new(),
+        };
+        let init = ValueId(0);
+        let acc = func.alloc_value(i32_ty);
+        let c1 = func.alloc_value(i1_ty);
+        let x_fast = func.alloc_value(i32_ty);
+        let c2 = func.alloc_value(i1_ty);
+        let x_slow = func.alloc_value(i32_ty);
+        let c3 = func.alloc_value(i1_ty);
+
+        let k = |v: u128| Operand::Const(Constant::Int { ty: i32_ty, value: v });
+
+        func.blocks = vec![
+            BasicBlock {
+                id: BlockId(0),
+                insts: Vec::new(),
+                term: Terminator::Br(BlockId(1)),
+            },
+            BasicBlock {
+                id: BlockId(1),
+                insts: vec![
+                    Inst {
+                        result: Some(acc),
+                        kind: InstKind::Phi {
+                            ty: i32_ty,
+                            incoming: vec![
+                                (Operand::Value(init), BlockId(0)),
+                                (Operand::Value(x_fast), BlockId(2)),
+                                (Operand::Value(x_slow), BlockId(4)),
+                            ],
+                        },
+                    },
+                    Inst {
+                        result: Some(c1),
+                        kind: InstKind::ICmp {
+                            ty: i1_ty,
+                            pred: ICmpPred::Eq,
+                            lhs: Operand::Value(acc),
+                            rhs: k(0),
+                        },
+                    },
+                ],
+                term: Terminator::CondBr {
+                    cond: Operand::Value(c1),
+                    true_bb: BlockId(3),
+                    false_bb: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                insts: vec![Inst {
+                    result: Some(x_fast),
+                    kind: InstKind::BinOp {
+                        op: BinOp::Add,
+                        ty: i32_ty,
+                        lhs: Operand::Value(acc),
+                        rhs: k(1),
+                        flags: 0,
+                    },
+                }],
+                term: Terminator::Br(BlockId(1)),
+            },
+            BasicBlock {
+                id: BlockId(3),
+                insts: vec![Inst {
+                    result: Some(c2),
+                    kind: InstKind::ICmp {
+                        ty: i1_ty,
+                        pred: ICmpPred::Sgt,
+                        lhs: Operand::Value(acc),
+                        rhs: k(10),
+                    },
+                }],
+                term: Terminator::CondBr {
+                    cond: Operand::Value(c2),
+                    true_bb: BlockId(4),
+                    false_bb: BlockId(5),
+                },
+            },
+            BasicBlock {
+                id: BlockId(4),
+                insts: vec![
+                    Inst {
+                        result: Some(x_slow),
+                        kind: InstKind::BinOp {
+                            op: BinOp::Add,
+                            ty: i32_ty,
+                            lhs: Operand::Value(acc),
+                            rhs: k(2),
+                            flags: 0,
+                        },
+                    },
+                    Inst {
+                        result: Some(c3),
+                        kind: InstKind::ICmp {
+                            ty: i1_ty,
+                            pred: ICmpPred::Eq,
+                            lhs: Operand::Value(x_slow),
+                            rhs: k(5),
+                        },
+                    },
+                ],
+                term: Terminator::CondBr {
+                    cond: Operand::Value(c3),
+                    true_bb: BlockId(5),
+                    false_bb: BlockId(1),
+                },
+            },
+            BasicBlock {
+                id: BlockId(5),
+                insts: Vec::new(),
+                term: Terminator::Ret(Some(Operand::Value(acc))),
+            },
+        ];
+
+        verify_function(&func).expect("initial loop CFG must be valid SSA");
+        let cfg = try_native_structurize(&module, &mut func, i32_ty)
+            .expect("native structurizer must succeed with valid SSA");
+        assert!(!cfg.order.is_empty());
+        verify_function(&func).expect("structurized function must pass SSA verification");
+    }
+
+    #[test]
+    fn route_multi_exit_loop_repairs_downstream_phi_operand() {
+        let (mut module, i32_ty, i1_ty) = make_empty_module();
+        let fn_ty = module.get_or_intern_type(LlvmType::Function {
+            ret: i32_ty,
+            params: vec![i32_ty],
+            vararg: false,
+        });
+        // Multi-exit loop where `%x` defined inside `bb2` is used in a `Phi` in
+        // `bb5` (downstream of exit `bb4`, not in `bb4` itself!):
+        //   bb0 -> bb1 (header)
+        //   bb1: %i = phi [(%init, bb0), (%next, bb2)]; %c1 = icmp eq %i, 0; condbr %c1, bb3, bb2
+        //   bb2: %x = add %i, 7; %next = add %i, 1; %c2 = icmp eq %x, 9; condbr %c2, bb4, bb1
+        //   bb3 (exit A): br bb5
+        //   bb4 (exit B, dominated by bb2 before demux): br bb5
+        //   bb5 (join): %res = phi [(0, bb3), (%x, bb4)]; ret %res
+        let mut func = PsbFunction {
+            id: FuncId(0),
+            name: "multi_exit_downstream_phi".to_string(),
+            fn_ty,
+            ret_ty: i32_ty,
+            params: vec![Param {
+                value: ValueId(0),
+                ty: i32_ty,
+            }],
+            is_declaration: false,
+            is_kernel: false,
+            values: vec![i32_ty],
+            blocks: Vec::new(),
+        };
+        let init = ValueId(0);
+        let i_val = func.alloc_value(i32_ty);
+        let c1 = func.alloc_value(i1_ty);
+        let x_val = func.alloc_value(i32_ty);
+        let next_val = func.alloc_value(i32_ty);
+        let c2 = func.alloc_value(i1_ty);
+        let res_val = func.alloc_value(i32_ty);
+
+        let k = |v: u128| Operand::Const(Constant::Int { ty: i32_ty, value: v });
+
+        func.blocks = vec![
+            BasicBlock {
+                id: BlockId(0),
+                insts: Vec::new(),
+                term: Terminator::Br(BlockId(1)),
+            },
+            BasicBlock {
+                id: BlockId(1),
+                insts: vec![
+                    Inst {
+                        result: Some(i_val),
+                        kind: InstKind::Phi {
+                            ty: i32_ty,
+                            incoming: vec![
+                                (Operand::Value(init), BlockId(0)),
+                                (Operand::Value(next_val), BlockId(2)),
+                            ],
+                        },
+                    },
+                    Inst {
+                        result: Some(c1),
+                        kind: InstKind::ICmp {
+                            ty: i1_ty,
+                            pred: ICmpPred::Eq,
+                            lhs: Operand::Value(i_val),
+                            rhs: k(0),
+                        },
+                    },
+                ],
+                term: Terminator::CondBr {
+                    cond: Operand::Value(c1),
+                    true_bb: BlockId(3),
+                    false_bb: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                insts: vec![
+                    Inst {
+                        result: Some(x_val),
+                        kind: InstKind::BinOp {
+                            op: BinOp::Add,
+                            ty: i32_ty,
+                            lhs: Operand::Value(i_val),
+                            rhs: k(7),
+                            flags: 0,
+                        },
+                    },
+                    Inst {
+                        result: Some(next_val),
+                        kind: InstKind::BinOp {
+                            op: BinOp::Add,
+                            ty: i32_ty,
+                            lhs: Operand::Value(i_val),
+                            rhs: k(1),
+                            flags: 0,
+                        },
+                    },
+                    Inst {
+                        result: Some(c2),
+                        kind: InstKind::ICmp {
+                            ty: i1_ty,
+                            pred: ICmpPred::Eq,
+                            lhs: Operand::Value(x_val),
+                            rhs: k(9),
+                        },
+                    },
+                ],
+                term: Terminator::CondBr {
+                    cond: Operand::Value(c2),
+                    true_bb: BlockId(4),
+                    false_bb: BlockId(1),
+                },
+            },
+            BasicBlock {
+                id: BlockId(3),
+                insts: Vec::new(),
+                term: Terminator::Br(BlockId(5)),
+            },
+            BasicBlock {
+                id: BlockId(4),
+                insts: Vec::new(),
+                term: Terminator::Br(BlockId(5)),
+            },
+            BasicBlock {
+                id: BlockId(5),
+                insts: vec![Inst {
+                    result: Some(res_val),
+                    kind: InstKind::Phi {
+                        ty: i32_ty,
+                        incoming: vec![(k(0), BlockId(3)), (Operand::Value(x_val), BlockId(4))],
+                    },
+                }],
+                term: Terminator::Ret(Some(Operand::Value(res_val))),
+            },
+        ];
+
+        verify_function(&func).expect("initial multi-exit loop must be valid SSA");
+        try_native_structurize(&module, &mut func, i32_ty)
+            .expect("native structurizer must repair downstream Phi operands after loop demux");
+        verify_function(&func).expect("post-structurization function must pass SSA verification");
     }
 }
