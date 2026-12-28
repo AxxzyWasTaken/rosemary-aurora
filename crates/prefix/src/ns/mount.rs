@@ -1,3 +1,5 @@
+use std::ffi::{CString, OsStr};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 /// One guest directory and the host directory it is.
@@ -23,6 +25,11 @@ pub struct Mount {
 pub struct Table {
     by_guest: Vec<Mount>,
     by_host: Vec<Mount>,
+    /// Optional read-only macOS system asset root consulted for allowlisted
+    /// `/System/Library/...` and `/usr/share/{zoneinfo,icu}` paths when absent
+    /// from the writable prefix root.
+    macos_sys: Option<PathBuf>,
+    macos_sys_canonical: Option<PathBuf>,
 }
 
 impl Table {
@@ -173,7 +180,27 @@ impl Table {
             }
         }
         by_host.sort_by_key(|m| std::cmp::Reverse(m.host.as_os_str().len()));
-        Table { by_guest, by_host }
+        Table {
+            by_guest,
+            by_host,
+            macos_sys: None,
+            macos_sys_canonical: None,
+        }
+    }
+
+    /// Attach a read-only macOS system asset root to this mount table.
+    pub fn with_macos_sys(mut self, root: Option<PathBuf>) -> Table {
+        self.macos_sys_canonical = root.as_deref().and_then(|r| {
+            let resolved = std::fs::canonicalize(r).ok()?;
+            (resolved != r).then_some(resolved)
+        });
+        self.macos_sys = root;
+        self
+    }
+
+    /// The attached read-only macOS system asset root, if any.
+    pub fn macos_sys(&self) -> Option<&Path> {
+        self.macos_sys.as_deref()
     }
 
     pub fn is_identity(&self) -> bool {
@@ -191,6 +218,17 @@ impl Table {
     /// behind the mount, which is not the guest's parent.
     pub fn to_host(&self, guest: &str) -> Option<PathBuf> {
         let mut normalised = normalise(guest)?;
+        if self.by_guest.is_empty() {
+            let sys_root = self.macos_sys.as_deref()?;
+            if !crate::macos_sys::is_readonly_asset_path(&normalised) {
+                return None;
+            }
+            let _errno = starnix::errno::Held::now();
+            if std::fs::symlink_metadata(&normalised).is_ok() {
+                return None;
+            }
+            return fallback_in_macos_sys(sys_root, &normalised);
+        }
         loop {
             let mount = self
                 .by_guest
@@ -205,7 +243,21 @@ impl Table {
                         normalised.push('/');
                     }
                 }
-                _ => return Some(join(&mount.host, rest)),
+                _ => {
+                    let host = join(&mount.host, rest);
+                    if mount.guest == "/"
+                        && let Some(sys_root) = self.macos_sys.as_deref()
+                        && crate::macos_sys::is_readonly_asset_path(&normalised)
+                    {
+                        let _errno = starnix::errno::Held::now();
+                        if std::fs::symlink_metadata(&host).is_err()
+                            && let Some(found) = fallback_in_macos_sys(sys_root, &normalised)
+                        {
+                            return Some(found);
+                        }
+                    }
+                    return Some(host);
+                }
             }
         }
     }
@@ -291,14 +343,49 @@ impl Table {
     pub fn to_guest(&self, host: &Path) -> Option<PathBuf> {
         let host = host.to_str()?;
         let normalised = normalise(host)?;
-        let mount = self
+        let mount_match = self
             .by_host
             .iter()
-            .find(|m| m.host.to_str().is_some_and(|root| under(&normalised, root)))?;
+            .find(|m| m.host.to_str().is_some_and(|root| under(&normalised, root)));
+        let sys_match = [
+            self.macos_sys.as_deref(),
+            self.macos_sys_canonical.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|root| {
+            let root_str = root.to_str()?;
+            under(&normalised, root_str).then_some(root_str)
+        })
+        .max_by_key(|root| root.len());
+
+        if let Some(sys_root) = sys_match {
+            let mount_len = mount_match
+                .and_then(|m| m.host.to_str())
+                .map_or(0, str::len);
+            if sys_root.len() >= mount_len {
+                let rest = &normalised[trimmed(sys_root).len()..];
+                return Some(join(Path::new("/"), rest));
+            }
+        }
+
+        let mount = mount_match?;
         let root = mount.host.to_str()?;
         let rest = &normalised[trimmed(root).len()..];
         Some(join(Path::new(&mount.guest), rest))
     }
+}
+
+/// Resolve `guest_normalised` inside `sys_root`, trying exact path first and
+/// case-insensitive lookup on `ENOENT`. Caller must hold `errno`.
+fn fallback_in_macos_sys(sys_root: &Path, guest_normalised: &str) -> Option<PathBuf> {
+    let candidate = join(sys_root, guest_normalised);
+    if std::fs::symlink_metadata(&candidate).is_ok() {
+        return Some(candidate);
+    }
+    let cstr = CString::new(candidate.into_os_string().into_vec()).ok()?;
+    let folded = super::case::insensitive(&cstr)?;
+    Some(PathBuf::from(OsStr::from_bytes(folded.as_bytes())))
 }
 
 /// One mount point, split the way a listing of its parent needs it.
@@ -750,5 +837,118 @@ mod tests {
                 "/prefixes/default/root/System/Library/CoreServices/Finder.app"
             ))
         );
+    }
+
+    #[test]
+    fn macos_sys_readonly_vfs_fallback_resolves_assets_and_respects_prefix_overrides() {
+        let base =
+            std::env::temp_dir().join(format!("rosemary-mount-macos-sys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix_root = base.join("prefix-root");
+        let sys_root = base.join("macos-sys");
+
+        std::fs::create_dir_all(prefix_root.join("System/Library/CoreServices")).unwrap();
+        std::fs::create_dir_all(sys_root.join("System/Library/CoreServices")).unwrap();
+        std::fs::create_dir_all(sys_root.join("System/Library/Fonts")).unwrap();
+        std::fs::create_dir_all(sys_root.join("System/Library/ColorSync/Profiles")).unwrap();
+        std::fs::create_dir_all(
+            sys_root.join("System/Library/Frameworks/AppKit.framework/Resources"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            sys_root.join("System/Library/PrivateFrameworks/CoreUI.framework/Resources"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(sys_root.join("usr/share/zoneinfo")).unwrap();
+        std::fs::create_dir_all(sys_root.join("usr/share/icu")).unwrap();
+
+        let sys_plist = sys_root.join("System/Library/CoreServices/SystemVersion.plist");
+        let sys_font = sys_root.join("System/Library/Fonts/SFNS.ttf");
+        let sys_icc = sys_root.join("System/Library/ColorSync/Profiles/Display P3.icc");
+        let sys_fw_res =
+            sys_root.join("System/Library/Frameworks/AppKit.framework/Resources/Info.plist");
+        let sys_fw_bin = sys_root.join("System/Library/Frameworks/AppKit.framework/AppKit");
+        let sys_pfw_res =
+            sys_root.join("System/Library/PrivateFrameworks/CoreUI.framework/Resources/Assets.car");
+        let sys_tz = sys_root.join("usr/share/zoneinfo/UTC");
+        let sys_icu = sys_root.join("usr/share/icu/icudt74l.dat");
+
+        std::fs::write(&sys_plist, b"<plist>27.2</plist>").unwrap();
+        std::fs::write(&sys_font, b"sfns").unwrap();
+        std::fs::write(&sys_icc, b"p3").unwrap();
+        std::fs::write(&sys_fw_res, b"info").unwrap();
+        std::fs::write(&sys_fw_bin, b"bin").unwrap();
+        std::fs::write(&sys_pfw_res, b"car").unwrap();
+        std::fs::write(&sys_tz, b"tz").unwrap();
+        std::fs::write(&sys_icu, b"icu").unwrap();
+
+        let table =
+            Table::rooted(&prefix_root, "user", None).with_macos_sys(Some(sys_root.clone()));
+
+        // Missing in prefix -> transparently resolves to read-only macos-sys.
+        assert_eq!(
+            table.to_host("/System/Library/CoreServices/SystemVersion.plist"),
+            Some(sys_plist.clone())
+        );
+        assert_eq!(
+            table.to_host("/System/Library/Fonts/SFNS.ttf"),
+            Some(sys_font.clone())
+        );
+        assert_eq!(
+            table.to_host("/System/Library/Fonts/sfns.ttf"),
+            Some(sys_font.clone()),
+            "case-insensitive lookup inside macos-sys"
+        );
+        assert_eq!(
+            table.to_host("/System/Library/ColorSync/Profiles/Display P3.icc"),
+            Some(sys_icc)
+        );
+        assert_eq!(
+            table.to_host("/System/Library/Frameworks/AppKit.framework/Resources/Info.plist"),
+            Some(sys_fw_res)
+        );
+        assert_eq!(
+            table.to_host(
+                "/System/Library/PrivateFrameworks/CoreUI.framework/Resources/Assets.car"
+            ),
+            Some(sys_pfw_res)
+        );
+        assert_eq!(table.to_host("/usr/share/zoneinfo/UTC"), Some(sys_tz));
+        assert_eq!(
+            table.to_host("/usr/share/icu/icudt74l.dat"),
+            Some(sys_icu)
+        );
+
+        // Non-allowlisted paths (e.g. framework binaries, missing files) stay in prefix root.
+        assert_eq!(
+            table.to_host("/System/Library/Frameworks/AppKit.framework/AppKit"),
+            Some(prefix_root.join("System/Library/Frameworks/AppKit.framework/AppKit"))
+        );
+        assert_eq!(
+            table.to_host("/System/Library/Fonts/DoesNotExist.ttf"),
+            Some(prefix_root.join("System/Library/Fonts/DoesNotExist.ttf"))
+        );
+
+        // Reverse mapping returns genuine macOS guest paths, not /Volumes/Host.
+        assert_eq!(
+            table.to_guest(&sys_font),
+            Some(PathBuf::from("/System/Library/Fonts/SFNS.ttf"))
+        );
+        assert_eq!(
+            table.to_guest(&sys_plist),
+            Some(PathBuf::from(
+                "/System/Library/CoreServices/SystemVersion.plist"
+            ))
+        );
+
+        // Writable prefix override shadows macos-sys.
+        let prefix_plist = prefix_root.join("System/Library/CoreServices/SystemVersion.plist");
+        std::fs::write(&prefix_plist, b"<plist>override</plist>").unwrap();
+        assert_eq!(
+            table.to_host("/System/Library/CoreServices/SystemVersion.plist"),
+            Some(prefix_plist)
+        );
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -17,16 +17,83 @@ pub const SYSTEM_VERSION_PLIST: &str = "/System/Library/CoreServices/SystemVersi
 /// The Darwin kernel release, `kern.osrelease`.
 ///
 /// Read once: everything below is derived from it, and must keep agreeing if
-/// the variable changes later.
+/// the variable changes later. When `ROSEMARY_DARWIN_RELEASE` is unset and a
+/// read-only macOS system root provides `SystemVersion.plist`, the Darwin
+/// release is derived from that plist so `sysctl`, `NSProcessInfo` and
+/// `SystemVersion.plist` agree.
 pub fn darwin() -> &'static str {
     static RELEASE: OnceLock<String> = OnceLock::new();
-    RELEASE.get_or_init(|| env_or("ROSEMARY_DARWIN_RELEASE", "24.0.0"))
+    RELEASE.get_or_init(|| {
+        if let Ok(value) = std::env::var("ROSEMARY_DARWIN_RELEASE") {
+            return value;
+        }
+        if let Some((darwin, _)) = macos_sys_release() {
+            return darwin.clone();
+        }
+        "24.0.0".to_string()
+    })
 }
 
 /// The build, `kern.osversion` and the plist's `ProductBuildVersion`.
 pub fn build() -> &'static str {
     static BUILD: OnceLock<String> = OnceLock::new();
-    BUILD.get_or_init(|| env_or("ROSEMARY_DARWIN_BUILD", "24A335"))
+    BUILD.get_or_init(|| {
+        if let Ok(value) = std::env::var("ROSEMARY_DARWIN_BUILD") {
+            return value;
+        }
+        if let Some((_, build)) = macos_sys_release() {
+            return build.clone();
+        }
+        "24A335".to_string()
+    })
+}
+
+/// `(darwin_release, product_build_version)` parsed once from
+/// `<macos_sys_root>/System/Library/CoreServices/SystemVersion.plist`, if
+/// available.
+fn macos_sys_release() -> Option<&'static (String, String)> {
+    static PARSED: OnceLock<Option<(String, String)>> = OnceLock::new();
+    PARSED
+        .get_or_init(|| {
+            let root = crate::macos_sys_root()?;
+            let plist_path = root.join(SYSTEM_VERSION_PLIST.trim_start_matches('/'));
+            let xml = std::fs::read_to_string(plist_path).ok()?;
+            let (product_version, build) = parse_system_version_plist(&xml)?;
+            let darwin = darwin_release_from_macos_version(&product_version)?;
+            Some((darwin, build))
+        })
+        .as_ref()
+}
+
+/// Parse `(ProductVersion, ProductBuildVersion)` from an Apple XML
+/// `SystemVersion.plist`.
+pub(crate) fn parse_system_version_plist(xml: &str) -> Option<(String, String)> {
+    let version = plist_string_value(xml, "ProductVersion")?;
+    let build = plist_string_value(xml, "ProductBuildVersion")?;
+    Some((version, build))
+}
+
+fn plist_string_value(xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let after_key = xml.split_once(&needle)?.1;
+    let after_open = after_key.split_once("<string>")?.1;
+    let value = after_open.split_once("</string>")?.0.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Inverse of [`macos_version_of`]: convert a macOS `ProductVersion` string
+/// (e.g. `"27.2"`, `"15.6"`, `"10.15.6"`) into its Darwin kernel release.
+pub(crate) fn darwin_release_from_macos_version(product_version: &str) -> Option<String> {
+    let mut parts = product_version.trim().split('.');
+    let major: i32 = parts.next()?.parse().ok()?;
+    let minor: i32 = parts.next().unwrap_or("0").parse().ok()?;
+    let patch: i32 = parts.next().unwrap_or("0").parse().ok()?;
+    match major {
+        26.. => Some(format!("{}.{}.{}", major - 1, minor, patch)),
+        11..=25 => Some(format!("{}.{}.{}", major + 9, minor, patch)),
+        10 => Some(format!("{}.{}.0", minor + 4, patch)),
+        _ => None,
+    }
 }
 
 /// The first Darwin of macOS 11, the first major version after 10.x.
@@ -111,10 +178,6 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn env_or(key: &str, fallback: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| fallback.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +200,38 @@ mod tests {
         assert_eq!(macos_version_of("24.6.0"), (15, 6, 0));
         assert_eq!(macos_version_of("25.0.0"), (26, 0, 0));
         assert_eq!(macos_version_of("25.2.0"), (26, 2, 0));
+        assert_eq!(macos_version_of("26.2.0"), (27, 2, 0));
+    }
+
+    #[test]
+    fn parses_real_macos_27_2_system_version_plist() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<plist version=\"1.0\">\n",
+            "<dict>\n",
+            "\t<key>ProductBuildVersion</key>\n",
+            "\t<string>26B123</string>\n",
+            "\t<key>ProductName</key>\n",
+            "\t<string>macOS</string>\n",
+            "\t<key>ProductVersion</key>\n",
+            "\t<string>27.2</string>\n",
+            "</dict>\n",
+            "</plist>\n",
+        );
+        let (version, build) = parse_system_version_plist(xml).expect("valid plist");
+        assert_eq!(version, "27.2");
+        assert_eq!(build, "26B123");
+        let darwin = darwin_release_from_macos_version(&version).expect("darwin release");
+        assert_eq!(darwin, "26.2.0");
+        assert_eq!(macos_version_of(&darwin), (27, 2, 0));
+        assert_eq!(
+            darwin_release_from_macos_version("15.6").as_deref(),
+            Some("24.6.0")
+        );
+        assert_eq!(
+            darwin_release_from_macos_version("10.15.6").as_deref(),
+            Some("19.6.0")
+        );
     }
 
     #[test]

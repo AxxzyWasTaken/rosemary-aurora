@@ -3,7 +3,7 @@ mod guard;
 mod listing;
 pub mod mount;
 
-pub use guard::{may_write, may_write_at};
+pub use guard::{is_readonly_macos_sys_at, may_write, may_write_at};
 pub use listing::{Listing, Shown, listing, listing_of};
 use static_init::dynamic;
 
@@ -46,11 +46,12 @@ struct Resolved {
 
 fn resolved() -> &'static Resolved {
     static RESOLVED: LazyLock<Resolved> = LazyLock::new(|| {
+        let macos_sys = crate::macos_sys_root().map(Path::to_path_buf);
         let setting = crate::layout::setting_from(std::env::var_os("ROSEMARY_PREFIX"));
         let Setting::At(directory) = setting else {
             return Resolved {
                 prefix: None,
-                table: Table::identity(),
+                table: Table::identity().with_macos_sys(macos_sys),
                 home: host_home_directory(),
             };
         };
@@ -64,12 +65,26 @@ fn resolved() -> &'static Resolved {
                 .append(true)
                 .open(console);
         }
-        let system_version = published_file(
-            &prefix,
-            "system-version",
-            "plist",
-            crate::release::system_version_plist().as_bytes(),
-        );
+        // When a real read-only macOS system root provides SystemVersion.plist
+        // and the caller did not force a synthetic release via env, let the
+        // read-only VFS fallback serve the genuine plist (unless overridden in
+        // the writable prefix).
+        let release_overridden = std::env::var_os("ROSEMARY_DARWIN_RELEASE").is_some()
+            || std::env::var_os("ROSEMARY_DARWIN_BUILD").is_some();
+        let has_real_system_version = !release_overridden
+            && macos_sys.as_deref().is_some_and(|root| {
+                root.join(crate::release::SYSTEM_VERSION_PLIST.trim_start_matches('/'))
+                    .is_file()
+            });
+        let system_version = (!has_real_system_version).then(|| {
+            published_file(
+                &prefix,
+                "system-version",
+                "plist",
+                crate::release::system_version_plist().as_bytes(),
+            )
+        })
+        .flatten();
         let system_roots = published_file(
             &prefix,
             "keychains",
@@ -98,7 +113,8 @@ fn resolved() -> &'static Resolved {
         .into_iter()
         .flatten()
         .collect();
-        let table = Table::rooted_with_files(&prefix.drive(), &user, host_home(), &files);
+        let table = Table::rooted_with_files(&prefix.drive(), &user, host_home(), &files)
+            .with_macos_sys(macos_sys);
         Resolved {
             home: format!("/Users/{user}"),
             prefix: Some(prefix),
@@ -198,7 +214,7 @@ fn tracing() -> bool {
 /// mount claims all give the caller's own string back untouched.
 pub fn to_host(guest: &CStr) -> Cow<'_, CStr> {
     let table = table();
-    if table.is_identity() {
+    if table.is_identity() && table.macos_sys().is_none() {
         if tracing() {
             eprintln!("prefix: to_host {} -> (identity)", guest.to_string_lossy());
         }
@@ -365,6 +381,16 @@ pub fn existing_host_path(guest: &str) -> PathBuf {
 pub fn to_guest(host: &Path) -> Option<PathBuf> {
     let table = table();
     if table.is_identity() {
+        if let Some(spelled) = table.to_guest(host) {
+            if tracing() {
+                eprintln!(
+                    "prefix: to_guest {} -> {}",
+                    host.display(),
+                    spelled.display()
+                );
+            }
+            return Some(spelled);
+        }
         if tracing() {
             eprintln!("prefix: to_guest {} -> (identity)", host.display());
         }

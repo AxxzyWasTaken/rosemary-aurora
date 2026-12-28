@@ -52,8 +52,40 @@ pub fn may_write(host: &CStr) -> Result<(), libc::c_int> {
     may_write_at(libc::AT_FDCWD, host)
 }
 
+/// Whether `host` (interpreted against `dirfd`) lands inside the read-only
+/// macOS system asset root.
+pub fn is_readonly_macos_sys_at(dirfd: libc::c_int, host: &CStr) -> bool {
+    let roots = crate::macos_sys::macos_sys_roots();
+    if roots.is_empty() {
+        return false;
+    }
+    let _errno = starnix::errno::Held::now();
+    let Some(absolute) = absolute(
+        dirfd,
+        Path::new(std::ffi::OsStr::from_bytes(host.to_bytes())),
+    ) else {
+        return false;
+    };
+    crate::macos_sys::is_in_roots(&absolute, roots)
+}
+
+/// Reject any write targeting `roots` (the read-only macOS system asset root)
+/// with `EROFS`.
+#[cfg(test)]
+pub(crate) fn check_macos_sys_write(absolute: &Path, roots: &[PathBuf]) -> Result<(), libc::c_int> {
+    if crate::macos_sys::is_in_roots(absolute, roots) {
+        return Err(libc::EROFS);
+    }
+    Ok(())
+}
+
 /// [`may_write`] for a path interpreted against an open directory.
 pub fn may_write_at(dirfd: libc::c_int, host: &CStr) -> Result<(), libc::c_int> {
+    // Never allow guest writes into the read-only macOS system asset root,
+    // regardless of prefix mode or system-file policy.
+    if is_readonly_macos_sys_at(dirfd, host) {
+        return Err(libc::EROFS);
+    }
     // Identity mode, or a prefix with no base, has nothing to guard - and
     // answering that must not cost the guest its errno.
     if super::current().is_none() {
@@ -192,5 +224,45 @@ mod tests {
             guard.system_path(Path::new("/elsewhere/usr/lib/libSystem.B.dylib")),
             None
         );
+    }
+
+    #[test]
+    fn writes_into_macos_sys_root_are_blocked_with_erofs() {
+        let base =
+            std::env::temp_dir().join(format!("rosemary-guard-macos-sys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sys_root = base.join("macos-sys");
+        let writable = base.join("prefix-root");
+        std::fs::create_dir_all(sys_root.join("System/Library/Fonts")).unwrap();
+        std::fs::create_dir_all(&writable).unwrap();
+        let font = sys_root.join("System/Library/Fonts/SFNS.ttf");
+        std::fs::write(&font, b"sfns").unwrap();
+        let link = writable.join("sneaky-link.ttf");
+        std::os::unix::fs::symlink(&font, &link).unwrap();
+
+        let roots = crate::macos_sys::roots_for(Some(&sys_root));
+        assert_eq!(check_macos_sys_write(&font, &roots), Err(libc::EROFS));
+        assert_eq!(
+            check_macos_sys_write(&sys_root.join("System/Library/Fonts/new.ttf"), &roots),
+            Err(libc::EROFS)
+        );
+        assert_eq!(
+            check_macos_sys_write(
+                &sys_root.join("System/Library/ColorSync/../Fonts/SFNS.ttf"),
+                &roots
+            ),
+            Err(libc::EROFS)
+        );
+        assert_eq!(
+            check_macos_sys_write(&link, &roots),
+            Err(libc::EROFS),
+            "symlink into macos-sys must also be rejected with EROFS"
+        );
+        assert_eq!(
+            check_macos_sys_write(&writable.join("user-file.txt"), &roots),
+            Ok(())
+        );
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

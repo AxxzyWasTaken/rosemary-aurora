@@ -17,7 +17,7 @@ use crate::{
 pub unsafe extern "C" fn CTFontCollectionCreateFromAvailableFonts(
     _options: CFTypeRef,
 ) -> CFTypeRef {
-    let descriptors: Vec<CFTypeRef> = fonts::all_faces()
+    let descriptors: Vec<CFTypeRef> = crate::macos_fonts::all_faces()
         .iter()
         .map(|face| face_attributes(face, 0.0))
         .collect();
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn CTFontCreateForString(
     let want_bold = current_traits & 0x2 != 0;
     let want_italic = current_traits & 0x1 != 0;
     // The current family's other faces first, then trait-matched faces, then any face at all.
-    let mut faces = fonts::all_faces();
+    let mut faces = crate::macos_fonts::all_faces();
     faces.sort_by_key(|face| {
         (
             Some(&face.family) != family.as_ref(),

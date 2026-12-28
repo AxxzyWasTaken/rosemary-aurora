@@ -425,12 +425,19 @@ pub unsafe extern "C" fn CGDataProviderCopyData(provider: CFTypeRef) -> CFTypeRe
 }
 
 /// `CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef)`: returns a retained
-/// ICC v4 sRGB display profile matching this runtime's drawing space.
+/// ICC profile matching `space`, loading cached real macOS ColorSync `.icc`
+/// data when `prefix::macos_sys_root()` is active and falling back to the
+/// synthesized sRGB v4 profile otherwise.
 pub unsafe extern "C" fn CGColorSpaceCopyICCData(space: CFTypeRef) -> CFTypeRef {
     if space.is_null() {
         return std::ptr::null();
     }
-    corefoundation::collections::new_data(crate::icc::srgb_profile())
+    let components = color_space_of(space).map_or(3, |cs| cs.components);
+    let name = space_name_bytes(space).and_then(|bytes| String::from_utf8(bytes).ok());
+    corefoundation::collections::new_data(crate::icc::profile_for_space(
+        name.as_deref(),
+        components,
+    ))
 }
 
 fn is_image(image: CFTypeRef) -> bool {

@@ -3,6 +3,15 @@
 //! told what the pixels already are. Built here rather than shipped as a blob:
 //! every value is a published sRGB constant, written out as an ICC v4 display
 //! profile (ICC.1:2022).
+//!
+//! When a read-only macOS system root (`prefix::macos_sys_root()`) provides
+//! real ColorSync `.icc` profiles under `/System/Library/ColorSync/Profiles/`,
+//! those genuine profiles are served and cached in memory on first access,
+//! falling back to the synthesized sRGB profile when absent.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// sRGB's primaries, adapted to the D50 profile connection space with the
 /// Bradford transform, as every sRGB profile carries them.
@@ -112,6 +121,152 @@ pub fn srgb_profile() -> Vec<u8> {
     [header.as_slice(), &table, &data].concat()
 }
 
+/// Candidate ColorSync `.icc` filenames under
+/// `/System/Library/ColorSync/Profiles/` for a `CGColorSpace` name and
+/// component count.
+pub fn profile_filenames_for_space(name: Option<&str>, components: usize) -> &'static [&'static str] {
+    match name {
+        Some(
+            "kCGColorSpaceDisplayP3"
+            | "kCGColorSpaceLinearDisplayP3"
+            | "kCGColorSpaceExtendedDisplayP3"
+            | "kCGColorSpaceExtendedLinearDisplayP3"
+            | "kCGColorSpaceDisplayP3_HLG"
+            | "kCGColorSpaceDisplayP3_PQ"
+            | "kCGColorSpaceDisplayP3_PQ_EOTF",
+        ) => &["Display P3.icc"],
+        Some("kCGColorSpaceDCIP3") => &["DCI(P3) RGB.icc", "Display P3.icc"],
+        Some(
+            "kCGColorSpaceSRGB"
+            | "kCGColorSpaceExtendedSRGB"
+            | "kCGColorSpaceLinearSRGB"
+            | "kCGColorSpaceExtendedLinearSRGB",
+        ) => &["sRGB Profile.icc"],
+        Some("kCGColorSpaceGenericRGB" | "kCGColorSpaceGenericRGBLinear") => {
+            &["Generic RGB Profile.icc", "sRGB Profile.icc"]
+        }
+        Some(
+            "kCGColorSpaceITUR_2020"
+            | "kCGColorSpaceITUR_2020_sRGBGamma"
+            | "kCGColorSpaceLinearITUR_2020"
+            | "kCGColorSpaceExtendedITUR_2020"
+            | "kCGColorSpaceExtendedLinearITUR_2020"
+            | "kCGColorSpaceITUR_2020_PQ"
+            | "kCGColorSpaceITUR_2020_PQ_EOTF"
+            | "kCGColorSpaceITUR_2020_HLG"
+            | "kCGColorSpaceITUR_2100_PQ"
+            | "kCGColorSpaceITUR_2100_HLG",
+        ) => &["ITU-2020.icc"],
+        Some(
+            "kCGColorSpaceITUR_709"
+            | "kCGColorSpaceITUR_709_PQ"
+            | "kCGColorSpaceITUR_709_HLG"
+            | "kCGColorSpaceCoreMedia709",
+        ) => &["ITU-709.icc"],
+        Some("kCGColorSpaceAdobeRGB1998") => &["AdobeRGB1998.icc"],
+        Some("kCGColorSpaceACESCGLinear") => &["ACESCG Linear.icc"],
+        Some("kCGColorSpaceROMMRGB") => &["ROMM RGB.icc", "Display P3.icc"],
+        Some(
+            "kCGColorSpaceGenericGrayGamma2_2"
+            | "kCGColorSpaceExtendedGray"
+            | "kCGColorSpaceLinearGray"
+            | "kCGColorSpaceExtendedLinearGray",
+        ) => &["Generic Gray Gamma 2.2 Profile.icc"],
+        Some("kCGColorSpaceGenericGray") => &[
+            "Generic Gray Profile.icc",
+            "Generic Gray Gamma 2.2 Profile.icc",
+        ],
+        Some("kCGColorSpaceGenericCMYK") => &["Generic CMYK Profile.icc"],
+        Some("kCGColorSpaceGenericXYZ") => &["Generic XYZ Profile.icc"],
+        Some("kCGColorSpaceGenericLab") => &["Generic Lab Profile.icc"],
+        None => match components {
+            1 => &["Generic Gray Gamma 2.2 Profile.icc"],
+            4 => &["Generic CMYK Profile.icc"],
+            _ => &["sRGB Profile.icc"],
+        },
+        Some(_) => match components {
+            1 => &["Generic Gray Gamma 2.2 Profile.icc"],
+            4 => &["Generic CMYK Profile.icc"],
+            _ => &["sRGB Profile.icc"],
+        },
+    }
+}
+
+/// Basic ICC profile header check (`>= 128` bytes and `"acsp"` signature at
+/// offset 36).
+fn is_valid_icc(bytes: &[u8]) -> bool {
+    bytes.len() >= HEADER_LEN && &bytes[36..40] == b"acsp"
+}
+
+/// Thread-safe in-memory cache of ColorSync `.icc` profiles loaded on demand
+/// from a macOS system root.
+#[derive(Default)]
+struct ProfileCache {
+    entries: RwLock<HashMap<&'static str, Option<Arc<[u8]>>>>,
+}
+
+impl ProfileCache {
+    fn get_or_load(&self, sys_root: &Path, filename: &'static str) -> Option<Arc<[u8]>> {
+        if let Some(hit) = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(filename)
+        {
+            return hit.clone();
+        }
+        let path = sys_root
+            .join("System/Library/ColorSync/Profiles")
+            .join(filename);
+        let loaded = std::fs::read(path)
+            .ok()
+            .filter(|bytes| is_valid_icc(bytes))
+            .map(Arc::<[u8]>::from);
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(filename, loaded.clone());
+        loaded
+    }
+
+    fn profile_for_space(
+        &self,
+        sys_root: Option<&Path>,
+        name: Option<&str>,
+        components: usize,
+    ) -> Vec<u8> {
+        if let Some(root) = sys_root {
+            for &filename in profile_filenames_for_space(name, components) {
+                if let Some(bytes) = self.get_or_load(root, filename) {
+                    return bytes.to_vec();
+                }
+            }
+        }
+        srgb_profile()
+    }
+}
+
+/// Return ICC profile bytes for the named (or device) `CGColorSpace`, serving
+/// cached real macOS ColorSync `.icc` files when `prefix::macos_sys_root()` is
+/// mounted and falling back to [`srgb_profile`] otherwise.
+pub fn profile_for_space(name: Option<&str>, components: usize) -> Vec<u8> {
+    static CACHE: OnceLock<ProfileCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(ProfileCache::default);
+    cache.profile_for_space(prefix::macos_sys_root(), name, components)
+}
+
+/// Testable entry point for [`profile_for_space`] against an explicit macOS
+/// system root.
+#[cfg(test)]
+pub(crate) fn profile_for_space_in(
+    sys_root: Option<&Path>,
+    name: Option<&str>,
+    components: usize,
+) -> Vec<u8> {
+    let cache = ProfileCache::default();
+    cache.profile_for_space(sys_root, name, components)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +329,88 @@ mod tests {
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         assert_eq!(String::from_utf16(&text).unwrap(), DESCRIPTION);
+    }
+
+    fn tagged_icc(marker: &[u8; 4]) -> Vec<u8> {
+        let mut bytes = srgb_profile();
+        // Store a distinct 4-byte marker in the unused device manufacturer field (offset 48..52).
+        bytes[48..52].copy_from_slice(marker);
+        bytes
+    }
+
+    #[test]
+    fn loads_real_macos_colorsync_profiles_caches_them_and_falls_back_when_absent() {
+        let root = std::env::temp_dir().join(format!("rosemary-icc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profiles_dir = root.join("System/Library/ColorSync/Profiles");
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+
+        let cases: &[(&str, &str, usize, [u8; 4])] = &[
+            ("kCGColorSpaceDisplayP3", "Display P3.icc", 3, *b"DP3!"),
+            ("kCGColorSpaceSRGB", "sRGB Profile.icc", 3, *b"SRGB"),
+            ("kCGColorSpaceITUR_2020", "ITU-2020.icc", 3, *b"2020"),
+            ("kCGColorSpaceITUR_709", "ITU-709.icc", 3, *b"0709"),
+            ("kCGColorSpaceAdobeRGB1998", "AdobeRGB1998.icc", 3, *b"ADBE"),
+            ("kCGColorSpaceACESCGLinear", "ACESCG Linear.icc", 3, *b"ACES"),
+            (
+                "kCGColorSpaceGenericGrayGamma2_2",
+                "Generic Gray Gamma 2.2 Profile.icc",
+                1,
+                *b"GR22",
+            ),
+            (
+                "kCGColorSpaceGenericCMYK",
+                "Generic CMYK Profile.icc",
+                4,
+                *b"CMYK",
+            ),
+        ];
+
+        for &(_, filename, _, marker) in cases {
+            std::fs::write(profiles_dir.join(filename), tagged_icc(&marker)).unwrap();
+        }
+
+        let cache = ProfileCache::default();
+        for &(name, _, components, marker) in cases {
+            let loaded = cache.profile_for_space(Some(&root), Some(name), components);
+            assert_eq!(&loaded[36..40], b"acsp");
+            assert_eq!(&loaded[48..52], &marker, "wrong ICC loaded for {name}");
+        }
+
+        // Unnamed DeviceRGB / DeviceGray / DeviceCMYK also resolve to real profiles.
+        assert_eq!(
+            &cache.profile_for_space(Some(&root), None, 3)[48..52],
+            b"SRGB"
+        );
+        assert_eq!(
+            &cache.profile_for_space(Some(&root), None, 1)[48..52],
+            b"GR22"
+        );
+        assert_eq!(
+            &cache.profile_for_space(Some(&root), None, 4)[48..52],
+            b"CMYK"
+        );
+
+        // Verify in-memory caching: removing Display P3.icc on disk still serves cached bytes.
+        std::fs::remove_file(profiles_dir.join("Display P3.icc")).unwrap();
+        assert_eq!(
+            &cache.profile_for_space(Some(&root), Some("kCGColorSpaceDisplayP3"), 3)[48..52],
+            b"DP3!"
+        );
+
+        // Corrupt / truncated ICC file falls back cleanly to synthetic sRGB profile.
+        std::fs::write(profiles_dir.join("Display P3.icc"), b"corrupt").unwrap();
+        assert_eq!(
+            profile_for_space_in(Some(&root), Some("kCGColorSpaceDisplayP3"), 3),
+            srgb_profile()
+        );
+
+        // Absent macOS sys root preserves existing synthetic sRGB fallback.
+        assert_eq!(
+            profile_for_space_in(None, Some("kCGColorSpaceDisplayP3"), 3),
+            srgb_profile()
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
