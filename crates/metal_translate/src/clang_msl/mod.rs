@@ -20,10 +20,11 @@ use crate::{Diagnostic, Phase, TranslateError};
 const SHIM_METAL_STDLIB: &str = include_str!("shim/metal_stdlib");
 const SHIM_METAL_ATOMIC: &str = include_str!("shim/metal_atomic");
 const SHIM_METAL_PACK: &str = include_str!("shim/metal_pack");
+const SHIM_METAL_RAYTRACING: &str = include_str!("shim/metal_raytracing");
 const SHIM_SIMD_H: &str = include_str!("shim/simd/simd.h");
 
 /// Bump whenever preprocessing or Clang invocation flags change.
-const FRONTEND_VERSION: &str = "rosemary-clang-msl-v1";
+const FRONTEND_VERSION: &str = "rosemary-clang-msl-v2";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -35,6 +36,7 @@ fn shim_digest() -> &'static str {
         h.update_field(SHIM_METAL_STDLIB.as_bytes());
         h.update_field(SHIM_METAL_ATOMIC.as_bytes());
         h.update_field(SHIM_METAL_PACK.as_bytes());
+        h.update_field(SHIM_METAL_RAYTRACING.as_bytes());
         h.update_field(SHIM_SIMD_H.as_bytes());
         sha256::hex(&h.finish())
     })
@@ -64,6 +66,7 @@ pub fn ensure_shim_dir() -> Result<PathBuf, TranslateError> {
         ("metal_stdlib", SHIM_METAL_STDLIB),
         ("metal_atomic", SHIM_METAL_ATOMIC),
         ("metal_pack", SHIM_METAL_PACK),
+        ("metal_raytracing", SHIM_METAL_RAYTRACING),
         ("simd/simd.h", SHIM_SIMD_H),
     ];
     for (rel, contents) in files {

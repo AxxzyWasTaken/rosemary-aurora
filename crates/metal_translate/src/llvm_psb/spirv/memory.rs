@@ -162,14 +162,28 @@ impl<'a> PsbEmitter<'a> {
         indices: &[Operand],
         res_prov: Provenance,
     ) -> Result<u32, TranslateError> {
-        let is_64 = res_prov == Provenance::Psb;
+        let ptr_addrspace = ptr
+            .ty(fn_ctx.func)
+            .map(|t| match self.module.ty(t) {
+                LlvmType::Pointer { addrspace } => *addrspace,
+                _ => 0,
+            })
+            .unwrap_or(0);
+        let eff_res_prov = if res_prov != Provenance::Unknown {
+            res_prov
+        } else if ptr_addrspace == 3 {
+            Provenance::Workgroup
+        } else {
+            Provenance::Psb
+        };
+        let is_64 = eff_res_prov == Provenance::Psb;
         let ptr_ty_spv = if is_64 {
             SpvType::u64()
         } else {
             SpvType::u32()
         };
         let ptr_ty_id = self.spv_type_id(&ptr_ty_spv);
-        let mut cur_ptr = self.emit_operand(fn_ctx, ptr, res_prov)?;
+        let mut cur_ptr = self.emit_operand(fn_ctx, ptr, eff_res_prov)?;
         if let Operand::Value(pv) = ptr {
             let src_prov = fn_ctx
                 .prov
@@ -177,7 +191,14 @@ impl<'a> PsbEmitter<'a> {
                 .get(pv)
                 .copied()
                 .unwrap_or(Provenance::Unknown);
-            let src_is_64 = src_prov == Provenance::Psb;
+            let eff_src_prov = if src_prov != Provenance::Unknown {
+                src_prov
+            } else if ptr_addrspace == 3 {
+                Provenance::Workgroup
+            } else {
+                Provenance::Psb
+            };
+            let src_is_64 = eff_src_prov == Provenance::Psb;
             if src_is_64 != is_64 {
                 cur_ptr = self
                     .builder

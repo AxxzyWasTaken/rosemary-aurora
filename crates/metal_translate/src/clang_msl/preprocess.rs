@@ -21,12 +21,29 @@ const VECTOR_TYPES: &[&str] = &[
     "uchar3", "uchar4", "ushort2", "ushort3", "ushort4", "half2", "half3", "half4",
 ];
 
+/// Deterministic non-zero 32-bit FNV-1a ID for a Metal `[[intersection(...)]]`
+/// function name. Guaranteed `>= 0x100` so it never collides with `0` (empty
+/// slot) or 1-based declaration indices `1..=255`.
+pub fn intersection_fn_id(name: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in name.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if hash < 0x100 {
+        hash | 0x100
+    } else {
+        hash
+    }
+}
+
 /// Rewrite MSL-only syntax into standard C++17 accepted by Clang with the
 /// embedded `<metal_stdlib>` shim headers.
 pub fn preprocess_msl(source: &str) -> String {
     let deduped = dedup_address_space_overloads(source);
     let with_externs = add_extern_to_global_decls(&deduped);
-    let with_attrs = rewrite_msl_attributes(&with_externs);
+    let with_rt = lower_metalrt_intersections(&with_externs);
+    let with_attrs = rewrite_msl_attributes(&with_rt);
     rewrite_vector_constructors(&with_attrs)
 }
 
@@ -474,6 +491,741 @@ fn rewrite_single_attribute(inner: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntersectionKind {
+    Triangle,
+    BoundingBox,
+    Curve,
+}
+
+#[derive(Clone, Debug)]
+struct IntersectionHandler {
+    kind: IntersectionKind,
+    name: String,
+    decl_index: u32,
+    hash_id: u32,
+    payload_type: Option<String>,
+    call_args: String,
+    pp_guard: Option<String>,
+}
+
+/// Active `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else` condition stack frame.
+#[derive(Clone, Debug)]
+struct PpFrame {
+    /// Condition expressions for previous branches of this `#if` chain.
+    prev_conds: Vec<String>,
+    /// Condition expression for the currently active branch.
+    active_cond: String,
+}
+
+fn push_pp_directive(stack: &mut Vec<PpFrame>, line: &str) {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix('#') else {
+        return;
+    };
+    let rest = rest.trim_start();
+    // Strip trailing line comment from preprocessor expression.
+    let rest = rest.split("//").next().unwrap_or(rest).trim();
+    if let Some(sym) = rest.strip_prefix("ifdef").and_then(|s| s.strip_prefix(|c: char| c.is_ascii_whitespace())) {
+        let sym = sym.trim();
+        stack.push(PpFrame {
+            prev_conds: Vec::new(),
+            active_cond: format!("defined({sym})"),
+        });
+    } else if let Some(sym) = rest.strip_prefix("ifndef").and_then(|s| s.strip_prefix(|c: char| c.is_ascii_whitespace())) {
+        let sym = sym.trim();
+        stack.push(PpFrame {
+            prev_conds: Vec::new(),
+            active_cond: format!("!defined({sym})"),
+        });
+    } else if let Some(expr) = rest.strip_prefix("if").and_then(|s| s.strip_prefix(|c: char| c.is_ascii_whitespace() || c == '(')) {
+        let expr = if rest.as_bytes().get(2) == Some(&b'(') {
+            format!("({expr}")
+        } else {
+            expr.trim().to_string()
+        };
+        stack.push(PpFrame {
+            prev_conds: Vec::new(),
+            active_cond: format!("({expr})"),
+        });
+    } else if let Some(expr) = rest.strip_prefix("elif").and_then(|s| s.strip_prefix(|c: char| c.is_ascii_whitespace() || c == '(')) {
+        let expr = if rest.as_bytes().get(4) == Some(&b'(') {
+            format!("({expr}")
+        } else {
+            expr.trim().to_string()
+        };
+        if let Some(top) = stack.last_mut() {
+            top.prev_conds.push(top.active_cond.clone());
+            let mut negated = String::new();
+            for prev in &top.prev_conds {
+                if !negated.is_empty() {
+                    negated.push_str(" && ");
+                }
+                negated.push_str("!(");
+                negated.push_str(prev);
+                negated.push(')');
+            }
+            top.active_cond = format!("({negated}) && ({expr})");
+        }
+    } else if rest.starts_with("else") {
+        if let Some(top) = stack.last_mut() {
+            top.prev_conds.push(top.active_cond.clone());
+            let mut negated = String::new();
+            for prev in &top.prev_conds {
+                if !negated.is_empty() {
+                    negated.push_str(" && ");
+                }
+                negated.push_str("!(");
+                negated.push_str(prev);
+                negated.push(')');
+            }
+            top.active_cond = format!("({negated})");
+        }
+    } else if rest.starts_with("endif") {
+        stack.pop();
+    }
+}
+
+fn current_pp_guard(stack: &[PpFrame]) -> Option<String> {
+    if stack.is_empty() {
+        return None;
+    }
+    let mut guard = String::new();
+    for frame in stack {
+        if !guard.is_empty() {
+            guard.push_str(" && ");
+        }
+        guard.push('(');
+        guard.push_str(&frame.active_cond);
+        guard.push(')');
+    }
+    Some(guard)
+}
+
+fn preserve_newlines(text: &str) -> String {
+    let nl_count = text.bytes().filter(|&b| b == b'\n').count();
+    "\n".repeat(nl_count)
+}
+
+/// Lower MetalRT `[[intersection(...)]]` functions, struct result attributes
+/// (`[[accept_intersection]]`, `[[continue_search]]`, `[[distance]]`), and
+/// append EOF C++17 dispatch templates for `intersector::intersect(...)`.
+fn lower_metalrt_intersections(source: &str) -> String {
+    let mentions_rt = source.contains("raytracing")
+        || source.contains("metal_raytracing")
+        || source.contains("[[intersection(")
+        || source.contains("[[ intersection(")
+        || source.contains("[[accept_intersection]]")
+        || source.contains("[[continue_search]]");
+    if !mentions_rt {
+        return source.to_string();
+    }
+
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 1024);
+    let mut handlers: Vec<IntersectionHandler> = Vec::new();
+    let mut pp_stack: Vec<PpFrame> = Vec::new();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+
+    while i < bytes.len() {
+        // Track file-level preprocessor directives for handler guards.
+        if at_line_start {
+            let mut ws = i;
+            while ws < bytes.len() && (bytes[ws] == b' ' || bytes[ws] == b'\t') {
+                ws += 1;
+            }
+            if ws < bytes.len() && bytes[ws] == b'#' {
+                let mut end = ws;
+                while end < bytes.len() {
+                    if bytes[end] == b'\n' {
+                        break;
+                    }
+                    // Handle line continuations (`\\\n`) inside `#if`.
+                    if bytes[end] == b'\\' && end + 1 < bytes.len() && bytes[end + 1] == b'\n' {
+                        end += 2;
+                        continue;
+                    }
+                    end += 1;
+                }
+                let directive_line = source[ws..end].replace("\\\n", " ");
+                push_pp_directive(&mut pp_stack, &directive_line);
+                out.push_str(&source[i..end]);
+                i = end;
+                at_line_start = false;
+                continue;
+            }
+        }
+
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            at_line_start = false;
+            continue;
+        }
+        // Block comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&source[start..i]);
+            at_line_start = false;
+            continue;
+        }
+        // String or char literal
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            at_line_start = false;
+            continue;
+        }
+
+        // Metal `[[ ... ]]` attributes
+        if i + 1 < bytes.len()
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(close_rel) = source[i + 2..].find("]]")
+        {
+            let attr_end = i + 2 + close_rel + 2;
+            let raw_attr = &source[i..attr_end];
+            let inner = source[i + 2..i + 2 + close_rel].trim();
+
+            // 1. Struct field result attributes:
+            //    `bool accept [[accept_intersection]];` -> `bool accept = false;`
+            //    `bool continue_search [[continue_search]];` -> `bool continue_search = true;`
+            //    `float distance [[distance]];` -> `float distance ;`
+            if inner == "accept_intersection" || inner == "continue_search" || inner == "distance" {
+                let after = source[attr_end..].trim_start();
+                let is_struct_member = after.starts_with(';');
+                let line_before = out.rsplit('\n').next().unwrap_or("");
+                let already_init = line_before.contains('=');
+                if is_struct_member && !already_init && inner == "accept_intersection" {
+                    out.push_str("= false");
+                } else if is_struct_member && !already_init && inner == "continue_search" {
+                    out.push_str("= true");
+                }
+                out.push_str(&preserve_newlines(raw_attr));
+                i = attr_end;
+                at_line_start = false;
+                continue;
+            }
+
+            // 2. `[[intersection(triangle|bounding_box|curve, ...)]]` function header
+            if let Some(arg) = strip_attr_call(inner, "intersection") {
+                let kind_tok = arg
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("triangle");
+                let kind = match kind_tok {
+                    "bounding_box" => IntersectionKind::BoundingBox,
+                    "curve" => IntersectionKind::Curve,
+                    _ => IntersectionKind::Triangle,
+                };
+                if let Some((fn_name, open_paren, close_paren)) =
+                    find_intersection_fn_signature(source, attr_end)
+                {
+                    let (cleaned_params, call_args, payload_type) =
+                        lower_intersection_params(&source[open_paren + 1..close_paren]);
+                    let decl_index = (handlers.len() as u32) + 1;
+                    let hash_id = intersection_fn_id(&fn_name);
+                    handlers.push(IntersectionHandler {
+                        kind,
+                        name: fn_name,
+                        decl_index,
+                        hash_id,
+                        payload_type,
+                        call_args,
+                        pp_guard: current_pp_guard(&pp_stack),
+                    });
+
+                    // Replace `[[intersection(...)]]` with `static inline ` preserving line count.
+                    out.push_str(&preserve_newlines(raw_attr));
+                    out.push_str("static inline ");
+                    // Copy return type, function name, and `(`.
+                    out.push_str(&source[attr_end..=open_paren]);
+                    // Emit cleaned parameter list + `)`.
+                    out.push_str(&cleaned_params);
+                    out.push(')');
+                    i = close_paren + 1;
+                    at_line_start = false;
+                    continue;
+                }
+            }
+        }
+
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        at_line_start = ch == '\n';
+        i += ch.len_utf8();
+    }
+
+    // Append primary template definitions for `__rosemary_rt::dispatch_triangle`
+    // and `__rosemary_rt::dispatch_aabb` at EOF (preserves 1-to-1 line numbers
+    // for the entire original source).
+    append_metalrt_dispatch_eof(&mut out, &handlers);
+    out
+}
+
+/// Starting immediately after `[[intersection(...)]]`, locate the function name
+/// and the `(open_paren, close_paren)` byte indices of its parameter list.
+fn find_intersection_fn_signature(source: &str, start: usize) -> Option<(String, usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut last_ident: Option<String> = None;
+    let mut angle_depth = 0usize;
+
+    while i < bytes.len() {
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Preprocessor line
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'<' => {
+                angle_depth += 1;
+                i += 1;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'(' if angle_depth == 0 => {
+                let (close_paren, _) = find_matching_paren(bytes, i)?;
+                let name = last_ident?;
+                return Some((name, i, close_paren));
+            }
+            b'{' | b';' => return None,
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let s = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if angle_depth == 0 {
+                    last_ident = Some(source[s..i].to_string());
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Rewrite an `[[intersection(...)]]` parameter list into:
+/// - `cleaned_params`: valid C++17 parameter list with Metal attributes stripped (preserving newlines)
+/// - `call_args`: lowered argument expressions for EOF dispatch (preserving `#if`/`#endif` & commas)
+/// - `payload_type`: raw parameter type of the `[[payload]]` parameter, if any
+fn lower_intersection_params(params: &str) -> (String, String, Option<String>) {
+    let bytes = params.as_bytes();
+    let mut cleaned = String::with_capacity(params.len());
+    let mut call_args = String::with_capacity(params.len());
+    let mut payload_type: Option<String> = None;
+
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut at_line_start = true;
+
+    let flush_param = |raw_seg: &str,
+                       cleaned: &mut String,
+                       call_args: &mut String,
+                       payload_type: &mut Option<String>| {
+        if raw_seg.trim().is_empty() {
+            cleaned.push_str(raw_seg);
+            return;
+        }
+        let (clean_seg, lowered_expr, maybe_payload) = lower_single_intersection_param(raw_seg);
+        cleaned.push_str(&clean_seg);
+        if let Some(pt) = maybe_payload {
+            *payload_type = Some(pt);
+        }
+        call_args.push_str(&lowered_expr);
+    };
+
+    while i < bytes.len() {
+        // Preprocessor directive line inside parameter list (e.g. `#if defined(__METALRT_MOTION__)`).
+        if at_line_start && paren_depth == 0 && bracket_depth == 0 {
+            let mut ws = i;
+            while ws < bytes.len() && (bytes[ws] == b' ' || bytes[ws] == b'\t') {
+                ws += 1;
+            }
+            if ws < bytes.len() && bytes[ws] == b'#' {
+                flush_param(&params[seg_start..i], &mut cleaned, &mut call_args, &mut payload_type);
+                let mut end = ws;
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'\n' {
+                    end += 1;
+                }
+                let dir_line = &params[i..end];
+                cleaned.push_str(dir_line);
+                if !call_args.is_empty() && !call_args.ends_with('\n') {
+                    call_args.push('\n');
+                }
+                call_args.push_str(dir_line);
+                i = end;
+                seg_start = i;
+                at_line_start = true;
+                continue;
+            }
+        }
+
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            at_line_start = false;
+            continue;
+        }
+        // Block comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            at_line_start = false;
+            continue;
+        }
+
+        match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                at_line_start = false;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                at_line_start = false;
+                i += 1;
+            }
+            b'<' => {
+                angle_depth += 1;
+                at_line_start = false;
+                i += 1;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                at_line_start = false;
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                at_line_start = false;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                at_line_start = false;
+                i += 1;
+            }
+            b',' if paren_depth == 0 && angle_depth == 0 && bracket_depth == 0 => {
+                flush_param(&params[seg_start..i], &mut cleaned, &mut call_args, &mut payload_type);
+                cleaned.push(',');
+                call_args.push_str(", ");
+                i += 1;
+                seg_start = i;
+                at_line_start = false;
+            }
+            b'\n' => {
+                at_line_start = true;
+                i += 1;
+            }
+            _ => {
+                at_line_start = false;
+                i += 1;
+            }
+        }
+    }
+
+    flush_param(&params[seg_start..], &mut cleaned, &mut call_args, &mut payload_type);
+    (cleaned, call_args, payload_type)
+}
+
+fn lower_single_intersection_param(seg: &str) -> (String, String, Option<String>) {
+    // Strip any `[[ ... ]]` attributes from `seg`, capturing the Metal attribute name.
+    let mut clean = String::with_capacity(seg.len());
+    let mut found_attr: Option<String> = None;
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len()
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(close_rel) = seg[i + 2..].find("]]")
+        {
+            let attr_end = i + 2 + close_rel + 2;
+            let inner = seg[i + 2..i + 2 + close_rel].trim();
+            found_attr = Some(inner.to_string());
+            clean.push_str(&preserve_newlines(&seg[i..attr_end]));
+            i = attr_end;
+            continue;
+        }
+        let ch = seg[i..].chars().next().unwrap();
+        clean.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let param_type = strip_param_name(&clean);
+    let mut payload_type = None;
+
+    let expr = match found_attr.as_deref() {
+        Some("payload") => {
+            payload_type = Some(param_type.clone());
+            "payload".to_string()
+        }
+        Some(a) if strip_attr_call(a, "buffer").is_some() => {
+            let slot = strip_attr_call(a, "buffer").unwrap();
+            format!("__rosemary_rt::buf_arg<{param_type}>::from_bda(ift->buffers[{slot}])")
+        }
+        Some("instance_id") => "__rosemary_rq_inst_id(rq, 0u)".to_string(),
+        Some("user_instance_id") => "__rosemary_rt::user_instance_id(rq, 0u)".to_string(),
+        Some("primitive_id") => "__rosemary_rq_prim_id(rq, 0u)".to_string(),
+        Some("geometry_id") => "__rosemary_rq_geom_id(rq, 0u)".to_string(),
+        Some("barycentric_coord") => "__rosemary_rq_bary(rq, 0u)".to_string(),
+        Some("front_facing") => "__rosemary_rq_front_facing(rq, 0u)".to_string(),
+        Some("distance") => "__rosemary_rq_t(rq, 0u)".to_string(),
+        Some("origin" | "ray_origin") => "origin".to_string(),
+        Some("direction" | "ray_direction") => "direction".to_string(),
+        Some("min_distance") => "tmin".to_string(),
+        Some("max_distance") => "__rosemary_rq_t(rq, 1u)".to_string(),
+        Some("curve_parameter") => "0.0f".to_string(),
+        Some("time") => "time".to_string(),
+        Some("object_to_world_transform") => "__rosemary_rt::load_obj_to_world(rq, 0u)".to_string(),
+        Some("world_to_object_transform") => "__rosemary_rt::load_world_to_obj(rq, 0u)".to_string(),
+        _ => format!("({param_type}){{}}"),
+    };
+
+    (clean, expr, payload_type)
+}
+
+/// Remove the trailing parameter identifier from a C++ parameter declaration
+/// (e.g. `constant KernelParamsMetal &launch_params_metal` -> `constant KernelParamsMetal &`).
+fn strip_param_name(decl: &str) -> String {
+    // Strip comments first.
+    let mut no_comments = String::with_capacity(decl.len());
+    let bytes = decl.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = decl[i..].chars().next().unwrap();
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let trimmed = no_comments.trim();
+    // Strip any default initializer `= ...`.
+    let trimmed = trimmed.split('=').next().unwrap_or(trimmed).trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Find trailing identifier.
+    let tb = trimmed.as_bytes();
+    let end = tb.len();
+    if !(tb[end - 1].is_ascii_alphanumeric() || tb[end - 1] == b'_') {
+        return trimmed.to_string();
+    }
+    let mut start = end;
+    while start > 0 && (tb[start - 1].is_ascii_alphanumeric() || tb[start - 1] == b'_') {
+        start -= 1;
+    }
+    let ident = &trimmed[start..end];
+    let prefix = trimmed[..start].trim_end();
+    if prefix.is_empty() {
+        return trimmed.to_string();
+    }
+
+    const TYPE_KEYWORDS: &[&str] = &[
+        "void", "bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong",
+        "half", "float", "double", "signed", "unsigned", "const", "volatile", "constant",
+        "device", "thread", "ray_data", "float2", "float3", "float4", "int2", "int3", "int4",
+        "uint2", "uint3", "uint4", "float4x3", "float3x3",
+    ];
+    if TYPE_KEYWORDS.contains(&ident) || prefix.ends_with("::") {
+        return trimmed.to_string();
+    }
+    prefix.to_string()
+}
+
+fn append_metalrt_dispatch_eof(out: &mut String, handlers: &[IntersectionHandler]) {
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("namespace __rosemary_rt {\n");
+
+    // --- Triangle candidate dispatcher ---
+    out.push_str(
+        "template<typename PayloadT>\n\
+         inline candidate_outcome dispatch_triangle(uint32_t rq, uint64_t ift_bda,\n\
+                                                    float3 origin, float3 direction,\n\
+                                                    float tmin, float tmax, float time,\n\
+                                                    PayloadT &payload) {\n\
+           (void)rq; (void)ift_bda; (void)origin; (void)direction;\n\
+           (void)tmin; (void)tmax; (void)time; (void)payload;\n\
+           candidate_outcome out{true, true, 0.0f};\n\
+           if (ift_bda == 0ull) { return out; }\n\
+           const ift_data *ift = (const ift_data *)ift_bda;\n\
+           uint32_t inst_off = instance_ift_offset(rq, 0u);\n\
+           uint32_t geom_id = __rosemary_rq_geom_id(rq, 0u);\n\
+           uint32_t fn_id = ift->fn_ids[(inst_off + geom_id) & 15u];\n\
+           if (fn_id == 0u && geom_id != 0u) { fn_id = ift->fn_ids[inst_off & 15u]; }\n\
+           if (fn_id == 0u) { return out; }\n",
+    );
+
+    let tri_handlers: Vec<&IntersectionHandler> = handlers
+        .iter()
+        .filter(|h| h.kind == IntersectionKind::Triangle)
+        .collect();
+
+    // Pass 1: exact fn_id match (FNV-1a hash ID or 1-based declaration index)
+    for h in &tri_handlers {
+        emit_handler_branch(out, h, "to_tri_outcome", Some("fn_id"));
+    }
+    // Pass 2: fallback for single-handler / custom non-zero fn_id
+    for h in &tri_handlers {
+        emit_handler_branch(out, h, "to_tri_outcome", None);
+    }
+    out.push_str("  return out;\n}\n");
+
+    // --- Bounding-box (procedural AABB) candidate dispatcher ---
+    out.push_str(
+        "template<typename PayloadT>\n\
+         inline candidate_outcome dispatch_aabb(uint32_t rq, uint64_t ift_bda,\n\
+                                                float3 origin, float3 direction,\n\
+                                                float tmin, float tmax, float time,\n\
+                                                PayloadT &payload) {\n\
+           (void)rq; (void)ift_bda; (void)origin; (void)direction;\n\
+           (void)tmin; (void)tmax; (void)time; (void)payload;\n\
+           candidate_outcome out{false, true, tmax};\n\
+           if (ift_bda == 0ull) { return out; }\n\
+           const ift_data *ift = (const ift_data *)ift_bda;\n\
+           uint32_t inst_off = instance_ift_offset(rq, 0u);\n\
+           uint32_t geom_id = __rosemary_rq_geom_id(rq, 0u);\n\
+           uint32_t fn_id = ift->fn_ids[(inst_off + geom_id) & 15u];\n\
+           uint32_t fn_id_alt = ift->fn_ids[(inst_off + 2u) & 15u];\n",
+    );
+
+    let aabb_handlers: Vec<&IntersectionHandler> = handlers
+        .iter()
+        .filter(|h| h.kind == IntersectionKind::BoundingBox)
+        .collect();
+
+    // Pass 1a: exact fn_id match on primary slot
+    for h in &aabb_handlers {
+        emit_handler_branch(out, h, "to_aabb_outcome", Some("fn_id"));
+    }
+    // Pass 1b: exact fn_id match on slot + 2 (Cycles pointcloud convention)
+    for h in &aabb_handlers {
+        emit_handler_branch(out, h, "to_aabb_outcome", Some("fn_id_alt"));
+    }
+    // Pass 2: fallback when slot+2 is non-zero or primary slot uses a small 1-based ID
+    if !aabb_handlers.is_empty() {
+        out.push_str("  if (fn_id_alt != 0u || (fn_id != 0u && fn_id < 0x100u)) {\n");
+        for h in &aabb_handlers {
+            emit_handler_branch(out, h, "to_aabb_outcome", None);
+        }
+        out.push_str("  }\n");
+    }
+    out.push_str("  return out;\n}\n");
+    out.push_str("} // namespace __rosemary_rt\n");
+}
+
+fn emit_handler_branch(
+    out: &mut String,
+    h: &IntersectionHandler,
+    outcome_fn: &str,
+    id_var: Option<&str>,
+) {
+    if let Some(ref guard) = h.pp_guard {
+        out.push_str("#if ");
+        out.push_str(guard);
+        out.push('\n');
+    }
+    if let Some(ref pty) = h.payload_type {
+        out.push_str(&format!(
+            "  if constexpr (metal::is_same<decay_t<PayloadT>, decay_t<{pty}>>::value) {{\n"
+        ));
+    }
+    if let Some(var) = id_var {
+        out.push_str(&format!(
+            "    if ({var} == {:#x}u || {var} == {}u) {{\n",
+            h.hash_id, h.decl_index
+        ));
+    }
+    out.push_str(&format!(
+        "      return __rosemary_rt::{outcome_fn}({}(\n{}\n      ));\n",
+        h.name, h.call_args
+    ));
+    if id_var.is_some() {
+        out.push_str("    }\n");
+    }
+    if h.payload_type.is_some() {
+        out.push_str("  }\n");
+    }
+    if h.pp_guard.is_some() {
+        out.push_str("#endif\n");
+    }
+}
+
 fn strip_attr_call<'a>(inner: &'a str, name: &str) -> Option<&'a str> {
     let rest = inner.strip_prefix(name)?.trim_start();
     let rest = rest.strip_prefix('(')?;
@@ -676,5 +1428,47 @@ inline float foo(thread float *p) { return *p; }
         let out = preprocess_msl(src);
         assert!(out.contains("inline float foo(device float *p)"));
         assert!(out.contains("// [msl-dedup] inline float foo(thread float *p)"));
+    }
+
+    #[test]
+    fn lowers_metalrt_intersection_functions_and_emits_dispatch() {
+        let src = r#"
+struct HitResult {
+  bool accept [[accept_intersection]];
+  bool cont [[continue_search]];
+  float dist [[distance]];
+};
+
+[[intersection(triangle, triangle_data, instancing)]]
+bool tri_filter(uint uid [[user_instance_id]],
+                uint prim [[primitive_id]],
+                device const float *data [[buffer(0)]],
+                ray_data float &payload [[payload]]) {
+  payload = data[uid + prim];
+  return true;
+}
+
+[[intersection(bounding_box, triangle_data, instancing)]]
+HitResult aabb_hit(float3 org [[origin]],
+                   float3 dir [[direction]],
+                   float tmin [[min_distance]],
+                   float tmax [[max_distance]]) {
+  HitResult r;
+  r.accept = true;
+  r.dist = tmin + 0.5f * (tmax - tmin);
+  return r;
+}
+"#;
+        let out = preprocess_msl(src);
+        assert!(out.contains("bool accept = false;"));
+        assert!(out.contains("bool cont = true;"));
+        assert!(out.contains("float dist ;") || out.contains("float dist;"));
+        assert!(out.contains("static inline \nbool tri_filter("));
+        assert!(out.contains("static inline \nHitResult aabb_hit("));
+        assert!(out.contains("dispatch_triangle("));
+        assert!(out.contains("dispatch_aabb("));
+        assert!(out.contains(&format!("fn_id == {:#x}u", intersection_fn_id("tri_filter"))));
+        assert!(out.contains(&format!("fn_id == {:#x}u", intersection_fn_id("aabb_hit"))));
+        assert!(out.contains("__rosemary_rq_t(rq, 1u)"));
     }
 }

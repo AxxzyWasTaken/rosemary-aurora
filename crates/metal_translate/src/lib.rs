@@ -32,6 +32,7 @@ pub use cache::{
     translate_msl_cached_with, translate_msl_cached_with_macros, translate_msl_specialized_cached,
     translate_specialized_cached,
 };
+pub use clang_msl::preprocess::intersection_fn_id;
 pub use llvm_psb::{
     PsbCompiledLibrary, PsbKernelArtifact, compile_msl_psb_library, translate_llvm_psb_kernel,
 };

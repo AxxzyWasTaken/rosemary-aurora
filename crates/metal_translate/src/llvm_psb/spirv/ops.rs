@@ -1241,6 +1241,11 @@ impl<'a> PsbEmitter<'a> {
             return self.emit_metal_atomic(fn_ctx, &name, ret_ty, args);
         }
 
+        // Rosemary MetalRT -> Vulkan VK_KHR_ray_query intrinsics.
+        if name.starts_with("__rosemary_rq_") {
+            return self.emit_ray_query_intrinsic(fn_ctx, &name, ret_ty, args);
+        }
+
         // Metal stdlib math/vector functions (`_ZN5metal...` and `_ZN5metal4fast...`).
         if name.starts_with("_ZN5metal") {
             return self.emit_metal_stdlib_call(fn_ctx, &name, ret_ty, args);
@@ -2509,6 +2514,267 @@ impl<'a> PsbEmitter<'a> {
         self.builder
             .select(u32_ty, None, is_zero, c32, lsb)
             .map_err(|e| emit_err(format!("ctz select: {e}")))
+    }
+
+    /// Lower Rosemary MetalRT `__rosemary_rq_*` C-linkage intrinsics into
+    /// Vulkan 1.3 `SPV_KHR_ray_query` instructions (`OpRayQuery*KHR` +
+    /// `OpConvertUToAccelerationStructureKHR`).
+    fn emit_ray_query_intrinsic(
+        &mut self,
+        fn_ctx: &FnEmitCtx<'_>,
+        name: &str,
+        ret_ty: TypeId,
+        args: &[Operand],
+    ) -> Result<Option<u32>, TranslateError> {
+        let slot = args
+            .first()
+            .and_then(Operand::as_const)
+            .and_then(Constant::as_u128)
+            .unwrap_or(0) as u32;
+        let rq_var = fn_ctx
+            .ray_query_vars
+            .get(&slot)
+            .or_else(|| fn_ctx.ray_query_vars.get(&0))
+            .copied()
+            .ok_or_else(|| {
+                emit_err(format!(
+                    "missing OpTypeRayQueryKHR slot {slot} for `{name}`"
+                ))
+            })?;
+
+        let u32_ty = self.spv_type_id(&SpvType::u32());
+        let f32_ty = self.spv_type_id(&SpvType::f32());
+        let bool_ty = self.spv_type_id(&SpvType::Bool);
+        let v2f32_ty = self.spv_type_id(&SpvType::Vector(Box::new(SpvType::f32()), 2));
+        let v3f32_ty = self.spv_type_id(&SpvType::Vector(Box::new(SpvType::f32()), 3));
+
+        let coerce_bool_ret = |this: &mut Self, b_id: u32| -> Result<u32, TranslateError> {
+            match this.module.ty(ret_ty) {
+                LlvmType::Integer(1) => Ok(b_id),
+                LlvmType::Integer(bits) => {
+                    let dst_ty = this.spv_type_id(&SpvType::Int(*bits));
+                    let c1 = this.const_int(*bits, 1);
+                    let c0 = this.const_int(*bits, 0);
+                    this.builder
+                        .select(dst_ty, None, b_id, c1, c0)
+                        .map_err(|e| emit_err(format!("{name} bool select: {e}")))
+                }
+                _ => Ok(b_id),
+            }
+        };
+
+        match name {
+            "__rosemary_rq_init" => {
+                if args.len() < 8 {
+                    return Err(emit_err(format!(
+                        "__rosemary_rq_init expects 8 arguments, got {}",
+                        args.len()
+                    )));
+                }
+                let as_ty = self
+                    .as_ty
+                    .ok_or_else(|| emit_err("__rosemary_rq_init without OpTypeAccelerationStructureKHR"))?;
+                let as_bda = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let as_val = self
+                    .builder
+                    .convert_u_to_acceleration_structure_khr(as_ty, None, as_bda)
+                    .map_err(|e| emit_err(format!("OpConvertUToAccelerationStructureKHR: {e}")))?;
+                let flags = self.emit_operand(fn_ctx, &args[2], Provenance::Unknown)?;
+                let mask = self.emit_operand(fn_ctx, &args[3], Provenance::Unknown)?;
+                let origin = self.emit_operand(fn_ctx, &args[4], Provenance::Unknown)?;
+                let tmin = self.emit_operand(fn_ctx, &args[5], Provenance::Unknown)?;
+                let dir = self.emit_operand(fn_ctx, &args[6], Provenance::Unknown)?;
+                let tmax = self.emit_operand(fn_ctx, &args[7], Provenance::Unknown)?;
+                self.builder
+                    .ray_query_initialize_khr(rq_var, as_val, flags, mask, origin, tmin, dir, tmax)
+                    .map_err(|e| emit_err(format!("OpRayQueryInitializeKHR: {e}")))?;
+                Ok(None)
+            }
+            "__rosemary_rq_proceed" => {
+                let res = self
+                    .builder
+                    .ray_query_proceed_khr(bool_ty, None, rq_var)
+                    .map_err(|e| emit_err(format!("OpRayQueryProceedKHR: {e}")))?;
+                Ok(Some(coerce_bool_ret(self, res)?))
+            }
+            "__rosemary_rq_confirm" => {
+                self.builder
+                    .ray_query_confirm_intersection_khr(rq_var)
+                    .map_err(|e| emit_err(format!("OpRayQueryConfirmIntersectionKHR: {e}")))?;
+                Ok(None)
+            }
+            "__rosemary_rq_generate" => {
+                let t_hit = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                self.builder
+                    .ray_query_generate_intersection_khr(rq_var, t_hit)
+                    .map_err(|e| emit_err(format!("OpRayQueryGenerateIntersectionKHR: {e}")))?;
+                Ok(None)
+            }
+            "__rosemary_rq_terminate" => {
+                self.builder
+                    .ray_query_terminate_khr(rq_var)
+                    .map_err(|e| emit_err(format!("OpRayQueryTerminateKHR: {e}")))?;
+                Ok(None)
+            }
+            "__rosemary_rq_commit_type" => {
+                let c1 = self.const_u32(1);
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_type_khr(u32_ty, None, rq_var, c1)
+                    .map_err(|e| emit_err(format!("OpRayQueryGetIntersectionTypeKHR(committed): {e}")))?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_cand_type" => {
+                let c0 = self.const_u32(0);
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_type_khr(u32_ty, None, rq_var, c0)
+                    .map_err(|e| emit_err(format!("OpRayQueryGetIntersectionTypeKHR(candidate): {e}")))?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_t" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_tkhr(f32_ty, None, rq_var, committed)
+                    .map_err(|e| emit_err(format!("OpRayQueryGetIntersectionTKHR: {e}")))?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_bary" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_barycentrics_khr(v2f32_ty, None, rq_var, committed)
+                    .map_err(|e| emit_err(format!("OpRayQueryGetIntersectionBarycentricsKHR: {e}")))?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_front_facing" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_front_face_khr(bool_ty, None, rq_var, committed)
+                    .map_err(|e| emit_err(format!("OpRayQueryGetIntersectionFrontFaceKHR: {e}")))?;
+                Ok(Some(coerce_bool_ret(self, res)?))
+            }
+            "__rosemary_rq_prim_id" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_primitive_index_khr(u32_ty, None, rq_var, committed)
+                    .map_err(|e| emit_err(format!("OpRayQueryGetIntersectionPrimitiveIndexKHR: {e}")))?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_geom_id" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_geometry_index_khr(u32_ty, None, rq_var, committed)
+                    .map_err(|e| emit_err(format!("OpRayQueryGetIntersectionGeometryIndexKHR: {e}")))?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_inst_id" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_instance_id_khr(u32_ty, None, rq_var, committed)
+                    .map_err(|e| emit_err(format!("OpRayQueryGetIntersectionInstanceIdKHR: {e}")))?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_inst_custom_idx" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_instance_custom_index_khr(
+                        u32_ty, None, rq_var, committed,
+                    )
+                    .map_err(|e| {
+                        emit_err(format!(
+                            "OpRayQueryGetIntersectionInstanceCustomIndexKHR: {e}"
+                        ))
+                    })?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_inst_sbt_offset" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let res = self
+                    .builder
+                    .ray_query_get_intersection_instance_shader_binding_table_record_offset_khr(
+                        u32_ty, None, rq_var, committed,
+                    )
+                    .map_err(|e| {
+                        emit_err(format!(
+                            "OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR: {e}"
+                        ))
+                    })?;
+                Ok(Some(res))
+            }
+            "__rosemary_rq_obj_to_world" | "__rosemary_rq_world_to_obj" => {
+                let committed = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+                let mat_ty = self.mat4x3_type_id();
+                let mat = if name == "__rosemary_rq_obj_to_world" {
+                    self.builder
+                        .ray_query_get_intersection_object_to_world_khr(
+                            mat_ty, None, rq_var, committed,
+                        )
+                        .map_err(|e| {
+                            emit_err(format!("OpRayQueryGetIntersectionObjectToWorldKHR: {e}"))
+                        })?
+                } else {
+                    self.builder
+                        .ray_query_get_intersection_world_to_object_khr(
+                            mat_ty, None, rq_var, committed,
+                        )
+                        .map_err(|e| {
+                            emit_err(format!("OpRayQueryGetIntersectionWorldToObjectKHR: {e}"))
+                        })?
+                };
+                if let Some(c) = args
+                    .get(2)
+                    .and_then(Operand::as_const)
+                    .and_then(Constant::as_u128)
+                {
+                    let col_idx = (c as u32).min(3);
+                    let col = self
+                        .builder
+                        .composite_extract(v3f32_ty, None, mat, [col_idx])
+                        .map_err(|e| emit_err(format!("{name} extract col {col_idx}: {e}")))?;
+                    return Ok(Some(col));
+                }
+                let col_id = self.emit_operand(fn_ctx, &args[2], Provenance::Unknown)?;
+                let c0 = self
+                    .builder
+                    .composite_extract(v3f32_ty, None, mat, [0])
+                    .map_err(|e| emit_err(format!("{name} col0: {e}")))?;
+                let c1 = self
+                    .builder
+                    .composite_extract(v3f32_ty, None, mat, [1])
+                    .map_err(|e| emit_err(format!("{name} col1: {e}")))?;
+                let c2 = self
+                    .builder
+                    .composite_extract(v3f32_ty, None, mat, [2])
+                    .map_err(|e| emit_err(format!("{name} col2: {e}")))?;
+                let c3 = self
+                    .builder
+                    .composite_extract(v3f32_ty, None, mat, [3])
+                    .map_err(|e| emit_err(format!("{name} col3: {e}")))?;
+                let bvec3_ty = SpvType::Vector(Box::new(SpvType::Bool), 3);
+                let mut acc = c0;
+                for (idx, col_val) in [(1u32, c1), (2u32, c2), (3u32, c3)] {
+                    let k = self.const_u32(idx);
+                    let eq = self
+                        .builder
+                        .i_equal(bool_ty, None, col_id, k)
+                        .map_err(|e| emit_err(format!("{name} eq {idx}: {e}")))?;
+                    let eq_v3 = self.splat_scalar(eq, &bvec3_ty)?;
+                    acc = self
+                        .builder
+                        .select(v3f32_ty, None, eq_v3, col_val, acc)
+                        .map_err(|e| emit_err(format!("{name} select {idx}: {e}")))?;
+                }
+                Ok(Some(acc))
+            }
+            _ => Err(emit_err(format!("unknown ray query intrinsic `{name}`"))),
+        }
     }
 }
 
