@@ -285,11 +285,24 @@ struct FuncState {
     conflicts: Vec<ProvenanceConflict>,
 }
 
+/// One concrete local/parameter base root in a merged [`PtrOrigin::Multi`] set.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum PtrRoot {
+    Alloca(ValueId),
+    Param(usize),
+}
+
+/// Maximum number of distinct local/parameter roots tracked in [`PtrOrigin::Multi`]
+/// before widening to [`PtrOrigin::Other`].
+const MAX_MULTI_PTR_ROOTS: usize = 16;
+
 /// Root origin tracking for alloca escape classification and interprocedural
 /// stored-pointer provenance propagation through local structs (e.g.
 /// `MetalKernelContext`, `ShaderData`, `MicrofacetBsdf::fresnel`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PtrOrigin {
+    /// Bottom of origin lattice: operand not yet visited or null/undef.
+    Unknown,
     Alloca {
         root: ValueId,
         /// Constant byte offset from the alloca base, if statically known.
@@ -303,7 +316,29 @@ enum PtrOrigin {
         /// Constant byte offset from the parameter base, if statically known.
         const_offset: Option<i64>,
     },
+    /// Small sorted, deduplicated set of multiple local/parameter roots merged
+    /// at a `select`, `phi`, or spill slot (e.g. `select cond, &sd->closure[i],
+    /// &fallback_closure`), preserving private stored-pointer provenance across
+    /// multi-root merges instead of degrading to `Other` (`Psb`).
+    Multi(Vec<PtrRoot>),
+    /// Top of origin lattice: device/global pointer or merged incompatible roots.
     Other,
+}
+
+impl PtrOrigin {
+    fn for_each_alloca(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::Alloca { root, .. } => f(*root),
+            Self::Multi(roots) => {
+                for r in roots {
+                    if let PtrRoot::Alloca(a) = *r {
+                        f(a);
+                    }
+                }
+            }
+            Self::Unknown | Self::Param { .. } | Self::Other => {}
+        }
+    }
 }
 
 fn analyze_function_ctx(
@@ -321,6 +356,11 @@ fn analyze_function_ctx(
     // `(alloca_root, Some(offset))` for constant-offset stores,
     // `(alloca_root, None)` for wildcard / dynamic-offset stores.
     let mut stored_in_alloca: HashMap<(ValueId, Option<i64>), Provenance> = HashMap::new();
+    // Track pointer origins stored into local allocas so spilling and reloading
+    // a `PrivateScratch` pointer through a local `alloca ptr` (e.g. during
+    // state-machine demotion in `structurize.rs` or local pointer variables)
+    // preserves its underlying `Alloca`/`Param` root for nested pointer loads.
+    let mut stored_origin_in_alloca: HashMap<(ValueId, Option<i64>), PtrOrigin> = HashMap::new();
     // Track pointer provenances stored into `PrivateScratch` pointer parameters
     // by this function or its callees (propagated bottom-up to callers).
     let mut stored_in_param: ParamMemMap = ParamMemMap::new();
@@ -465,6 +505,8 @@ fn analyze_function_ctx(
                                     const_offset: new_off,
                                 }
                             }
+                            PtrOrigin::Multi(roots) => PtrOrigin::Multi(roots),
+                            PtrOrigin::Unknown => PtrOrigin::Unknown,
                             PtrOrigin::Other => PtrOrigin::Other,
                         };
                         let res_p = match &new_orig {
@@ -475,7 +517,10 @@ fn analyze_function_ctx(
                                     Provenance::TypedLocal
                                 }
                             }
-                            PtrOrigin::Param { .. } | PtrOrigin::Other => base_p,
+                            PtrOrigin::Param { .. }
+                            | PtrOrigin::Multi(_)
+                            | PtrOrigin::Unknown
+                            | PtrOrigin::Other => base_p,
                         };
                         if update_prov(&mut prov, res, res_p) {
                             changed = true;
@@ -496,11 +541,12 @@ fn analyze_function_ctx(
                                 origin.entry(res).or_insert(PtrOrigin::Other);
                             }
                             CastOp::PtrToInt | CastOp::PtrToAddr => {
-                                if let PtrOrigin::Alloca { root, .. } = operand_origin(val, &origin)
-                                    && !alloca_escaped[&root] {
+                                operand_origin(val, &origin).for_each_alloca(|root| {
+                                    if !alloca_escaped[&root] {
                                         alloca_escaped.insert(root, true);
                                         changed = true;
                                     }
+                                });
                             }
                             CastOp::BitCast | CastOp::AddrSpaceCast if dst_is_ptr => {
                                 let p = match module.ty(*dst_ty) {
@@ -511,12 +557,14 @@ fn analyze_function_ctx(
                                     changed = true;
                                 }
                                 let o = operand_origin(val, &origin);
-                                if let PtrOrigin::Alloca { root, .. } = &o
-                                    && matches!(op, CastOp::AddrSpaceCast) && !alloca_escaped[root]
-                                    {
-                                        alloca_escaped.insert(*root, true);
-                                        changed = true;
-                                    }
+                                if matches!(op, CastOp::AddrSpaceCast) {
+                                    o.for_each_alloca(|root| {
+                                        if !alloca_escaped[&root] {
+                                            alloca_escaped.insert(root, true);
+                                            changed = true;
+                                        }
+                                    });
+                                }
                                 origin.insert(res, o);
                             }
                             _ => {}
@@ -626,13 +674,112 @@ fn analyze_function_ctx(
                                             Provenance::Psb
                                         }
                                     }
-                                    PtrOrigin::Other => Provenance::Psb,
+                                    PtrOrigin::Multi(ref roots) => {
+                                        let mut acc = Provenance::Unknown;
+                                        for r in roots {
+                                            match *r {
+                                                PtrRoot::Alloca(a) => {
+                                                    for (&(sr, _), &p) in &stored_in_alloca {
+                                                        if sr == a {
+                                                            acc = acc.join(p);
+                                                        }
+                                                    }
+                                                }
+                                                PtrRoot::Param(idx) => {
+                                                    let param_p = ctx
+                                                        .param_provs
+                                                        .get(idx)
+                                                        .copied()
+                                                        .unwrap_or(Provenance::Unknown);
+                                                    if param_p.is_private() {
+                                                        for (&(pi, _), &p) in incoming_mem
+                                                            .iter()
+                                                            .chain(stored_in_param.iter())
+                                                        {
+                                                            if pi == idx {
+                                                                acc = acc.join(p);
+                                                            }
+                                                        }
+                                                    } else {
+                                                        acc = acc.join(Provenance::Psb);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if acc != Provenance::Unknown {
+                                            acc
+                                        } else if fallback_psb {
+                                            Provenance::Psb
+                                        } else {
+                                            Provenance::Unknown
+                                        }
+                                    }
+                                    PtrOrigin::Unknown | PtrOrigin::Other => {
+                                        let ptr_p = operand_prov(module, ptr, &prov);
+                                        if matches!(
+                                            ptr_p,
+                                            Provenance::Psb
+                                                | Provenance::Workgroup
+                                                | Provenance::ConstGlobal
+                                        ) || fallback_psb
+                                        {
+                                            Provenance::Psb
+                                        } else {
+                                            Provenance::Unknown
+                                        }
+                                    }
                                 },
                             };
                             if update_prov(&mut prov, res, loaded_p) {
                                 changed = true;
                             }
-                            origin.entry(res).or_insert(PtrOrigin::Other);
+                            let loaded_orig = match ptr_orig {
+                                PtrOrigin::Alloca {
+                                    root, const_offset, ..
+                                } => {
+                                    let mut origs: Vec<PtrOrigin> = Vec::new();
+                                    if let Some(o) = const_offset {
+                                        if let Some(lo) =
+                                            stored_origin_in_alloca.get(&(root, Some(o)))
+                                        {
+                                            origs.push(lo.clone());
+                                        }
+                                        if let Some(lo) = stored_origin_in_alloca.get(&(root, None))
+                                        {
+                                            origs.push(lo.clone());
+                                        }
+                                    } else {
+                                        for (&(r, _), lo) in &stored_origin_in_alloca {
+                                            if r == root {
+                                                origs.push(lo.clone());
+                                            }
+                                        }
+                                    }
+                                    merge_ptr_origins(&origs)
+                                }
+                                PtrOrigin::Multi(ref roots) => {
+                                    if roots.iter().any(|r| matches!(r, PtrRoot::Param(_))) {
+                                        PtrOrigin::Other
+                                    } else {
+                                        let mut origs: Vec<PtrOrigin> = Vec::new();
+                                        for r in roots {
+                                            if let PtrRoot::Alloca(a) = *r {
+                                                for (&(sr, _), lo) in &stored_origin_in_alloca {
+                                                    if sr == a {
+                                                        origs.push(lo.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        merge_ptr_origins(&origs)
+                                    }
+                                }
+                                _ => PtrOrigin::Other,
+                            };
+                            if origin.get(&res) != Some(&loaded_orig) {
+                                origin.insert(res, loaded_orig);
+                                changed = true;
+                            }
                         }
                     }
                     InstKind::Store { ty, ptr, val, .. } => {
@@ -655,15 +802,13 @@ fn analyze_function_ctx(
                             let val_p = operand_prov(module, val, &prov);
                             let is_workgroup_ptr =
                                 matches!(module.ty(*ty), LlvmType::Pointer { addrspace: 3 });
-                            if let PtrOrigin::Alloca { root: val_root, .. } =
-                                operand_origin(val, &origin)
-                            {
+                            operand_origin(val, &origin).for_each_alloca(|val_root| {
                                 // Pointer to an alloca stored into memory escapes.
                                 if !alloca_escaped[&val_root] {
                                     alloca_escaped.insert(val_root, true);
                                     changed = true;
                                 }
-                            }
+                            });
                             // Only record non-addrspace(3) pointer values; `ptr addrspace(3)`
                             // loads are statically `Workgroup` and should not collide with
                             // `addrspace(0)` fields under wildcard offsets.
@@ -687,6 +832,25 @@ fn analyze_function_ctx(
                                             stored_in_alloca.insert(key, joined);
                                             changed = true;
                                         }
+                                        if !is_trivial_null_or_undef_ptr(val) {
+                                            let val_orig = operand_origin(val, &origin);
+                                            if val_orig != PtrOrigin::Unknown {
+                                                let next_orig =
+                                                    match stored_origin_in_alloca.get(&key) {
+                                                        Some(prev_orig) => merge_ptr_origins(&[
+                                                            prev_orig.clone(),
+                                                            val_orig,
+                                                        ]),
+                                                        None => val_orig,
+                                                    };
+                                                if stored_origin_in_alloca.get(&key)
+                                                    != Some(&next_orig)
+                                                {
+                                                    stored_origin_in_alloca.insert(key, next_orig);
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
                                     }
                                     PtrOrigin::Param { idx, const_offset }
                                         if ctx
@@ -705,6 +869,69 @@ fn analyze_function_ctx(
                                         if joined != prev {
                                             stored_in_param.insert(key, joined);
                                             changed = true;
+                                        }
+                                    }
+                                    PtrOrigin::Multi(roots) => {
+                                        let val_orig = if !is_trivial_null_or_undef_ptr(val) {
+                                            operand_origin(val, &origin)
+                                        } else {
+                                            PtrOrigin::Unknown
+                                        };
+                                        for r in roots {
+                                            match r {
+                                                PtrRoot::Alloca(root) => {
+                                                    let key = (root, None);
+                                                    let prev = stored_in_alloca
+                                                        .get(&key)
+                                                        .copied()
+                                                        .unwrap_or(Provenance::Unknown);
+                                                    let joined = prev.join(stored_p);
+                                                    if joined != prev {
+                                                        stored_in_alloca.insert(key, joined);
+                                                        changed = true;
+                                                    }
+                                                    if val_orig != PtrOrigin::Unknown {
+                                                        let next_orig =
+                                                            match stored_origin_in_alloca.get(&key)
+                                                            {
+                                                                Some(prev_orig) => {
+                                                                    merge_ptr_origins(&[
+                                                                        prev_orig.clone(),
+                                                                        val_orig.clone(),
+                                                                    ])
+                                                                }
+                                                                None => val_orig.clone(),
+                                                            };
+                                                        if stored_origin_in_alloca.get(&key)
+                                                            != Some(&next_orig)
+                                                        {
+                                                            stored_origin_in_alloca
+                                                                .insert(key, next_orig);
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                }
+                                                PtrRoot::Param(idx)
+                                                    if ctx
+                                                        .param_provs
+                                                        .get(idx)
+                                                        .copied()
+                                                        .unwrap_or(Provenance::Unknown)
+                                                        .is_private() =>
+                                                {
+                                                    let key = (idx, None);
+                                                    let prev = stored_in_param
+                                                        .get(&key)
+                                                        .copied()
+                                                        .unwrap_or(Provenance::Unknown);
+                                                    let joined = prev.join(stored_p);
+                                                    if joined != prev {
+                                                        stored_in_param.insert(key, joined);
+                                                        changed = true;
+                                                    }
+                                                }
+                                                PtrRoot::Param(_) => {}
+                                            }
                                         }
                                     }
                                     _ => {}
@@ -738,9 +965,9 @@ fn analyze_function_ctx(
                             acc = next;
                             if !is_trivial_null_or_undef_ptr(op) {
                                 let o = operand_origin(op, &origin);
-                                if let PtrOrigin::Alloca { root, .. } = &o {
-                                    alloca_roots.insert(*root);
-                                }
+                                o.for_each_alloca(|root| {
+                                    alloca_roots.insert(root);
+                                });
                                 real_origins.push(o);
                             }
                         }
@@ -796,9 +1023,9 @@ fn analyze_function_ctx(
                         for op in [true_val, false_val] {
                             if !is_trivial_null_or_undef_ptr(op) {
                                 let o = operand_origin(op, &origin);
-                                if let PtrOrigin::Alloca { root, .. } = &o {
-                                    alloca_roots.insert(*root);
-                                }
+                                o.for_each_alloca(|root| {
+                                    alloca_roots.insert(root);
+                                });
                                 real_origins.push(o);
                             }
                         }
@@ -850,11 +1077,12 @@ fn analyze_function_ctx(
                         if !is_noop_annotation {
                             // Any alloca pointer passed to a callee or mem intrinsic escapes to PrivateScratch.
                             for a in args {
-                                if let PtrOrigin::Alloca { root, .. } = operand_origin(a, &origin)
-                                    && !alloca_escaped[&root] {
+                                operand_origin(a, &origin).for_each_alloca(|root| {
+                                    if !alloca_escaped[&root] {
                                         alloca_escaped.insert(root, true);
                                         changed = true;
                                     }
+                                });
                             }
                         }
                         // If memcpy copies between local allocas/private params, propagate stored ptrs conservatively.
@@ -875,7 +1103,31 @@ fn analyze_function_ctx(
                                     .filter(|((pi, _), _)| *pi == src_pi)
                                     .map(|(_, &p)| p)
                                     .collect(),
-                                PtrOrigin::Other => Vec::new(),
+                                PtrOrigin::Multi(roots) => {
+                                    let mut out = Vec::new();
+                                    for r in roots {
+                                        match r {
+                                            PtrRoot::Alloca(src_r) => {
+                                                for (&(ar, _), &p) in &stored_in_alloca {
+                                                    if ar == src_r {
+                                                        out.push(p);
+                                                    }
+                                                }
+                                            }
+                                            PtrRoot::Param(src_pi) => {
+                                                for (&(pi, _), &p) in
+                                                    incoming_mem.iter().chain(stored_in_param.iter())
+                                                {
+                                                    if pi == src_pi {
+                                                        out.push(p);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    out
+                                }
+                                PtrOrigin::Unknown | PtrOrigin::Other => Vec::new(),
                             };
                             if !src_provs.is_empty() {
                                 match operand_origin(&args[0], &origin) {
@@ -909,6 +1161,48 @@ fn analyze_function_ctx(
                                             if joined != prev {
                                                 stored_in_param.insert((dst_pi, None), joined);
                                                 changed = true;
+                                            }
+                                        }
+                                    }
+                                    PtrOrigin::Multi(roots) => {
+                                        for r in roots {
+                                            match r {
+                                                PtrRoot::Alloca(dst_r) => {
+                                                    for &sp in &src_provs {
+                                                        let prev = stored_in_alloca
+                                                            .get(&(dst_r, None))
+                                                            .copied()
+                                                            .unwrap_or(Provenance::Unknown);
+                                                        let joined = prev.join(sp);
+                                                        if joined != prev {
+                                                            stored_in_alloca
+                                                                .insert((dst_r, None), joined);
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                }
+                                                PtrRoot::Param(dst_pi)
+                                                    if ctx
+                                                        .param_provs
+                                                        .get(dst_pi)
+                                                        .copied()
+                                                        .unwrap_or(Provenance::Unknown)
+                                                        .is_private() =>
+                                                {
+                                                    for &sp in &src_provs {
+                                                        let prev = stored_in_param
+                                                            .get(&(dst_pi, None))
+                                                            .copied()
+                                                            .unwrap_or(Provenance::Unknown);
+                                                        let joined = prev.join(sp);
+                                                        if joined != prev {
+                                                            stored_in_param
+                                                                .insert((dst_pi, None), joined);
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                }
+                                                PtrRoot::Param(_) => {}
                                             }
                                         }
                                     }
@@ -1002,7 +1296,53 @@ fn analyze_function_ctx(
                                                         call_mem.insert(key, prev.join(sp));
                                                     }
                                                 }
-                                                PtrOrigin::Other => {}
+                                                PtrOrigin::Multi(roots) => {
+                                                    let key = (pi, None);
+                                                    for r in roots {
+                                                        match r {
+                                                            PtrRoot::Alloca(root) => {
+                                                                for (&(sr, _), &sp) in
+                                                                    &stored_in_alloca
+                                                                {
+                                                                    if sr != root
+                                                                        || sp == Provenance::Unknown
+                                                                    {
+                                                                        continue;
+                                                                    }
+                                                                    let prev = call_mem
+                                                                        .get(&key)
+                                                                        .copied()
+                                                                        .unwrap_or(
+                                                                            Provenance::Unknown,
+                                                                        );
+                                                                    call_mem
+                                                                        .insert(key, prev.join(sp));
+                                                                }
+                                                            }
+                                                            PtrRoot::Param(caller_pi) => {
+                                                                for (&(cpi, _), &sp) in incoming_mem
+                                                                    .iter()
+                                                                    .chain(stored_in_param.iter())
+                                                                {
+                                                                    if cpi != caller_pi
+                                                                        || sp == Provenance::Unknown
+                                                                    {
+                                                                        continue;
+                                                                    }
+                                                                    let prev = call_mem
+                                                                        .get(&key)
+                                                                        .copied()
+                                                                        .unwrap_or(
+                                                                            Provenance::Unknown,
+                                                                        );
+                                                                    call_mem
+                                                                        .insert(key, prev.join(sp));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                PtrOrigin::Unknown | PtrOrigin::Other => {}
                                             }
                                         }
                                     } else {
@@ -1071,6 +1411,45 @@ fn analyze_function_ctx(
                                                     changed = true;
                                                 }
                                             }
+                                            PtrOrigin::Multi(roots) => {
+                                                for r in roots {
+                                                    match r {
+                                                        PtrRoot::Alloca(root) => {
+                                                            let key = (root, None);
+                                                            let prev = stored_in_alloca
+                                                                .get(&key)
+                                                                .copied()
+                                                                .unwrap_or(Provenance::Unknown);
+                                                            let joined = prev.join(sp);
+                                                            if joined != prev {
+                                                                stored_in_alloca
+                                                                    .insert(key, joined);
+                                                                changed = true;
+                                                            }
+                                                        }
+                                                        PtrRoot::Param(caller_pi)
+                                                            if ctx
+                                                                .param_provs
+                                                                .get(caller_pi)
+                                                                .copied()
+                                                                .unwrap_or(Provenance::Unknown)
+                                                                .is_private() =>
+                                                        {
+                                                            let key = (caller_pi, None);
+                                                            let prev = stored_in_param
+                                                                .get(&key)
+                                                                .copied()
+                                                                .unwrap_or(Provenance::Unknown);
+                                                            let joined = prev.join(sp);
+                                                            if joined != prev {
+                                                                stored_in_param.insert(key, joined);
+                                                                changed = true;
+                                                            }
+                                                        }
+                                                        PtrRoot::Param(_) => {}
+                                                    }
+                                                }
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -1102,6 +1481,9 @@ fn analyze_function_ctx(
                                                         idx,
                                                         const_offset: None,
                                                     }
+                                                }
+                                                Some(PtrOrigin::Multi(roots)) => {
+                                                    PtrOrigin::Multi(roots)
                                                 }
                                                 _ => PtrOrigin::Other,
                                             }
@@ -1243,7 +1625,8 @@ fn global_prov(module: &PsbModule, gid: GlobalId) -> Provenance {
 
 fn operand_origin(op: &Operand, origin: &HashMap<ValueId, PtrOrigin>) -> PtrOrigin {
     match op {
-        Operand::Value(v) => origin.get(v).cloned().unwrap_or(PtrOrigin::Other),
+        Operand::Value(v) => origin.get(v).cloned().unwrap_or(PtrOrigin::Unknown),
+        op if is_trivial_null_or_undef_ptr(op) => PtrOrigin::Unknown,
         _ => PtrOrigin::Other,
     }
 }
@@ -1256,62 +1639,113 @@ fn is_trivial_null_or_undef_ptr(op: &Operand) -> bool {
 }
 
 fn merge_ptr_origins(origins: &[PtrOrigin]) -> PtrOrigin {
-    let mut iter = origins.iter();
-    let Some(first) = iter.next() else {
-        return PtrOrigin::Other;
+    let mut non_unknown = origins
+        .iter()
+        .filter(|o| !matches!(o, PtrOrigin::Unknown));
+    let Some(first) = non_unknown.next() else {
+        return PtrOrigin::Unknown;
     };
-    match *first {
+    // Fast path: all origins share a single `Alloca` or `Param` root (keeps exact offset).
+    match first {
         PtrOrigin::Alloca {
             root,
             const_offset,
             typed_path,
         } => {
-            let mut merged_off = const_offset;
-            let mut merged_typed = typed_path;
-            for o in iter {
-                match *o {
+            let mut merged_off = *const_offset;
+            let mut merged_typed = *typed_path;
+            let mut same_root = true;
+            for o in non_unknown {
+                match o {
                     PtrOrigin::Alloca {
                         root: r2,
                         const_offset: off2,
                         typed_path: tp2,
                     } if r2 == root => {
-                        if merged_off != off2 {
+                        if merged_off != *off2 {
                             merged_off = None;
                             merged_typed = false;
                         } else {
-                            merged_typed &= tp2;
+                            merged_typed &= *tp2;
                         }
                     }
-                    _ => return PtrOrigin::Other,
+                    PtrOrigin::Other => return PtrOrigin::Other,
+                    _ => {
+                        same_root = false;
+                        break;
+                    }
                 }
             }
-            PtrOrigin::Alloca {
-                root,
-                const_offset: merged_off,
-                typed_path: merged_typed,
+            if same_root {
+                return PtrOrigin::Alloca {
+                    root: *root,
+                    const_offset: merged_off,
+                    typed_path: merged_typed,
+                };
             }
         }
         PtrOrigin::Param { idx, const_offset } => {
-            let mut merged_off = const_offset;
-            for o in iter {
-                match *o {
+            let mut merged_off = *const_offset;
+            let mut same_root = true;
+            for o in non_unknown {
+                match o {
                     PtrOrigin::Param {
                         idx: i2,
                         const_offset: off2,
                     } if i2 == idx => {
-                        if merged_off != off2 {
+                        if merged_off != *off2 {
                             merged_off = None;
                         }
                     }
-                    _ => return PtrOrigin::Other,
+                    PtrOrigin::Other => return PtrOrigin::Other,
+                    _ => {
+                        same_root = false;
+                        break;
+                    }
                 }
             }
-            PtrOrigin::Param {
-                idx,
-                const_offset: merged_off,
+            if same_root {
+                return PtrOrigin::Param {
+                    idx: *idx,
+                    const_offset: merged_off,
+                };
             }
         }
-        PtrOrigin::Other => PtrOrigin::Other,
+        PtrOrigin::Other => return PtrOrigin::Other,
+        PtrOrigin::Multi(_) | PtrOrigin::Unknown => {}
+    }
+
+    // Multi-root path: union distinct local/parameter roots up to `MAX_MULTI_PTR_ROOTS`.
+    let mut roots: Vec<PtrRoot> = Vec::new();
+    for o in origins {
+        match o {
+            PtrOrigin::Unknown => {}
+            PtrOrigin::Other => return PtrOrigin::Other,
+            PtrOrigin::Alloca { root, .. } => roots.push(PtrRoot::Alloca(*root)),
+            PtrOrigin::Param { idx, .. } => roots.push(PtrRoot::Param(*idx)),
+            PtrOrigin::Multi(rs) => roots.extend_from_slice(rs),
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    if roots.is_empty() {
+        PtrOrigin::Unknown
+    } else if roots.len() == 1 {
+        match roots[0] {
+            PtrRoot::Alloca(root) => PtrOrigin::Alloca {
+                root,
+                const_offset: None,
+                typed_path: false,
+            },
+            PtrRoot::Param(idx) => PtrOrigin::Param {
+                idx,
+                const_offset: None,
+            },
+        }
+    } else if roots.len() <= MAX_MULTI_PTR_ROOTS {
+        PtrOrigin::Multi(roots)
+    } else {
+        PtrOrigin::Other
     }
 }
 

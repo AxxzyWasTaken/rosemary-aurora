@@ -1563,5 +1563,30 @@ kernel void test_nested_private_ptr(device float *out [[buffer(0)]],
             checked >= 10,
             "expected >= 10 bsdf->fresnel / hair->extra PrivateScratch loads verified, got {checked}"
         );
+
+        // Also translate `cycles_metal_integrator_shade_surface` end-to-end (which runs
+        // `structurize_function` BEFORE `analyze_module`, spilling pointers into local
+        // allocas under state-machine demotion) and verify that `bsdf->fresnel` loads
+        // at offset +72 inside the structurized shader NEVER emit 64-bit PSB loads.
+        let art = translate_llvm_psb_kernel(&module, "cycles_metal_integrator_shade_surface")
+            .expect("translate cycles_metal_integrator_shade_surface");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val shade_surface");
+        let dis = disassemble_spirv(&art.words).expect("disassemble shade_surface");
+        let lines: Vec<&str> = dis.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.contains("OpIAdd %uint ") && line.ends_with(" %uint_72") {
+                let window = lines[i..lines.len().min(i + 25)].join("\n");
+                let has_u64_rebuild = window.contains("OpShiftLeftLogical %ulong")
+                    && window.contains("%ulong_32");
+                let has_psb_f32_load =
+                    window.contains("OpConvertUToPtr %_ptr_PhysicalStorageBuffer_float");
+                assert!(
+                    !(has_u64_rebuild && has_psb_f32_load),
+                    "found misclassified 64-bit PSB load of bsdf->fresnel (+72) in structurized shade_surface at line {}:\n{}",
+                    i + 1,
+                    window
+                );
+            }
+        }
     }
 }
