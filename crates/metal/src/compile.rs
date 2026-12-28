@@ -71,11 +71,38 @@ unsafe fn create(
 
 unsafe extern "C" fn deliver(context: u64) {
     // SAFETY: the box `create` leaked for this call.
-    let creation = unsafe { Box::from_raw(context as *mut Creation) };
+    let Creation {
+        compile,
+        block,
+        reflection,
+    } = *unsafe { Box::from_raw(context as *mut Creation) };
     let pool = objc::arc::pool_push();
     let mut error = std::ptr::null_mut();
-    let object = (creation.compile)(&mut error);
-    let block = creation.block as Id;
+    // Always catch panics so the guest's `completionHandler:` is never
+    // dropped without being invoked (which would silently hang waiters).
+    let object = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compile(&mut error)
+    })) {
+        Ok(obj) => obj,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("internal shader compilation panic");
+            gpu::trace(format!("async completionHandler compile panic: {msg}"));
+            error = foundation::error::make("MTLComputePipelineErrorDomain", 3, msg);
+            std::ptr::null_mut()
+        }
+    };
+    if object.is_null() && error.is_null() {
+        error = foundation::error::make(
+            "MTLComputePipelineErrorDomain",
+            3,
+            "shader compilation failed without an error detail",
+        );
+    }
+    let block = block as Id;
     // SAFETY: a block `create` copied, alive until released below; a nil one
     // is still compiled for, as a guest may rely on the object being made.
     if let Some(invoke) = (!block.is_null())
@@ -84,7 +111,7 @@ unsafe extern "C" fn deliver(context: u64) {
     {
         // SAFETY: the handler signatures `create` was given.
         unsafe {
-            if creation.reflection {
+            if reflection {
                 let call: unsafe extern "C" fn(Id, Id, Id, Id) = std::mem::transmute(invoke);
                 darwin::call_as_darwin!(call(block, object, std::ptr::null_mut(), error));
             } else {

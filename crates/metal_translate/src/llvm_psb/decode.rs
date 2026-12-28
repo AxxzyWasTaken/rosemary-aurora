@@ -702,8 +702,20 @@ fn decode_constants_block(
                     .first()
                     .ok_or_else(|| err("CST_CODE_INTEGER missing value"))?;
                 let signed = decode_sign_rotated(raw_val);
-                let val = mask_int_width(signed as i128 as u128, &types[ty.0 as usize]);
-                RawConst::Resolved(Constant::Int { ty, value: val })
+                let resolved = match types[ty.0 as usize] {
+                    LlvmType::Vector { elem, lanes } => {
+                        let val = mask_int_width(signed as i128 as u128, &types[elem.0 as usize]);
+                        Constant::Aggregate {
+                            ty,
+                            elements: vec![Constant::Int { ty: elem, value: val }; lanes as usize],
+                        }
+                    }
+                    _ => {
+                        let val = mask_int_width(signed as i128 as u128, &types[ty.0 as usize]);
+                        Constant::Int { ty, value: val }
+                    }
+                };
+                RawConst::Resolved(resolved)
             }
             CST_CODE_WIDE_INTEGER => {
                 let mut acc: u128 = 0;
@@ -711,14 +723,33 @@ fn decode_constants_block(
                     let word = decode_sign_rotated(w) as u64;
                     acc |= u128::from(word) << (i * 64);
                 }
-                let val = mask_int_width(acc, &types[ty.0 as usize]);
-                RawConst::Resolved(Constant::Int { ty, value: val })
+                let resolved = match types[ty.0 as usize] {
+                    LlvmType::Vector { elem, lanes } => {
+                        let val = mask_int_width(acc, &types[elem.0 as usize]);
+                        Constant::Aggregate {
+                            ty,
+                            elements: vec![Constant::Int { ty: elem, value: val }; lanes as usize],
+                        }
+                    }
+                    _ => {
+                        let val = mask_int_width(acc, &types[ty.0 as usize]);
+                        Constant::Int { ty, value: val }
+                    }
+                };
+                RawConst::Resolved(resolved)
             }
             CST_CODE_FLOAT => {
                 let bits = *fields
                     .first()
                     .ok_or_else(|| err("CST_CODE_FLOAT missing bits"))?;
-                RawConst::Resolved(Constant::Float { ty, bits })
+                let resolved = match types[ty.0 as usize] {
+                    LlvmType::Vector { elem, lanes } => Constant::Aggregate {
+                        ty,
+                        elements: vec![Constant::Float { ty: elem, bits }; lanes as usize],
+                    },
+                    _ => Constant::Float { ty, bits },
+                };
+                RawConst::Resolved(resolved)
             }
             CST_CODE_AGGREGATE => RawConst::Aggregate {
                 ty,
@@ -2015,7 +2046,9 @@ fn decode_align(raw: u64) -> u32 {
 }
 
 fn decode_sign_rotated(v: u64) -> i64 {
-    if (v & 1) != 0 {
+    if v == 1 {
+        i64::MIN
+    } else if (v & 1) != 0 {
         -((v >> 1) as i64)
     } else {
         (v >> 1) as i64

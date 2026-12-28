@@ -338,6 +338,29 @@ pub(super) fn emit_err(msg: impl Into<String>) -> TranslateError {
     TranslateError::one(Diagnostic::new(Phase::SpirvEmission, msg))
 }
 
+/// Map an LLVM integer bit width (`2..=64`) to its next legal SPIR-V integer
+/// storage width (`8`, `16`, `32`, or `64`). `i1` is represented as `Bool`.
+pub(super) fn spv_storage_int_bits(bits: u32) -> Option<u32> {
+    match bits {
+        2..=8 => Some(8),
+        9..=16 => Some(16),
+        17..=32 => Some(32),
+        33..=64 => Some(64),
+        _ => None,
+    }
+}
+
+/// Bitmask covering the valid low `bits` of an LLVM integer (`1..=64`).
+pub(super) fn llvm_int_mask(bits: u32) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else if bits == 0 {
+        0
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
 /// Canonical SPIR-V scalar/vector/aggregate value type key (signless integers,
 /// normalized `<1 x T>` -> `T`, wide bitcast vectors -> `[W x u32]`/`v4u32`).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1273,8 +1296,13 @@ impl<'a> PsbEmitter<'a> {
             LlvmType::Float => Ok(SpvType::Float(32)),
             LlvmType::Double => Ok(SpvType::Float(32)),
             LlvmType::Integer(1) => Ok(SpvType::Bool),
-            LlvmType::Integer(bits @ (8 | 16 | 32 | 64)) => Ok(SpvType::Int(*bits)),
-            LlvmType::Integer(other) => Err(emit_err(format!("unsupported integer width i{other}"))),
+            LlvmType::Integer(bits) => {
+                if let Some(storage) = spv_storage_int_bits(*bits) {
+                    Ok(SpvType::Int(storage))
+                } else {
+                    Err(emit_err(format!("unsupported integer width i{bits}")))
+                }
+            }
             LlvmType::Pointer { addrspace } => {
                 let effective = if prov != Provenance::Unknown {
                     prov
@@ -1391,13 +1419,67 @@ impl<'a> PsbEmitter<'a> {
         id
     }
 
+    /// Return `(llvm_bits, spv_storage_bits)` if `ty` is a narrow non-power-of-two
+    /// integer scalar or 1..=4 lane vector of narrow integers (`2 <= bits < storage`).
+    pub(super) fn narrow_int_info(&self, ty: TypeId) -> Option<(u32, u32)> {
+        let elem = match self.module.ty(ty) {
+            LlvmType::Vector { elem, lanes } if *lanes <= 4 => self.module.ty(*elem),
+            other => other,
+        };
+        if let LlvmType::Integer(bits) = *elem
+            && let Some(storage) = spv_storage_int_bits(bits)
+            && bits < storage
+        {
+            return Some((bits, storage));
+        }
+        None
+    }
+
+    /// Mask a narrow integer value (scalar or 2..=4 lane vector) to its valid
+    /// low `llvm_bits` so upper padding bits in its SPIR-V storage type are 0.
+    pub(super) fn mask_narrow_int(&mut self, ty: TypeId, val: u32) -> Result<u32, TranslateError> {
+        let Some((bits, storage)) = self.narrow_int_info(ty) else {
+            return Ok(val);
+        };
+        let st = self.lower_llvm_type(ty, Provenance::Unknown)?;
+        let st_id = self.spv_type_id(&st);
+        let mask_s = self.const_int(storage, llvm_int_mask(bits));
+        let mask = self.splat_scalar(mask_s, &st)?;
+        self.builder
+            .bitwise_and(st_id, None, val, mask)
+            .map_err(|e| emit_err(format!("mask_narrow_int i{bits}: {e}")))
+    }
+
+    /// Sign-extend a narrow integer value (scalar or 2..=4 lane vector) from
+    /// bit `llvm_bits - 1` across its full SPIR-V storage width (`storage`).
+    pub(super) fn sext_narrow_int(&mut self, ty: TypeId, val: u32) -> Result<u32, TranslateError> {
+        let Some((bits, storage)) = self.narrow_int_info(ty) else {
+            return Ok(val);
+        };
+        let st = self.lower_llvm_type(ty, Provenance::Unknown)?;
+        let st_id = self.spv_type_id(&st);
+        let shift_amt = u64::from(storage - bits);
+        let shift_s = self.const_int(storage, shift_amt);
+        let shift = self.splat_scalar(shift_s, &st)?;
+        let shl = self
+            .builder
+            .shift_left_logical(st_id, None, val, shift)
+            .map_err(|e| emit_err(format!("sext_narrow_int shl i{bits}: {e}")))?;
+        self.builder
+            .shift_right_arithmetic(st_id, None, shl, shift)
+            .map_err(|e| emit_err(format!("sext_narrow_int ashr i{bits}: {e}")))
+    }
+
     pub(super) fn const_int(&mut self, bits: u32, val: u64) -> u32 {
-        match bits {
-            1 => self.const_bool((val & 1) != 0),
-            8 => self.const_u8(val as u8),
-            16 => self.const_u16(val as u16),
-            32 => self.const_u32(val as u32),
-            64 => self.const_u64(val),
+        if bits == 1 {
+            return self.const_bool((val & 1) != 0);
+        }
+        let masked = val & llvm_int_mask(bits);
+        match spv_storage_int_bits(bits) {
+            Some(8) => self.const_u8(masked as u8),
+            Some(16) => self.const_u16(masked as u16),
+            Some(32) => self.const_u32(masked as u32),
+            Some(64) => self.const_u64(masked),
             _ => self.const_u32(val as u32),
         }
     }
@@ -2050,17 +2132,30 @@ impl<'a> PsbEmitter<'a> {
                 cases,
             } => {
                 let mut sel_id = self.emit_operand(fn_ctx, cond, Provenance::Unknown)?;
-                let cond_bits = cond
-                    .ty(fn_ctx.func)
+                let cond_ty_opt = cond.ty(fn_ctx.func);
+                let cond_bits = cond_ty_opt
                     .map(|t| match self.module.ty(t) {
                         LlvmType::Integer(b) => *b,
                         _ => 32,
                     })
                     .unwrap_or(32);
-                // Promote narrow integer selectors (`i8`/`i16`) to `u32` BEFORE
+                if let Some(cond_ty) = cond_ty_opt {
+                    sel_id = self.mask_narrow_int(cond_ty, sel_id)?;
+                }
+                // Promote narrow integer selectors (`i1`..`i16`) to `u32` BEFORE
                 // `OpSelectionMerge` so literal case values match cleanly in
                 // SPIR-V and `OpSelectionMerge` immediately precedes `OpSwitch`.
-                let switch_bits = if cond_bits < 32 {
+                let storage_bits = spv_storage_int_bits(cond_bits).unwrap_or(32);
+                let switch_bits = if cond_bits == 1 {
+                    let u32_ty = self.spv_type_id(&SpvType::u32());
+                    let c1 = self.const_u32(1);
+                    let c0 = self.const_u32(0);
+                    sel_id = self
+                        .builder
+                        .select(u32_ty, None, sel_id, c1, c0)
+                        .map_err(|e| emit_err(format!("switch i1 select: {e}")))?;
+                    32
+                } else if storage_bits < 32 {
                     let u32_ty = self.spv_type_id(&SpvType::u32());
                     sel_id = self
                         .builder
@@ -2068,19 +2163,16 @@ impl<'a> PsbEmitter<'a> {
                         .map_err(|e| emit_err(format!("switch u_convert: {e}")))?;
                     32
                 } else {
-                    cond_bits
+                    storage_bits
                 };
+                let mask = llvm_int_mask(cond_bits);
                 let mut targets: Vec<(SpvOp, BlockId)> = Vec::with_capacity(cases.len());
                 for &(lit, bb) in cases {
+                    let masked_lit = (lit as u64) & mask;
                     let op = if switch_bits == 64 {
-                        SpvOp::LiteralBit64(lit as u64)
+                        SpvOp::LiteralBit64(masked_lit)
                     } else {
-                        let mask = if cond_bits < 32 {
-                            (1u64 << cond_bits) - 1
-                        } else {
-                            u64::from(u32::MAX)
-                        };
-                        SpvOp::LiteralBit32((lit as u64 & mask) as u32)
+                        SpvOp::LiteralBit32(masked_lit as u32)
                     };
                     targets.push((op, bb));
                 }
@@ -2280,16 +2372,58 @@ impl<'a> PsbEmitter<'a> {
                 let st = self.lower_llvm_type(ty, p)?;
                 Ok(self.undef(&st))
             }
-            Constant::Int { value, .. } => match self.module.ty(ty) {
-                LlvmType::Integer(bits) => Ok(self.const_int(*bits, *value as u64)),
+            Constant::Int { value, .. } => match self.module.ty(ty).clone() {
+                LlvmType::Integer(bits) => Ok(self.const_int(bits, *value as u64)),
+                LlvmType::Vector { elem, lanes: 1 } => {
+                    Ok(self.emit_raw_scalar_const(elem, *value as u64))
+                }
+                LlvmType::Vector { elem, lanes } if lanes <= 4 => {
+                    let scalar = self.emit_raw_scalar_const(elem, *value as u64);
+                    let st = self.lower_llvm_type(ty, Provenance::Unknown)?;
+                    let st_id = self.spv_type_id(&st);
+                    Ok(self
+                        .builder
+                        .constant_composite(st_id, vec![scalar; lanes as usize]))
+                }
+                LlvmType::Vector { elem, lanes } => {
+                    let expanded = Constant::Aggregate {
+                        ty,
+                        elements: vec![
+                            Constant::Int {
+                                ty: elem,
+                                value: *value,
+                            };
+                            lanes as usize
+                        ],
+                    };
+                    self.emit_wide_vector_const(&expanded, ty, elem, lanes)
+                }
                 _ => Ok(self.const_u32(*value as u32)),
             },
-            Constant::Float { bits, .. } => match self.module.ty(ty) {
+            Constant::Float { bits, .. } => match self.module.ty(ty).clone() {
                 LlvmType::Half => Ok(self.const_f16_bits(*bits as u16)),
                 LlvmType::Float => Ok(self.const_f32_bits(*bits as u32)),
                 LlvmType::Double => {
                     let f = f64::from_bits(*bits) as f32;
                     Ok(self.const_f32(f))
+                }
+                LlvmType::Vector { elem, lanes: 1 } => {
+                    Ok(self.emit_raw_scalar_const(elem, *bits))
+                }
+                LlvmType::Vector { elem, lanes } if lanes <= 4 => {
+                    let scalar = self.emit_raw_scalar_const(elem, *bits);
+                    let st = self.lower_llvm_type(ty, Provenance::Unknown)?;
+                    let st_id = self.spv_type_id(&st);
+                    Ok(self
+                        .builder
+                        .constant_composite(st_id, vec![scalar; lanes as usize]))
+                }
+                LlvmType::Vector { elem, lanes } => {
+                    let expanded = Constant::Aggregate {
+                        ty,
+                        elements: vec![Constant::Float { ty: elem, bits: *bits }; lanes as usize],
+                    };
+                    self.emit_wide_vector_const(&expanded, ty, elem, lanes)
                 }
                 _ => Ok(self.const_f32_bits(*bits as u32)),
             },

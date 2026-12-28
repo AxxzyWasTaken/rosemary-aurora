@@ -216,7 +216,7 @@ fn read_constant_from_bytes(
     offset: usize,
 ) -> Option<Constant> {
     match layout_view.ty(ty) {
-        LlvmType::Integer(bits @ (1 | 8 | 16 | 32 | 64)) => {
+        LlvmType::Integer(bits) if (1..=64).contains(bits) => {
             let size = (*bits as usize).div_ceil(8);
             let slice = bytes.get(offset..offset.checked_add(size)?)?;
             let mut raw = [0u8; 8];

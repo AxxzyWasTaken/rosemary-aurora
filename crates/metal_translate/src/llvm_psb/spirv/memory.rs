@@ -6,7 +6,7 @@ use rspirv::spirv::{BuiltIn, LoopControl, MemoryAccess, SelectionControl, Storag
 
 use super::super::ir::{Constant, LlvmType, Operand, PsbModule, TypeId};
 use super::super::provenance::Provenance;
-use super::{FnEmitCtx, PsbEmitter, SpvType, emit_err, ptr_prov};
+use super::{FnEmitCtx, PsbEmitter, SpvType, emit_err, ptr_prov, spv_storage_int_bits};
 use crate::TranslateError;
 
 /// Compute constant byte offset for a `ConstGep`.
@@ -321,8 +321,8 @@ impl<'a> PsbEmitter<'a> {
         is_64: bool,
     ) -> Result<u32, TranslateError> {
         let val = self.emit_operand(fn_ctx, idx_op, Provenance::Unknown)?;
-        let bits = idx_op
-            .ty(fn_ctx.func)
+        let idx_ty_opt = idx_op.ty(fn_ctx.func);
+        let bits = idx_ty_opt
             .map(|t| match self.module.ty(t) {
                 LlvmType::Integer(b) => *b,
                 _ => 32,
@@ -340,13 +340,28 @@ impl<'a> PsbEmitter<'a> {
                 .select(dst_ty, None, val, c1, c0)
                 .map_err(|e| emit_err(format!("gep idx bool select: {e}")))
         } else if bits < dst_bits {
-            self.builder
-                .s_convert(dst_ty, None, val)
-                .map_err(|e| emit_err(format!("gep idx sconvert: {e}")))
+            let sext_val = if let Some(t) = idx_ty_opt {
+                self.sext_narrow_int(t, val)?
+            } else {
+                val
+            };
+            let storage = spv_storage_int_bits(bits).unwrap_or(32);
+            if storage == dst_bits {
+                Ok(sext_val)
+            } else {
+                self.builder
+                    .s_convert(dst_ty, None, sext_val)
+                    .map_err(|e| emit_err(format!("gep idx sconvert: {e}")))
+            }
         } else {
-            self.builder
-                .u_convert(dst_ty, None, val)
-                .map_err(|e| emit_err(format!("gep idx uconvert: {e}")))
+            let storage = spv_storage_int_bits(bits).unwrap_or(64);
+            if storage == dst_bits {
+                Ok(val)
+            } else {
+                self.builder
+                    .u_convert(dst_ty, None, val)
+                    .map_err(|e| emit_err(format!("gep idx uconvert: {e}")))
+            }
         }
     }
 
@@ -628,18 +643,26 @@ impl<'a> PsbEmitter<'a> {
     fn convert_u32_to_llvm_int(&mut self, val: u32, ty: TypeId) -> Result<u32, TranslateError> {
         match self.module.ty(ty) {
             LlvmType::Integer(32) => Ok(val),
-            LlvmType::Integer(bits @ (8 | 16 | 64)) => {
-                let dst = self.spv_type_id(&SpvType::Int(*bits));
-                self.builder
-                    .u_convert(dst, None, val)
-                    .map_err(|e| emit_err(format!("builtin uconvert i{bits}: {e}")))
-            }
             LlvmType::Integer(1) => {
                 let bty = self.spv_type_id(&SpvType::Bool);
                 let c0 = self.const_u32(0);
                 self.builder
                     .i_not_equal(bty, None, val, c0)
                     .map_err(|e| emit_err(format!("builtin bool ne: {e}")))
+            }
+            LlvmType::Integer(bits) => {
+                let Some(storage) = spv_storage_int_bits(*bits) else {
+                    return Ok(val);
+                };
+                let conv = if storage == 32 {
+                    val
+                } else {
+                    let dst = self.spv_type_id(&SpvType::Int(storage));
+                    self.builder
+                        .u_convert(dst, None, val)
+                        .map_err(|e| emit_err(format!("builtin uconvert i{bits}: {e}")))?
+                };
+                self.mask_narrow_int(ty, conv)
             }
             _ => Ok(val),
         }
@@ -661,6 +684,50 @@ impl<'a> PsbEmitter<'a> {
                 self.builder
                     .i_not_equal(bty, None, byte, c0)
                     .map_err(|e| emit_err(format!("psb load i1 ne: {e}")))
+            }
+            LlvmType::Integer(bits) if (2..=64).contains(&bits) => {
+                let storage = spv_storage_int_bits(bits).unwrap();
+                let bytes = bits.div_ceil(8);
+                let raw = if bytes == storage / 8 {
+                    self.emit_psb_raw_load(&SpvType::Int(storage), addr, align)?
+                } else {
+                    // Non-power-of-two byte count (3, 5, 6, 7 bytes): read exact bytes.
+                    let u64_ty = self.spv_type_id(&SpvType::u64());
+                    let dst_ty = self.spv_type_id(&SpvType::Int(storage));
+                    let mut acc = self.const_int(storage, 0);
+                    for i in 0..bytes {
+                        let baddr = if i == 0 {
+                            addr
+                        } else {
+                            let off = self.const_u64(u64::from(i));
+                            self.builder
+                                .i_add(u64_ty, None, addr, off)
+                                .map_err(|e| emit_err(format!("psb load i{bits} addr: {e}")))?
+                        };
+                        let b = self.emit_psb_raw_load(&SpvType::Int(8), baddr, 1)?;
+                        let b_ext = self
+                            .builder
+                            .u_convert(dst_ty, None, b)
+                            .map_err(|e| emit_err(format!("psb load i{bits} zext: {e}")))?;
+                        let part = if i == 0 {
+                            b_ext
+                        } else {
+                            let sh = self.const_int(storage, u64::from(i * 8));
+                            self.builder
+                                .shift_left_logical(dst_ty, None, b_ext, sh)
+                                .map_err(|e| emit_err(format!("psb load i{bits} shl: {e}")))?
+                        };
+                        acc = if i == 0 {
+                            part
+                        } else {
+                            self.builder
+                                .bitwise_or(dst_ty, None, acc, part)
+                                .map_err(|e| emit_err(format!("psb load i{bits} or: {e}")))?
+                        };
+                    }
+                    acc
+                };
+                self.mask_narrow_int(ty, raw)
             }
             LlvmType::Pointer { .. } => {
                 let st = self.lower_llvm_type(ty, res_prov)?;
@@ -886,6 +953,42 @@ impl<'a> PsbEmitter<'a> {
                     .select(u8_ty, None, val, c1, c0)
                     .map_err(|e| emit_err(format!("psb store i1 select: {e}")))?;
                 self.emit_psb_raw_store(&SpvType::Int(8), addr, b, 1)
+            }
+            LlvmType::Integer(bits) if (2..=64).contains(&bits) => {
+                let storage = spv_storage_int_bits(bits).unwrap();
+                let bytes = bits.div_ceil(8);
+                let masked = self.mask_narrow_int(ty, val)?;
+                if bytes == storage / 8 {
+                    self.emit_psb_raw_store(&SpvType::Int(storage), addr, masked, align)
+                } else {
+                    let u64_ty = self.spv_type_id(&SpvType::u64());
+                    let u8_ty = self.spv_type_id(&SpvType::Int(8));
+                    let src_ty = self.spv_type_id(&SpvType::Int(storage));
+                    for i in 0..bytes {
+                        let baddr = if i == 0 {
+                            addr
+                        } else {
+                            let off = self.const_u64(u64::from(i));
+                            self.builder
+                                .i_add(u64_ty, None, addr, off)
+                                .map_err(|e| emit_err(format!("psb store i{bits} addr: {e}")))?
+                        };
+                        let shifted = if i == 0 {
+                            masked
+                        } else {
+                            let sh = self.const_int(storage, u64::from(i * 8));
+                            self.builder
+                                .shift_right_logical(src_ty, None, masked, sh)
+                                .map_err(|e| emit_err(format!("psb store i{bits} shr: {e}")))?
+                        };
+                        let b = self
+                            .builder
+                            .u_convert(u8_ty, None, shifted)
+                            .map_err(|e| emit_err(format!("psb store i{bits} trunc: {e}")))?;
+                        self.emit_psb_raw_store(&SpvType::Int(8), baddr, b, 1)?;
+                    }
+                    Ok(())
+                }
             }
             LlvmType::Pointer { .. } => {
                 let st = self.lower_llvm_type(ty, val_prov)?;
@@ -1454,8 +1557,52 @@ impl<'a> PsbEmitter<'a> {
                     .i_not_equal(bty, None, b, c0)
                     .map_err(|e| emit_err(format!("wa load i1: {e}")))
             }
-            LlvmType::Integer(8) => self.load_u8_at_byte(var, sc, byte_off),
-            LlvmType::Integer(16) => self.load_u16_at_byte(var, sc, byte_off, align),
+            LlvmType::Integer(bits) if (2..=64).contains(&bits) => {
+                let storage = spv_storage_int_bits(bits).unwrap();
+                let bytes = bits.div_ceil(8);
+                let raw = match bytes {
+                    1 => self.load_u8_at_byte(var, sc, byte_off)?,
+                    2 => self.load_u16_at_byte(var, sc, byte_off, align)?,
+                    4 => self.load_u32_at_byte(var, sc, byte_off, align)?,
+                    8 => self.load_u64_at_byte(var, sc, byte_off, align)?,
+                    _ => {
+                        let dst_ty = self.spv_type_id(&SpvType::Int(storage));
+                        let mut acc = self.const_int(storage, 0);
+                        for i in 0..bytes {
+                            let off = if i == 0 {
+                                byte_off
+                            } else {
+                                let ci = self.const_u32(i);
+                                self.builder
+                                    .i_add(u32_ty, None, byte_off, ci)
+                                    .map_err(|e| emit_err(format!("wa load i{bits} off: {e}")))?
+                            };
+                            let b = self.load_u8_at_byte(var, sc, off)?;
+                            let b_ext = self
+                                .builder
+                                .u_convert(dst_ty, None, b)
+                                .map_err(|e| emit_err(format!("wa load i{bits} zext: {e}")))?;
+                            let part = if i == 0 {
+                                b_ext
+                            } else {
+                                let sh = self.const_int(storage, u64::from(i * 8));
+                                self.builder
+                                    .shift_left_logical(dst_ty, None, b_ext, sh)
+                                    .map_err(|e| emit_err(format!("wa load i{bits} shl: {e}")))?
+                            };
+                            acc = if i == 0 {
+                                part
+                            } else {
+                                self.builder
+                                    .bitwise_or(dst_ty, None, acc, part)
+                                    .map_err(|e| emit_err(format!("wa load i{bits} or: {e}")))?
+                            };
+                        }
+                        acc
+                    }
+                };
+                self.mask_narrow_int(ty, raw)
+            }
             LlvmType::Half => {
                 let u16_val = self.load_u16_at_byte(var, sc, byte_off, align)?;
                 let f16_ty = self.spv_type_id(&SpvType::Float(16));
@@ -1463,7 +1610,6 @@ impl<'a> PsbEmitter<'a> {
                     .bitcast(f16_ty, None, u16_val)
                     .map_err(|e| emit_err(format!("wa load half bitcast: {e}")))
             }
-            LlvmType::Integer(32) => self.load_u32_at_byte(var, sc, byte_off, align),
             LlvmType::Float | LlvmType::Double => {
                 let w = self.load_u32_at_byte(var, sc, byte_off, align)?;
                 let f32_ty = self.spv_type_id(&SpvType::f32());
@@ -1471,7 +1617,6 @@ impl<'a> PsbEmitter<'a> {
                     .bitcast(f32_ty, None, w)
                     .map_err(|e| emit_err(format!("wa load f32 bitcast: {e}")))
             }
-            LlvmType::Integer(64) => self.load_u64_at_byte(var, sc, byte_off, align),
             LlvmType::Pointer { .. } => {
                 let st = self.lower_llvm_type(ty, res_prov)?;
                 if st == SpvType::u64() {
@@ -1698,8 +1843,45 @@ impl<'a> PsbEmitter<'a> {
                     .map_err(|e| emit_err(format!("wa store i1: {e}")))?;
                 self.store_u8_at_byte(var, sc, byte_off, b)
             }
-            LlvmType::Integer(8) => self.store_u8_at_byte(var, sc, byte_off, val),
-            LlvmType::Integer(16) => self.store_u16_at_byte(var, sc, byte_off, val, align),
+            LlvmType::Integer(bits) if (2..=64).contains(&bits) => {
+                let storage = spv_storage_int_bits(bits).unwrap();
+                let bytes = bits.div_ceil(8);
+                let masked = self.mask_narrow_int(ty, val)?;
+                match bytes {
+                    1 => self.store_u8_at_byte(var, sc, byte_off, masked),
+                    2 => self.store_u16_at_byte(var, sc, byte_off, masked, align),
+                    4 => self.store_u32_at_byte(var, sc, byte_off, masked, align),
+                    8 => self.store_u64_at_byte(var, sc, byte_off, masked, align),
+                    _ => {
+                        let u8_ty = self.spv_type_id(&SpvType::Int(8));
+                        let src_ty = self.spv_type_id(&SpvType::Int(storage));
+                        for i in 0..bytes {
+                            let off = if i == 0 {
+                                byte_off
+                            } else {
+                                let ci = self.const_u32(i);
+                                self.builder
+                                    .i_add(u32_ty, None, byte_off, ci)
+                                    .map_err(|e| emit_err(format!("wa store i{bits} off: {e}")))?
+                            };
+                            let shifted = if i == 0 {
+                                masked
+                            } else {
+                                let sh = self.const_int(storage, u64::from(i * 8));
+                                self.builder
+                                    .shift_right_logical(src_ty, None, masked, sh)
+                                    .map_err(|e| emit_err(format!("wa store i{bits} shr: {e}")))?
+                            };
+                            let b = self
+                                .builder
+                                .u_convert(u8_ty, None, shifted)
+                                .map_err(|e| emit_err(format!("wa store i{bits} trunc: {e}")))?;
+                            self.store_u8_at_byte(var, sc, off, b)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
             LlvmType::Half => {
                 let u16_ty = self.spv_type_id(&SpvType::Int(16));
                 let bits = self
@@ -1708,7 +1890,6 @@ impl<'a> PsbEmitter<'a> {
                     .map_err(|e| emit_err(format!("wa store half bitcast: {e}")))?;
                 self.store_u16_at_byte(var, sc, byte_off, bits, align)
             }
-            LlvmType::Integer(32) => self.store_u32_at_byte(var, sc, byte_off, val, align),
             LlvmType::Float | LlvmType::Double => {
                 let bits = self
                     .builder
@@ -1716,7 +1897,6 @@ impl<'a> PsbEmitter<'a> {
                     .map_err(|e| emit_err(format!("wa store f32 bitcast: {e}")))?;
                 self.store_u32_at_byte(var, sc, byte_off, bits, align)
             }
-            LlvmType::Integer(64) => self.store_u64_at_byte(var, sc, byte_off, val, align),
             LlvmType::Pointer { .. } => {
                 let st = self.lower_llvm_type(ty, val_prov)?;
                 if st == SpvType::u64() {
@@ -2007,19 +2187,33 @@ impl<'a> PsbEmitter<'a> {
         len_op: &Operand,
         fn_ctx: &FnEmitCtx<'_>,
     ) -> Result<u32, TranslateError> {
-        let bits = len_op
-            .ty(fn_ctx.func)
+        let len_ty_opt = len_op.ty(fn_ctx.func);
+        let bits = len_ty_opt
             .map(|t| match self.module.ty(t) {
                 LlvmType::Integer(b) => *b,
                 _ => 32,
             })
             .unwrap_or(32);
-        if bits == 32 {
-            return Ok(len_id);
-        }
         let u32_ty = self.spv_type_id(&SpvType::u32());
+        if bits == 1 {
+            let c1 = self.const_u32(1);
+            let c0 = self.const_u32(0);
+            return self
+                .builder
+                .select(u32_ty, None, len_id, c1, c0)
+                .map_err(|e| emit_err(format!("coerce_len_to_u32 i1: {e}")));
+        }
+        let clean = if let Some(t) = len_ty_opt {
+            self.mask_narrow_int(t, len_id)?
+        } else {
+            len_id
+        };
+        let storage = spv_storage_int_bits(bits).unwrap_or(32);
+        if storage == 32 {
+            return Ok(clean);
+        }
         self.builder
-            .u_convert(u32_ty, None, len_id)
+            .u_convert(u32_ty, None, clean)
             .map_err(|e| emit_err(format!("coerce_len_to_u32: {e}")))
     }
 

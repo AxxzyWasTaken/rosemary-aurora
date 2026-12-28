@@ -11,7 +11,10 @@ use super::super::ir::{
     InstKind, LlvmType, Operand, TypeId, UnOp,
 };
 use super::super::provenance::Provenance;
-use super::{FnEmitCtx, PsbEmitter, SpvType, callee_context, emit_err, is_noop_intrinsic, ptr_prov};
+use super::{
+    FnEmitCtx, PsbEmitter, SpvType, callee_context, emit_err, is_noop_intrinsic, ptr_prov,
+    spv_storage_int_bits,
+};
 use crate::TranslateError;
 
 impl<'a> PsbEmitter<'a> {
@@ -258,28 +261,63 @@ impl<'a> PsbEmitter<'a> {
                     .map_err(|e| emit_err(format!("bool fallback: {e}"))),
             };
         }
+        let is_narrow = self.narrow_int_info(ty).is_some();
+        let (eff_l, eff_r) = if is_narrow {
+            match op {
+                BinOp::UDiv | BinOp::URem | BinOp::LShr => {
+                    (self.mask_narrow_int(ty, l)?, self.mask_narrow_int(ty, r)?)
+                }
+                BinOp::SDiv | BinOp::SRem => {
+                    (self.sext_narrow_int(ty, l)?, self.sext_narrow_int(ty, r)?)
+                }
+                BinOp::AShr => (self.sext_narrow_int(ty, l)?, self.mask_narrow_int(ty, r)?),
+                BinOp::Shl => (l, self.mask_narrow_int(ty, r)?),
+                _ => (l, r),
+            }
+        } else {
+            (l, r)
+        };
         let b = &mut self.builder;
-        match op {
-            BinOp::Add => b.i_add(st_id, None, l, r),
-            BinOp::Sub => b.i_sub(st_id, None, l, r),
-            BinOp::Mul => b.i_mul(st_id, None, l, r),
-            BinOp::UDiv => b.u_div(st_id, None, l, r),
-            BinOp::SDiv => b.s_div(st_id, None, l, r),
-            BinOp::URem => b.u_mod(st_id, None, l, r),
-            BinOp::SRem => b.s_rem(st_id, None, l, r),
-            BinOp::Shl => b.shift_left_logical(st_id, None, l, r),
-            BinOp::LShr => b.shift_right_logical(st_id, None, l, r),
-            BinOp::AShr => b.shift_right_arithmetic(st_id, None, l, r),
-            BinOp::And => b.bitwise_and(st_id, None, l, r),
-            BinOp::Or => b.bitwise_or(st_id, None, l, r),
-            BinOp::Xor => b.bitwise_xor(st_id, None, l, r),
-            BinOp::FAdd => b.f_add(st_id, None, l, r),
-            BinOp::FSub => b.f_sub(st_id, None, l, r),
-            BinOp::FMul => b.f_mul(st_id, None, l, r),
-            BinOp::FDiv => b.f_div(st_id, None, l, r),
-            BinOp::FRem => b.f_rem(st_id, None, l, r),
+        let res = match op {
+            BinOp::Add => b.i_add(st_id, None, eff_l, eff_r),
+            BinOp::Sub => b.i_sub(st_id, None, eff_l, eff_r),
+            BinOp::Mul => b.i_mul(st_id, None, eff_l, eff_r),
+            BinOp::UDiv => b.u_div(st_id, None, eff_l, eff_r),
+            BinOp::SDiv => b.s_div(st_id, None, eff_l, eff_r),
+            BinOp::URem => b.u_mod(st_id, None, eff_l, eff_r),
+            BinOp::SRem => b.s_rem(st_id, None, eff_l, eff_r),
+            BinOp::Shl => b.shift_left_logical(st_id, None, eff_l, eff_r),
+            BinOp::LShr => b.shift_right_logical(st_id, None, eff_l, eff_r),
+            BinOp::AShr => b.shift_right_arithmetic(st_id, None, eff_l, eff_r),
+            BinOp::And => b.bitwise_and(st_id, None, eff_l, eff_r),
+            BinOp::Or => b.bitwise_or(st_id, None, eff_l, eff_r),
+            BinOp::Xor => b.bitwise_xor(st_id, None, eff_l, eff_r),
+            BinOp::FAdd => b.f_add(st_id, None, eff_l, eff_r),
+            BinOp::FSub => b.f_sub(st_id, None, eff_l, eff_r),
+            BinOp::FMul => b.f_mul(st_id, None, eff_l, eff_r),
+            BinOp::FDiv => b.f_div(st_id, None, eff_l, eff_r),
+            BinOp::FRem => b.f_rem(st_id, None, eff_l, eff_r),
         }
-        .map_err(|e| emit_err(format!("binop {op:?}: {e}")))
+        .map_err(|e| emit_err(format!("binop {op:?}: {e}")))?;
+        if is_narrow
+            && matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::SDiv
+                    | BinOp::SRem
+                    | BinOp::Shl
+                    | BinOp::AShr
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor
+            )
+        {
+            self.mask_narrow_int(ty, res)
+        } else {
+            Ok(res)
+        }
     }
 
     pub(super) fn emit_unop_ids(
@@ -309,9 +347,6 @@ impl<'a> PsbEmitter<'a> {
     ) -> Result<u32, TranslateError> {
         let src_st = self.lower_llvm_type(src_ty, src_prov)?;
         let dst_st = self.lower_llvm_type(dst_ty, dst_prov)?;
-        if src_st == dst_st {
-            return Ok(src_id);
-        }
         let dst_id = self.spv_type_id(&dst_st);
 
         match op {
@@ -334,9 +369,14 @@ impl<'a> PsbEmitter<'a> {
                         .i_not_equal(dst_id, None, masked, c0)
                         .map_err(|e| emit_err(format!("trunc->bool ne: {e}")))
                 } else {
-                    self.builder
-                        .u_convert(dst_id, None, src_id)
-                        .map_err(|e| emit_err(format!("trunc uconvert: {e}")))
+                    let narrowed = if src_st == dst_st {
+                        src_id
+                    } else {
+                        self.builder
+                            .u_convert(dst_id, None, src_id)
+                            .map_err(|e| emit_err(format!("trunc uconvert: {e}")))?
+                    };
+                    self.mask_narrow_int(dst_ty, narrowed)
                 }
             }
             CastOp::ZExt => {
@@ -353,9 +393,14 @@ impl<'a> PsbEmitter<'a> {
                         .select(dst_id, None, src_id, c1, c0)
                         .map_err(|e| emit_err(format!("zext bool: {e}")))
                 } else {
-                    self.builder
-                        .u_convert(dst_id, None, src_id)
-                        .map_err(|e| emit_err(format!("zext uconvert: {e}")))
+                    let clean = self.mask_narrow_int(src_ty, src_id)?;
+                    if src_st == dst_st {
+                        Ok(clean)
+                    } else {
+                        self.builder
+                            .u_convert(dst_id, None, clean)
+                            .map_err(|e| emit_err(format!("zext uconvert: {e}")))
+                    }
                 }
             }
             CastOp::SExt => {
@@ -368,23 +413,37 @@ impl<'a> PsbEmitter<'a> {
                     let c0_s = self.const_int(elem_bits, 0);
                     let all_ones = self.splat_scalar(all_ones_s, &dst_st)?;
                     let c0 = self.splat_scalar(c0_s, &dst_st)?;
-                    self.builder
+                    let res = self
+                        .builder
                         .select(dst_id, None, src_id, all_ones, c0)
-                        .map_err(|e| emit_err(format!("sext bool: {e}")))
+                        .map_err(|e| emit_err(format!("sext bool: {e}")))?;
+                    self.mask_narrow_int(dst_ty, res)
                 } else {
-                    self.builder
-                        .s_convert(dst_id, None, src_id)
-                        .map_err(|e| emit_err(format!("sext sconvert: {e}")))
+                    let sext_src = self.sext_narrow_int(src_ty, src_id)?;
+                    let wide = if src_st == dst_st {
+                        sext_src
+                    } else {
+                        self.builder
+                            .s_convert(dst_id, None, sext_src)
+                            .map_err(|e| emit_err(format!("sext sconvert: {e}")))?
+                    };
+                    self.mask_narrow_int(dst_ty, wide)
                 }
             }
-            CastOp::FPToUI => self
-                .builder
-                .convert_f_to_u(dst_id, None, src_id)
-                .map_err(|e| emit_err(format!("fptoui: {e}"))),
-            CastOp::FPToSI => self
-                .builder
-                .convert_f_to_s(dst_id, None, src_id)
-                .map_err(|e| emit_err(format!("fptosi: {e}"))),
+            CastOp::FPToUI => {
+                let res = self
+                    .builder
+                    .convert_f_to_u(dst_id, None, src_id)
+                    .map_err(|e| emit_err(format!("fptoui: {e}")))?;
+                self.mask_narrow_int(dst_ty, res)
+            }
+            CastOp::FPToSI => {
+                let res = self
+                    .builder
+                    .convert_f_to_s(dst_id, None, src_id)
+                    .map_err(|e| emit_err(format!("fptosi: {e}")))?;
+                self.mask_narrow_int(dst_ty, res)
+            }
             CastOp::UIToFP => {
                 if src_st.is_bool_or_bvec() {
                     let f1_s = if matches!(dst_st.scalar_elem(), SpvType::Float(16)) {
@@ -403,8 +462,9 @@ impl<'a> PsbEmitter<'a> {
                         .select(dst_id, None, src_id, f1, f0)
                         .map_err(|e| emit_err(format!("uitofp bool: {e}")))
                 } else {
+                    let clean = self.mask_narrow_int(src_ty, src_id)?;
                     self.builder
-                        .convert_u_to_f(dst_id, None, src_id)
+                        .convert_u_to_f(dst_id, None, clean)
                         .map_err(|e| emit_err(format!("uitofp: {e}")))
                 }
             }
@@ -426,21 +486,306 @@ impl<'a> PsbEmitter<'a> {
                         .select(dst_id, None, src_id, fm1, f0)
                         .map_err(|e| emit_err(format!("sitofp bool: {e}")))
                 } else {
+                    let sext_src = self.sext_narrow_int(src_ty, src_id)?;
                     self.builder
-                        .convert_s_to_f(dst_id, None, src_id)
+                        .convert_s_to_f(dst_id, None, sext_src)
                         .map_err(|e| emit_err(format!("sitofp: {e}")))
                 }
             }
-            CastOp::FPTrunc | CastOp::FPExt => self
-                .builder
-                .f_convert(dst_id, None, src_id)
-                .map_err(|e| emit_err(format!("fconvert: {e}"))),
-            CastOp::PtrToInt | CastOp::IntToPtr | CastOp::PtrToAddr | CastOp::AddrSpaceCast => {
-                self.builder
-                    .u_convert(dst_id, None, src_id)
-                    .map_err(|e| emit_err(format!("ptr/int cast uconvert: {e}")))
+            CastOp::FPTrunc | CastOp::FPExt => {
+                if src_st == dst_st {
+                    Ok(src_id)
+                } else {
+                    self.builder
+                        .f_convert(dst_id, None, src_id)
+                        .map_err(|e| emit_err(format!("fconvert: {e}")))
+                }
             }
-            CastOp::BitCast => self.emit_bitcast_checked(&src_st, &dst_st, src_id),
+            CastOp::PtrToInt | CastOp::IntToPtr | CastOp::PtrToAddr | CastOp::AddrSpaceCast => {
+                let clean = self.mask_narrow_int(src_ty, src_id)?;
+                let conv = if src_st == dst_st {
+                    clean
+                } else {
+                    self.builder
+                        .u_convert(dst_id, None, clean)
+                        .map_err(|e| emit_err(format!("ptr/int cast uconvert: {e}")))?
+                };
+                self.mask_narrow_int(dst_ty, conv)
+            }
+            CastOp::BitCast => self.emit_llvm_bitcast(src_ty, dst_ty, &src_st, &dst_st, src_id),
+        }
+    }
+
+    fn llvm_type_bit_width(&self, ty: TypeId) -> Option<u32> {
+        match self.module.ty(ty) {
+            LlvmType::Integer(b) => Some(*b),
+            LlvmType::Half => Some(16),
+            LlvmType::Float => Some(32),
+            LlvmType::Double => Some(64),
+            LlvmType::Vector { elem, lanes } => self.llvm_type_bit_width(*elem)?.checked_mul(*lanes),
+            _ => None,
+        }
+    }
+
+    fn emit_llvm_bitcast(
+        &mut self,
+        src_ty: TypeId,
+        dst_ty: TypeId,
+        src_st: &SpvType,
+        dst_st: &SpvType,
+        src_id: u32,
+    ) -> Result<u32, TranslateError> {
+        if src_ty == dst_ty {
+            return Ok(src_id);
+        }
+        let is_wide_vec = |ty: TypeId| {
+            matches!(self.module.ty(ty), LlvmType::Vector { lanes, .. } if *lanes > 4)
+        };
+        let needs_bitpack = src_st.is_bool_or_bvec()
+            || dst_st.is_bool_or_bvec()
+            || self.narrow_int_info(src_ty).is_some()
+            || self.narrow_int_info(dst_ty).is_some()
+            || ((is_wide_vec(src_ty) || is_wide_vec(dst_ty)) && src_st != dst_st);
+        if needs_bitpack
+            && let Some(tb) = self
+                .llvm_type_bit_width(src_ty)
+                .or_else(|| self.llvm_type_bit_width(dst_ty))
+            && tb <= 64
+        {
+            let pack_bits = if tb <= 32 { 32 } else { 64 };
+            let packed = self.pack_llvm_val_to_int(src_ty, src_id, pack_bits)?;
+            return self.unpack_int_to_llvm_val(dst_ty, packed, pack_bits);
+        }
+        self.emit_bitcast_checked(src_st, dst_st, src_id)
+    }
+
+    fn pack_llvm_val_to_int(
+        &mut self,
+        ty: TypeId,
+        val_id: u32,
+        pack_bits: u32,
+    ) -> Result<u32, TranslateError> {
+        let pack_st = SpvType::Int(pack_bits);
+        let pack_ty = self.spv_type_id(&pack_st);
+        match self.module.ty(ty).clone() {
+            LlvmType::Integer(1) => {
+                let c1 = self.const_int(pack_bits, 1);
+                let c0 = self.const_int(pack_bits, 0);
+                self.builder
+                    .select(pack_ty, None, val_id, c1, c0)
+                    .map_err(|e| emit_err(format!("bitpack i1 select: {e}")))
+            }
+            LlvmType::Integer(bits) => {
+                let clean = self.mask_narrow_int(ty, val_id)?;
+                let storage = spv_storage_int_bits(bits).unwrap_or(32);
+                if storage == pack_bits {
+                    Ok(clean)
+                } else {
+                    self.builder
+                        .u_convert(pack_ty, None, clean)
+                        .map_err(|e| emit_err(format!("bitpack i{bits} uconvert: {e}")))
+                }
+            }
+            LlvmType::Half => {
+                let u16_ty = self.spv_type_id(&SpvType::Int(16));
+                let raw = self
+                    .builder
+                    .bitcast(u16_ty, None, val_id)
+                    .map_err(|e| emit_err(format!("bitpack half bc: {e}")))?;
+                self.builder
+                    .u_convert(pack_ty, None, raw)
+                    .map_err(|e| emit_err(format!("bitpack half uconvert: {e}")))
+            }
+            LlvmType::Float => {
+                let u32_ty = self.spv_type_id(&SpvType::u32());
+                let raw = self
+                    .builder
+                    .bitcast(u32_ty, None, val_id)
+                    .map_err(|e| emit_err(format!("bitpack f32 bc: {e}")))?;
+                if pack_bits == 32 {
+                    Ok(raw)
+                } else {
+                    self.builder
+                        .u_convert(pack_ty, None, raw)
+                        .map_err(|e| emit_err(format!("bitpack f32 uconvert: {e}")))
+                }
+            }
+            LlvmType::Vector { elem, lanes: 1 } => self.pack_llvm_val_to_int(elem, val_id, pack_bits),
+            LlvmType::Vector { elem, lanes } if lanes <= 4 => {
+                let elem_bits = self
+                    .llvm_type_bit_width(elem)
+                    .ok_or_else(|| emit_err("bitpack vector element has no bit width"))?;
+                let elem_st = self.lower_llvm_type(elem, Provenance::Unknown)?;
+                let elem_ty_id = self.spv_type_id(&elem_st);
+                let mut acc = self.const_int(pack_bits, 0);
+                for i in 0..lanes {
+                    let lane_val = self
+                        .builder
+                        .composite_extract(elem_ty_id, None, val_id, [i])
+                        .map_err(|e| emit_err(format!("bitpack vec extract lane {i}: {e}")))?;
+                    let lane_packed = self.pack_llvm_val_to_int(elem, lane_val, pack_bits)?;
+                    let part = if i == 0 {
+                        lane_packed
+                    } else {
+                        let sh = self.const_int(pack_bits, u64::from(i * elem_bits));
+                        self.builder
+                            .shift_left_logical(pack_ty, None, lane_packed, sh)
+                            .map_err(|e| emit_err(format!("bitpack vec shl lane {i}: {e}")))?
+                    };
+                    acc = if i == 0 {
+                        part
+                    } else {
+                        self.builder
+                            .bitwise_or(pack_ty, None, acc, part)
+                            .map_err(|e| emit_err(format!("bitpack vec or lane {i}: {e}")))?
+                    };
+                }
+                Ok(acc)
+            }
+            LlvmType::Vector { .. } => {
+                let st = self.lower_llvm_type(ty, Provenance::Unknown)?;
+                match st {
+                    SpvType::Int(32) => {
+                        if pack_bits == 32 {
+                            Ok(val_id)
+                        } else {
+                            self.builder
+                                .u_convert(pack_ty, None, val_id)
+                                .map_err(|e| emit_err(format!("bitpack wide u32->u64: {e}")))
+                        }
+                    }
+                    SpvType::Vector(elem, 2) if matches!(*elem, SpvType::Int(32)) => {
+                        let packed64 = self.emit_bitcast_checked(&SpvType::Vector(elem, 2), &SpvType::u64(), val_id)?;
+                        if pack_bits == 64 {
+                            Ok(packed64)
+                        } else {
+                            self.builder
+                                .u_convert(pack_ty, None, packed64)
+                                .map_err(|e| emit_err(format!("bitpack wide v2u32->u32: {e}")))
+                        }
+                    }
+                    other => Err(emit_err(format!(
+                        "unsupported bitpack source wide vector {other:?}"
+                    ))),
+                }
+            }
+            other => Err(emit_err(format!("unsupported bitpack source type {other:?}"))),
+        }
+    }
+
+    fn unpack_int_to_llvm_val(
+        &mut self,
+        ty: TypeId,
+        packed_id: u32,
+        pack_bits: u32,
+    ) -> Result<u32, TranslateError> {
+        let pack_st = SpvType::Int(pack_bits);
+        let pack_ty = self.spv_type_id(&pack_st);
+        match self.module.ty(ty).clone() {
+            LlvmType::Integer(1) => {
+                let bty = self.spv_type_id(&SpvType::Bool);
+                let c1 = self.const_int(pack_bits, 1);
+                let c0 = self.const_int(pack_bits, 0);
+                let bit = self
+                    .builder
+                    .bitwise_and(pack_ty, None, packed_id, c1)
+                    .map_err(|e| emit_err(format!("bitunpack i1 and: {e}")))?;
+                self.builder
+                    .i_not_equal(bty, None, bit, c0)
+                    .map_err(|e| emit_err(format!("bitunpack i1 ne: {e}")))
+            }
+            LlvmType::Integer(bits) => {
+                let storage = spv_storage_int_bits(bits).unwrap_or(32);
+                let raw = if storage == pack_bits {
+                    packed_id
+                } else {
+                    let dst_ty = self.spv_type_id(&SpvType::Int(storage));
+                    self.builder
+                        .u_convert(dst_ty, None, packed_id)
+                        .map_err(|e| emit_err(format!("bitunpack i{bits} uconvert: {e}")))?
+                };
+                self.mask_narrow_int(ty, raw)
+            }
+            LlvmType::Half => {
+                let u16_ty = self.spv_type_id(&SpvType::Int(16));
+                let f16_ty = self.spv_type_id(&SpvType::Float(16));
+                let raw = self
+                    .builder
+                    .u_convert(u16_ty, None, packed_id)
+                    .map_err(|e| emit_err(format!("bitunpack half uconvert: {e}")))?;
+                self.builder
+                    .bitcast(f16_ty, None, raw)
+                    .map_err(|e| emit_err(format!("bitunpack half bc: {e}")))
+            }
+            LlvmType::Float => {
+                let u32_ty = self.spv_type_id(&SpvType::u32());
+                let f32_ty = self.spv_type_id(&SpvType::f32());
+                let raw = if pack_bits == 32 {
+                    packed_id
+                } else {
+                    self.builder
+                        .u_convert(u32_ty, None, packed_id)
+                        .map_err(|e| emit_err(format!("bitunpack f32 uconvert: {e}")))?
+                };
+                self.builder
+                    .bitcast(f32_ty, None, raw)
+                    .map_err(|e| emit_err(format!("bitunpack f32 bc: {e}")))
+            }
+            LlvmType::Vector { elem, lanes: 1 } => {
+                self.unpack_int_to_llvm_val(elem, packed_id, pack_bits)
+            }
+            LlvmType::Vector { elem, lanes } if lanes <= 4 => {
+                let elem_bits = self
+                    .llvm_type_bit_width(elem)
+                    .ok_or_else(|| emit_err("bitunpack vector element has no bit width"))?;
+                let mut comps = Vec::with_capacity(lanes as usize);
+                for i in 0..lanes {
+                    let shifted = if i == 0 {
+                        packed_id
+                    } else {
+                        let sh = self.const_int(pack_bits, u64::from(i * elem_bits));
+                        self.builder
+                            .shift_right_logical(pack_ty, None, packed_id, sh)
+                            .map_err(|e| emit_err(format!("bitunpack vec shr lane {i}: {e}")))?
+                    };
+                    comps.push(self.unpack_int_to_llvm_val(elem, shifted, pack_bits)?);
+                }
+                let dst_st = self.lower_llvm_type(ty, Provenance::Unknown)?;
+                let dst_ty_id = self.spv_type_id(&dst_st);
+                self.builder
+                    .composite_construct(dst_ty_id, None, comps)
+                    .map_err(|e| emit_err(format!("bitunpack vec construct: {e}")))
+            }
+            LlvmType::Vector { .. } => {
+                let st = self.lower_llvm_type(ty, Provenance::Unknown)?;
+                match st {
+                    SpvType::Int(32) => {
+                        if pack_bits == 32 {
+                            Ok(packed_id)
+                        } else {
+                            let u32_ty = self.spv_type_id(&SpvType::u32());
+                            self.builder
+                                .u_convert(u32_ty, None, packed_id)
+                                .map_err(|e| emit_err(format!("bitunpack wide u64->u32: {e}")))
+                        }
+                    }
+                    SpvType::Vector(elem, 2) if matches!(*elem, SpvType::Int(32)) => {
+                        let p64 = if pack_bits == 64 {
+                            packed_id
+                        } else {
+                            let u64_ty = self.spv_type_id(&SpvType::u64());
+                            self.builder
+                                .u_convert(u64_ty, None, packed_id)
+                                .map_err(|e| emit_err(format!("bitunpack wide u32->u64: {e}")))?
+                        };
+                        self.emit_bitcast_checked(&SpvType::u64(), &SpvType::Vector(elem, 2), p64)
+                    }
+                    other => Err(emit_err(format!(
+                        "unsupported bitunpack target wide vector {other:?}"
+                    ))),
+                }
+            }
+            other => Err(emit_err(format!("unsupported bitunpack target type {other:?}"))),
         }
     }
 
@@ -765,18 +1110,37 @@ impl<'a> PsbEmitter<'a> {
                 }
             };
         }
+        let (eff_l, eff_r) = if self.narrow_int_info(op_ty).is_some() {
+            match pred {
+                ICmpPred::Sgt | ICmpPred::Sge | ICmpPred::Slt | ICmpPred::Sle => (
+                    self.sext_narrow_int(op_ty, l)?,
+                    self.sext_narrow_int(op_ty, r)?,
+                ),
+                ICmpPred::Eq
+                | ICmpPred::Ne
+                | ICmpPred::Ugt
+                | ICmpPred::Uge
+                | ICmpPred::Ult
+                | ICmpPred::Ule => (
+                    self.mask_narrow_int(op_ty, l)?,
+                    self.mask_narrow_int(op_ty, r)?,
+                ),
+            }
+        } else {
+            (l, r)
+        };
         let b = &mut self.builder;
         match pred {
-            ICmpPred::Eq => b.i_equal(res_id, None, l, r),
-            ICmpPred::Ne => b.i_not_equal(res_id, None, l, r),
-            ICmpPred::Ugt => b.u_greater_than(res_id, None, l, r),
-            ICmpPred::Uge => b.u_greater_than_equal(res_id, None, l, r),
-            ICmpPred::Ult => b.u_less_than(res_id, None, l, r),
-            ICmpPred::Ule => b.u_less_than_equal(res_id, None, l, r),
-            ICmpPred::Sgt => b.s_greater_than(res_id, None, l, r),
-            ICmpPred::Sge => b.s_greater_than_equal(res_id, None, l, r),
-            ICmpPred::Slt => b.s_less_than(res_id, None, l, r),
-            ICmpPred::Sle => b.s_less_than_equal(res_id, None, l, r),
+            ICmpPred::Eq => b.i_equal(res_id, None, eff_l, eff_r),
+            ICmpPred::Ne => b.i_not_equal(res_id, None, eff_l, eff_r),
+            ICmpPred::Ugt => b.u_greater_than(res_id, None, eff_l, eff_r),
+            ICmpPred::Uge => b.u_greater_than_equal(res_id, None, eff_l, eff_r),
+            ICmpPred::Ult => b.u_less_than(res_id, None, eff_l, eff_r),
+            ICmpPred::Ule => b.u_less_than_equal(res_id, None, eff_l, eff_r),
+            ICmpPred::Sgt => b.s_greater_than(res_id, None, eff_l, eff_r),
+            ICmpPred::Sge => b.s_greater_than_equal(res_id, None, eff_l, eff_r),
+            ICmpPred::Slt => b.s_less_than(res_id, None, eff_l, eff_r),
+            ICmpPred::Sle => b.s_less_than_equal(res_id, None, eff_l, eff_r),
         }
         .map_err(|e| emit_err(format!("icmp {pred:?}: {e}")))
     }
@@ -981,17 +1345,17 @@ impl<'a> PsbEmitter<'a> {
                     .i_not_equal(bty, None, bit, c0)
                     .map_err(|e| emit_err(format!("wide extract i1 ne: {e}")))
             }
-            LlvmType::Integer(8) => {
-                let u8_ty = self.spv_type_id(&SpvType::Int(8));
-                self.builder
-                    .u_convert(u8_ty, None, idx_val)
-                    .map_err(|e| emit_err(format!("wide extract i8: {e}")))
-            }
-            LlvmType::Integer(16) => {
-                let u16_ty = self.spv_type_id(&SpvType::Int(16));
-                self.builder
-                    .u_convert(u16_ty, None, idx_val)
-                    .map_err(|e| emit_err(format!("wide extract i16: {e}")))
+            LlvmType::Integer(bits) if (2..=64).contains(bits) => {
+                let storage = spv_storage_int_bits(*bits).unwrap();
+                let conv = if storage == 32 {
+                    idx_val
+                } else {
+                    let dst_ty = self.spv_type_id(&SpvType::Int(storage));
+                    self.builder
+                        .u_convert(dst_ty, None, idx_val)
+                        .map_err(|e| emit_err(format!("wide extract i{bits}: {e}")))?
+                };
+                self.mask_narrow_int(res_ty, conv)
             }
             LlvmType::Half => {
                 let u16_ty = self.spv_type_id(&SpvType::Int(16));
@@ -1125,19 +1489,33 @@ impl<'a> PsbEmitter<'a> {
         idx: &Operand,
         fn_ctx: &FnEmitCtx<'_>,
     ) -> Result<u32, TranslateError> {
-        let bits = idx
-            .ty(fn_ctx.func)
+        let idx_ty_opt = idx.ty(fn_ctx.func);
+        let bits = idx_ty_opt
             .map(|t| match self.module.ty(t) {
                 LlvmType::Integer(b) => *b,
                 _ => 32,
             })
             .unwrap_or(32);
-        if bits == 32 {
-            return Ok(idx_id);
-        }
         let u32_ty = self.spv_type_id(&SpvType::u32());
+        if bits == 1 {
+            let c1 = self.const_u32(1);
+            let c0 = self.const_u32(0);
+            return self
+                .builder
+                .select(u32_ty, None, idx_id, c1, c0)
+                .map_err(|e| emit_err(format!("coerce_idx_u32 i1: {e}")));
+        }
+        let clean = if let Some(t) = idx_ty_opt {
+            self.mask_narrow_int(t, idx_id)?
+        } else {
+            idx_id
+        };
+        let storage = spv_storage_int_bits(bits).unwrap_or(32);
+        if storage == 32 {
+            return Ok(clean);
+        }
         self.builder
-            .u_convert(u32_ty, None, idx_id)
+            .u_convert(u32_ty, None, clean)
             .map_err(|e| emit_err(format!("coerce_idx_u32: {e}")))
     }
 
@@ -1288,8 +1666,62 @@ impl<'a> PsbEmitter<'a> {
             let s = self.emit_operand(fn_ctx, &args[2], Provenance::Unknown)?;
             return Ok(Some(self.emit_funnel_shift(&st, is_left, a, b, s)?));
         }
+        if name.starts_with("llvm.scmp.") || name.starts_with("llvm.ucmp.") {
+            let is_signed = name.starts_with("llvm.scmp.");
+            let arg_ty = args[0]
+                .ty(fn_ctx.func)
+                .ok_or_else(|| emit_err(format!("{name}: missing operand type")))?;
+            let a = self.emit_operand(fn_ctx, &args[0], Provenance::Unknown)?;
+            let b = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+            let gt = self.emit_icmp_ids(
+                if is_signed {
+                    ICmpPred::Sgt
+                } else {
+                    ICmpPred::Ugt
+                },
+                arg_ty,
+                Provenance::Unknown,
+                a,
+                b,
+            )?;
+            let lt = self.emit_icmp_ids(
+                if is_signed {
+                    ICmpPred::Slt
+                } else {
+                    ICmpPred::Ult
+                },
+                arg_ty,
+                Provenance::Unknown,
+                a,
+                b,
+            )?;
+            let ret_llvm_bits = match self.module.ty(ret_ty) {
+                LlvmType::Integer(bits) => *bits,
+                LlvmType::Vector { elem, .. } => match self.module.ty(*elem) {
+                    LlvmType::Integer(bits) => *bits,
+                    _ => 32,
+                },
+                _ => 32,
+            };
+            let c1_s = self.const_int(ret_llvm_bits, 1);
+            let c0_s = self.const_int(ret_llvm_bits, 0);
+            let cm1_s = self.const_int(ret_llvm_bits, u64::MAX);
+            let c1 = self.splat_scalar(c1_s, &st)?;
+            let c0 = self.splat_scalar(c0_s, &st)?;
+            let cm1 = self.splat_scalar(cm1_s, &st)?;
+            let lt_or_eq = self
+                .builder
+                .select(st_id, None, lt, cm1, c0)
+                .map_err(|e| emit_err(format!("{name} select lt: {e}")))?;
+            let res = self
+                .builder
+                .select(st_id, None, gt, c1, lt_or_eq)
+                .map_err(|e| emit_err(format!("{name} select gt: {e}")))?;
+            return Ok(Some(res));
+        }
         if name.starts_with("llvm.ctpop.") {
             let x = self.emit_operand(fn_ctx, &args[0], Provenance::Unknown)?;
+            let x = self.mask_narrow_int(ret_ty, x)?;
             return Ok(Some(self.emit_popcount(&st, x)?));
         }
         if name.starts_with("llvm.ctlz.") {
@@ -1310,26 +1742,38 @@ impl<'a> PsbEmitter<'a> {
         }
         if name.starts_with("llvm.abs.") {
             let x = self.emit_operand(fn_ctx, &args[0], Provenance::Unknown)?;
-            return Ok(Some(self.glsl_op(st_id, GlslStd450Op::SAbs, &[x])?));
+            let x = self.sext_narrow_int(ret_ty, x)?;
+            let res = self.glsl_op(st_id, GlslStd450Op::SAbs, &[x])?;
+            return Ok(Some(self.mask_narrow_int(ret_ty, res)?));
         }
         if name.starts_with("llvm.smin.") {
             let a = self.emit_operand(fn_ctx, &args[0], Provenance::Unknown)?;
             let b = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
-            return Ok(Some(self.glsl_op(st_id, GlslStd450Op::SMin, &[a, b])?));
+            let a = self.sext_narrow_int(ret_ty, a)?;
+            let b = self.sext_narrow_int(ret_ty, b)?;
+            let res = self.glsl_op(st_id, GlslStd450Op::SMin, &[a, b])?;
+            return Ok(Some(self.mask_narrow_int(ret_ty, res)?));
         }
         if name.starts_with("llvm.smax.") {
             let a = self.emit_operand(fn_ctx, &args[0], Provenance::Unknown)?;
             let b = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
-            return Ok(Some(self.glsl_op(st_id, GlslStd450Op::SMax, &[a, b])?));
+            let a = self.sext_narrow_int(ret_ty, a)?;
+            let b = self.sext_narrow_int(ret_ty, b)?;
+            let res = self.glsl_op(st_id, GlslStd450Op::SMax, &[a, b])?;
+            return Ok(Some(self.mask_narrow_int(ret_ty, res)?));
         }
         if name.starts_with("llvm.umin.") {
             let a = self.emit_operand(fn_ctx, &args[0], Provenance::Unknown)?;
             let b = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+            let a = self.mask_narrow_int(ret_ty, a)?;
+            let b = self.mask_narrow_int(ret_ty, b)?;
             return Ok(Some(self.glsl_op(st_id, GlslStd450Op::UMin, &[a, b])?));
         }
         if name.starts_with("llvm.umax.") {
             let a = self.emit_operand(fn_ctx, &args[0], Provenance::Unknown)?;
             let b = self.emit_operand(fn_ctx, &args[1], Provenance::Unknown)?;
+            let a = self.mask_narrow_int(ret_ty, a)?;
+            let b = self.mask_narrow_int(ret_ty, b)?;
             return Ok(Some(self.glsl_op(st_id, GlslStd450Op::UMax, &[a, b])?));
         }
         if name.starts_with("llvm.minnum.") || name.starts_with("llvm.minimum.") {
@@ -2552,9 +2996,10 @@ impl<'a> PsbEmitter<'a> {
             match this.module.ty(ret_ty) {
                 LlvmType::Integer(1) => Ok(b_id),
                 LlvmType::Integer(bits) => {
-                    let dst_ty = this.spv_type_id(&SpvType::Int(*bits));
-                    let c1 = this.const_int(*bits, 1);
-                    let c0 = this.const_int(*bits, 0);
+                    let storage = spv_storage_int_bits(*bits).unwrap_or(32);
+                    let dst_ty = this.spv_type_id(&SpvType::Int(storage));
+                    let c1 = this.const_int(storage, 1);
+                    let c0 = this.const_int(storage, 0);
                     this.builder
                         .select(dst_ty, None, b_id, c1, c0)
                         .map_err(|e| emit_err(format!("{name} bool select: {e}")))

@@ -1132,4 +1132,123 @@ kernel void fc_specialize_test(
         validate_spirv_vulkan13(&art.name, &art.words)
             .expect("specialized cycles_metal_integrator_reset must pass spirv-val");
     }
+
+    #[test]
+    fn cycles_clang23_real_bc_all_kernels_emit_and_validate_spirv_vulkan13() {
+        let dir = std::path::Path::new("/home/gast/.cache/agent-tmp/cycles-clang23");
+        if !dir.is_dir() {
+            eprintln!("skipping real Clang 23 Cycles .bc test (directory not present)");
+            return;
+        }
+        let mut bc_paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .expect("read cycles-clang23 dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("bc"))
+            .collect();
+        bc_paths.sort();
+        if bc_paths.is_empty() {
+            eprintln!("skipping real Clang 23 Cycles .bc test (no .bc files present)");
+            return;
+        }
+
+        let mut total_passed = 0usize;
+        let mut total_kernels = 0usize;
+        let mut all_failures: Vec<(String, String)> = Vec::new();
+
+        for path in &bc_paths {
+            let bc = std::fs::read(path).expect("read .bc file");
+            let mut module = decode_bitcode(&bc)
+                .unwrap_or_else(|e| panic!("decode_bitcode failed for {}: {e}", path.display()));
+            unsink_mixed_pointer_loads(&mut module).unwrap_or_else(|e| {
+                panic!("unsink_mixed_pointer_loads failed for {}: {e}", path.display())
+            });
+
+            let non_pow2_widths: std::collections::BTreeSet<u32> = module
+                .types
+                .iter()
+                .filter_map(|t| match t {
+                    LlvmType::Integer(b) if !matches!(b, 1 | 8 | 16 | 32 | 64) => Some(*b),
+                    _ => None,
+                })
+                .collect();
+            let decls: std::collections::BTreeSet<String> = module
+                .functions
+                .iter()
+                .filter(|f| f.is_declaration)
+                .map(|f| f.name.clone())
+                .collect();
+            let kernel_names: Vec<String> =
+                module.kernels().map(|f| f.name.clone()).collect();
+            eprintln!(
+                "=== {} ({} kernels, non-pow2 ints={:?}, {} decls) ===",
+                path.file_name().unwrap().to_string_lossy(),
+                kernel_names.len(),
+                non_pow2_widths,
+                decls.len()
+            );
+            for d in &decls {
+                if d.starts_with("llvm.") {
+                    eprintln!("  decl: {d}");
+                }
+            }
+
+            let filter: Option<String> = std::env::var("CLANG23_KERNEL_FILTER").ok();
+            let mut passed = 0usize;
+            for name in &kernel_names {
+                if let Some(ref flt) = filter
+                    && !name.contains(flt.as_str())
+                {
+                    continue;
+                }
+                total_kernels += 1;
+                match translate_llvm_psb_kernel(&module, name) {
+                    Ok(art) => match validate_spirv_vulkan13(&art.name, &art.words) {
+                        Ok(()) => {
+                            passed += 1;
+                            total_passed += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("FAIL(val)  {name}: {e}");
+                            if filter.is_some()
+                                && let Ok(dis) = disassemble_spirv(&art.words)
+                            {
+                                for (ln, line) in dis.lines().enumerate() {
+                                    if line.contains("%2744")
+                                        || line.contains("%2885")
+                                        || line.contains("%2566")
+                                        || line.contains("%2501")
+                                    {
+                                        eprintln!("  L{}: {}", ln + 1, line);
+                                    }
+                                }
+                            }
+                            all_failures.push((name.clone(), e));
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("FAIL(emit) {name}: {e}");
+                        all_failures.push((name.clone(), e.to_string()));
+                    }
+                }
+            }
+            eprintln!(
+                "=== {}: {}/{} passed ===",
+                path.file_name().unwrap().to_string_lossy(),
+                passed,
+                kernel_names.len()
+            );
+        }
+
+        eprintln!(
+            "Clang 23 real .bc summary: {total_passed}/{total_kernels} passed ({} failures)",
+            all_failures.len()
+        );
+        assert!(
+            all_failures.is_empty(),
+            "{} of {} real Clang 23 kernels failed (first 10): {:#?}",
+            all_failures.len(),
+            total_kernels,
+            &all_failures[..all_failures.len().min(10)]
+        );
+    }
 }
