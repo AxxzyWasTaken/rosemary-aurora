@@ -1203,8 +1203,8 @@ fn linked_functions_intersection_function_descriptor_and_ift_gpu_buffer() {
         assert_eq!(send_number_result(h_a, "device"), device as u64);
         let id_a = object::body_ref::<FunctionHandle>(h_a).function_id;
         let id_b = object::body_ref::<FunctionHandle>(h_b).function_id;
-        assert_eq!(id_a, 1);
-        assert_eq!(id_b, 2);
+        assert_eq!(id_a, metal_translate::intersection_fn_id("isect_a"));
+        assert_eq!(id_b, metal_translate::intersection_fn_id("isect_b"));
 
         // Create MTLIntersectionFunctionTable and populate functions + buffers.
         let ift_desc = send(

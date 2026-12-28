@@ -5,8 +5,9 @@ typedef _Float16 half;
 #define kernel extern "C" __attribute__((used))
 #define device
 #define constant const
-#define threadgroup __attribute__((address_space(3)))
 #define thread
+#define threadgroup __attribute__((address_space(3)))
+#define ray_data
 
 #ifndef __METAL_VERSION__
 #define __METAL_VERSION__ 310
@@ -214,6 +215,19 @@ namespace metal {
                   v.x * m.cols[2].x + v.y * m.cols[2].y + v.z * m.cols[2].z};
   }
 
+  struct float4x3 {
+    float3 cols[4];
+    float4x3() = default;
+    float4x3(const float4x3 &) = default;
+    float4x3 &operator=(const float4x3 &) = default;
+    float4x3(float3 c0, float3 c1, float3 c2, float3 c3) : cols{c0, c1, c2, c3} {}
+    float3 &operator[](int i) { return cols[i]; }
+    const float3 &operator[](int i) const { return cols[i]; }
+  };
+  inline float3 operator*(const float4x3 &m, float4 v) {
+    return m.cols[0] * v.x + m.cols[1] * v.y + m.cols[2] * v.z + m.cols[3] * v.w;
+  }
+
   struct simd_vote {
     using vote_t = uint64_t;
     vote_t bits;
@@ -316,3 +330,5 @@ bool atomic_compare_exchange_weak_explicit(metal::atomic_float *, float *, float
 bool atomic_compare_exchange_weak_explicit(metal::atomic_int *, int *, int, metal::memory_order, metal::memory_order);
 void atomic_store_explicit(__attribute__((address_space(3))) metal::atomic_int *, int, metal::memory_order);
 int atomic_load_explicit(__attribute__((address_space(3))) metal::atomic_int *, metal::memory_order);
+
+#include <metal_raytracing>

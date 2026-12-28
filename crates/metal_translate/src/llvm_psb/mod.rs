@@ -392,6 +392,39 @@ kernel void mixed_ptr_load(device const float *dev_buf [[buffer(0)]],
         }
     }
 
+    fn disassemble_spirv(words: &[u32]) -> Result<String, String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut child = Command::new("/usr/bin/spirv-dis")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn /usr/bin/spirv-dis: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&bytes)
+                .map_err(|e| format!("failed to write spirv to spirv-dis stdin: {e}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting for spirv-dis: {e}"))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(format!(
+                "spirv-dis failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        }
+    }
+
     #[test]
     fn emits_and_validates_synthetic_cycles_abi_kernels() {
         let msl = r#"
@@ -475,7 +508,13 @@ kernel void simple_dispatch_bounds(
             "expected uses_atomic_float_add=true"
         );
         assert!(a1.uses_subgroups, "expected uses_subgroups=true");
+        assert!(!a1.uses_ray_query, "expected uses_ray_query=false");
         validate_spirv_vulkan13(&a1.name, &a1.words).expect("synthetic_psb_abi must pass spirv-val");
+        let dis1 = disassemble_spirv(&a1.words).expect("spirv-dis should succeed");
+        assert!(
+            !dis1.contains("RayQueryKHR") && !dis1.contains("SPV_KHR_ray_query"),
+            "non-RT kernel must not emit RayQueryKHR capability or extension"
+        );
 
         let a2 = lib
             .translate_kernel("simple_dispatch_bounds")
@@ -485,8 +524,360 @@ kernel void simple_dispatch_bounds(
             !a2.uses_bindless_textures,
             "expected uses_bindless_textures=false"
         );
+        assert!(!a2.uses_ray_query, "expected uses_ray_query=false");
         validate_spirv_vulkan13(&a2.name, &a2.words)
             .expect("simple_dispatch_bounds must pass spirv-val");
+    }
+
+    #[test]
+    fn metalrt_opaque_fast_path_emits_and_validates_spirv() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct HitOut {
+    uint hit_type;
+    uint prim_id;
+    uint geom_id;
+    uint inst_id;
+    uint user_inst_id;
+    uint front_facing;
+    float dist;
+    float u;
+    float v;
+    float xform_sum;
+};
+
+kernel void rt_opaque_closest(
+    instance_acceleration_structure accel_struct [[buffer(0)]],
+    device const float4 *rays [[buffer(1)]],
+    device HitOut *out [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ray r;
+    r.origin = rays[gid * 2].xyz;
+    r.direction = rays[gid * 2 + 1].xyz;
+    r.min_distance = 0.001f;
+    r.max_distance = 1000.0f;
+
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    inter.accept_any_intersection(false);
+    inter.set_triangle_cull_mode(triangle_cull_mode::back);
+
+    auto res = inter.intersect(r, accel_struct, 0xFFu);
+    HitOut h;
+    h.hit_type = uint(res.type);
+    h.prim_id = res.primitive_id;
+    h.geom_id = res.geometry_id;
+    h.inst_id = res.instance_id;
+    h.user_inst_id = res.user_instance_id;
+    h.front_facing = res.triangle_front_facing ? 1u : 0u;
+    h.dist = res.distance;
+    h.u = res.triangle_barycentric_coord.x;
+    h.v = res.triangle_barycentric_coord.y;
+    float3 p_world = res.object_to_world_transform * float4(1.0f, 2.0f, 3.0f, 1.0f);
+    float3 p_obj = res.world_to_object_transform * float4(p_world.x, p_world.y, p_world.z, 1.0f);
+    h.xform_sum = p_obj.x + p_obj.y + p_obj.z;
+    out[gid] = h;
+}
+"#;
+        let lib = compile_msl_psb_library(msl, &[]).expect("rt_opaque_closest should compile");
+        assert_eq!(lib.kernel_names(), &["rt_opaque_closest"]);
+        let art = lib
+            .translate_kernel("rt_opaque_closest")
+            .expect("rt_opaque_closest should emit SPIR-V");
+        assert!(art.uses_ray_query, "expected uses_ray_query=true");
+        validate_spirv_vulkan13(&art.name, &art.words)
+            .expect("rt_opaque_closest must pass spirv-val --target-env vulkan1.3");
+        let dis = disassemble_spirv(&art.words).expect("spirv-dis should succeed");
+        for needle in [
+            "OpCapability RayQueryKHR",
+            "OpExtension \"SPV_KHR_ray_query\"",
+            "OpTypeAccelerationStructureKHR",
+            "OpTypeRayQueryKHR",
+            "OpConvertUToAccelerationStructureKHR",
+            "OpRayQueryInitializeKHR",
+            "OpRayQueryProceedKHR",
+            "OpRayQueryGetIntersectionTypeKHR",
+            "OpRayQueryGetIntersectionTKHR",
+            "OpRayQueryGetIntersectionBarycentricsKHR",
+            "OpRayQueryGetIntersectionFrontFaceKHR",
+            "OpRayQueryGetIntersectionPrimitiveIndexKHR",
+            "OpRayQueryGetIntersectionGeometryIndexKHR",
+            "OpRayQueryGetIntersectionInstanceIdKHR",
+            "OpRayQueryGetIntersectionInstanceCustomIndexKHR",
+            "OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR",
+            "OpRayQueryGetIntersectionObjectToWorldKHR",
+            "OpRayQueryGetIntersectionWorldToObjectKHR",
+        ] {
+            assert!(
+                dis.contains(needle),
+                "expected `{needle}` in rt_opaque_closest SPIR-V:\n{dis}"
+            );
+        }
+        assert!(
+            !dis.contains("OpRayQueryConfirmIntersectionKHR"),
+            "opaque fast-path should not emit candidate OpRayQueryConfirmIntersectionKHR"
+        );
+        assert!(
+            !dis.contains("OpRayQueryGenerateIntersectionKHR"),
+            "opaque fast-path should not emit OpRayQueryGenerateIntersectionKHR"
+        );
+    }
+
+    #[test]
+    fn metalrt_non_opaque_ift_triangle_intersection_emits_and_validates_spirv() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct CustomPayload {
+    float alpha_acc;
+    uint visited;
+};
+
+struct TriFilterResult {
+    bool accept [[accept_intersection]];
+    bool continue_search [[continue_search]];
+};
+
+// Kernel intentionally placed BEFORE [[intersection(...)]] handler (Cycles source layout).
+kernel void rt_non_opaque_ift(
+    instance_acceleration_structure accel_struct [[buffer(0)]],
+    intersection_function_table<triangle_data, instancing> ift [[buffer(1)]],
+    device const float4 *rays [[buffer(2)]],
+    device float4 *out [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ray r;
+    r.origin = rays[gid * 2].xyz;
+    r.direction = rays[gid * 2 + 1].xyz;
+    r.min_distance = 0.001f;
+    r.max_distance = 500.0f;
+
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::non_opaque);
+    inter.accept_any_intersection(false);
+
+    CustomPayload payload;
+    payload.alpha_acc = 1.0f;
+    payload.visited = 0u;
+
+    auto res = inter.intersect(r, accel_struct, 0xFFu, ift, payload);
+    out[gid] = float4(
+        res.type == intersection_type::triangle ? res.distance : -1.0f,
+        payload.alpha_acc,
+        float(payload.visited),
+        float(res.user_instance_id));
+}
+
+[[intersection(triangle, triangle_data, instancing)]]
+TriFilterResult custom_alpha_filter(
+    device const float *opacity_table [[buffer(0)]],
+    ray_data CustomPayload &payload [[payload]],
+    uint user_inst [[user_instance_id]],
+    uint prim_id [[primitive_id]],
+    uint geom_id [[geometry_id]],
+    uint inst_id [[instance_id]],
+    float2 bary [[barycentric_coord]],
+    bool front_facing [[front_facing]],
+    float ray_t [[distance]])
+{
+    TriFilterResult result;
+    payload.visited += 1u;
+    float alpha = opacity_table[(user_inst + prim_id + geom_id + inst_id) & 1023u];
+    float weight = front_facing ? bary.x : bary.y;
+    payload.alpha_acc *= (1.0f - alpha * weight);
+    if (alpha > 0.5f && ray_t > 0.01f) {
+        result.accept = true;
+        result.continue_search = false;
+    } else {
+        result.accept = false;
+    }
+    return result;
+}
+"#;
+        let lib = compile_msl_psb_library(msl, &[]).expect("rt_non_opaque_ift should compile");
+        assert_eq!(
+            lib.kernel_names(),
+            &["rt_non_opaque_ift"],
+            "[[intersection(...)]] helper must not be exported as a compute kernel"
+        );
+        let art = lib
+            .translate_kernel("rt_non_opaque_ift")
+            .expect("rt_non_opaque_ift should emit SPIR-V");
+        assert!(art.uses_ray_query, "expected uses_ray_query=true");
+        validate_spirv_vulkan13(&art.name, &art.words)
+            .expect("rt_non_opaque_ift must pass spirv-val --target-env vulkan1.3");
+        let dis = disassemble_spirv(&art.words).expect("spirv-dis should succeed");
+        for needle in [
+            "OpCapability RayQueryKHR",
+            "OpRayQueryInitializeKHR",
+            "OpRayQueryProceedKHR",
+            "OpRayQueryConfirmIntersectionKHR",
+            "OpRayQueryTerminateKHR",
+            "OpRayQueryGetIntersectionInstanceCustomIndexKHR",
+            "OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR",
+        ] {
+            assert!(
+                dis.contains(needle),
+                "expected `{needle}` in rt_non_opaque_ift SPIR-V:\n{dis}"
+            );
+        }
+    }
+
+    #[test]
+    fn metalrt_bounding_box_procedural_intersection_emits_and_validates_spirv() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct ProceduralResult {
+    bool accept [[accept_intersection]];
+    bool continue_search [[continue_search]];
+    float distance [[distance]];
+};
+
+[[intersection(bounding_box, triangle_data, instancing)]]
+ProceduralResult sphere_intersect(
+    device const float4 *spheres [[buffer(0)]],
+    float3 ray_origin [[origin]],
+    float3 ray_direction [[direction]],
+    float min_distance [[min_distance]],
+    float max_distance [[max_distance]],
+    uint prim_id [[primitive_id]],
+    uint user_inst [[user_instance_id]])
+{
+    ProceduralResult res;
+    float4 sph = spheres[(user_inst + prim_id) & 255u];
+    float3 oc = ray_origin - sph.xyz;
+    float b = dot(oc, ray_direction);
+    float c = dot(oc, oc) - sph.w * sph.w;
+    float disc = b * b - c;
+    if (disc >= 0.0f) {
+        float t = -b - sqrt(disc);
+        if (t >= min_distance && t <= max_distance) {
+            res.accept = true;
+            res.continue_search = true;
+            res.distance = t;
+        }
+    }
+    return res;
+}
+
+kernel void rt_procedural_aabb(
+    instance_acceleration_structure accel_struct [[buffer(0)]],
+    intersection_function_table<triangle_data, instancing> ift [[buffer(1)]],
+    device const float4 *rays [[buffer(2)]],
+    device float2 *out [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ray r;
+    r.origin = rays[gid * 2].xyz;
+    r.direction = rays[gid * 2 + 1].xyz;
+    r.min_distance = 0.001f;
+    r.max_distance = 1000.0f;
+
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::bounding_box);
+    auto res = inter.intersect(r, accel_struct, 0xFFu, ift);
+    out[gid] = float2(
+        res.type == intersection_type::bounding_box ? res.distance : -1.0f,
+        float(res.primitive_id));
+}
+"#;
+        let lib = compile_msl_psb_library(msl, &[]).expect("rt_procedural_aabb should compile");
+        assert_eq!(lib.kernel_names(), &["rt_procedural_aabb"]);
+        let art = lib
+            .translate_kernel("rt_procedural_aabb")
+            .expect("rt_procedural_aabb should emit SPIR-V");
+        assert!(art.uses_ray_query, "expected uses_ray_query=true");
+        validate_spirv_vulkan13(&art.name, &art.words)
+            .expect("rt_procedural_aabb must pass spirv-val --target-env vulkan1.3");
+        let dis = disassemble_spirv(&art.words).expect("spirv-dis should succeed");
+        for needle in [
+            "OpCapability RayQueryKHR",
+            "OpRayQueryInitializeKHR",
+            "OpRayQueryProceedKHR",
+            "OpRayQueryGenerateIntersectionKHR",
+        ] {
+            assert!(
+                dis.contains(needle),
+                "expected `{needle}` in rt_procedural_aabb SPIR-V:\n{dis}"
+            );
+        }
+    }
+
+    #[test]
+    fn cycles_metalrt_kernels_compile_and_validate_spirv_vulkan13() {
+        let cycles_path = std::path::Path::new("/home/gast/.cache/agent-tmp/cycles-msl.metal");
+        if !cycles_path.is_file() {
+            eprintln!("skipping Cycles MetalRT test (fixture not present)");
+            return;
+        }
+        let source = std::fs::read_to_string(cycles_path).expect("read cycles-msl.metal");
+        let macros = vec![("__KERNEL_METALRT__".to_string(), "1".to_string())];
+        let t_lib = std::time::Instant::now();
+        let lib = compile_msl_psb_library(&source, &macros)
+            .expect("compile_msl_psb_library with -D__KERNEL_METALRT__=1 should succeed");
+        eprintln!(
+            "Cycles MetalRT compile_msl_psb_library: {:.2}s, {} kernels",
+            t_lib.elapsed().as_secs_f64(),
+            lib.kernel_names().len()
+        );
+        assert_eq!(lib.kernel_names().len(), 78, "expected all 78 Cycles kernels");
+
+        let rt_kernels = [
+            "cycles_metal_integrator_intersect_closest",
+            "cycles_metal_integrator_intersect_shadow",
+            "cycles_metal_integrator_intersect_subsurface",
+            "cycles_metal_integrator_intersect_volume_stack",
+            "cycles_metal_integrator_intersect_dedicated_light",
+            "cycles_metal_integrator_shade_surface_raytrace",
+        ];
+        let mut rt_validated = 0usize;
+        for name in rt_kernels {
+            let t_k = std::time::Instant::now();
+            let art = lib
+                .translate_kernel(name)
+                .unwrap_or_else(|e| panic!("Cycles MetalRT emit failed for {name}: {e}"));
+            let emit_ms = t_k.elapsed().as_secs_f64() * 1000.0;
+            validate_spirv_vulkan13(&art.name, &art.words)
+                .unwrap_or_else(|e| panic!("Cycles MetalRT spirv-val failed for {name}: {e}"));
+            assert!(
+                art.uses_ray_query,
+                "expected Cycles MetalRT kernel {name} to set uses_ray_query=true"
+            );
+            eprintln!(
+                "PASS(MetalRT) {:48} words={:>7} emit={:>7.1}ms rq={} wg={} tex={} scratch={}B",
+                art.name,
+                art.words.len(),
+                emit_ms,
+                art.uses_ray_query,
+                art.uses_workgroup_mem,
+                art.uses_bindless_textures,
+                art.scratch_bytes
+            );
+            rt_validated += 1;
+        }
+        assert_eq!(rt_validated, rt_kernels.len());
+
+        // Non-RT kernel in the same library must still NOT emit RayQueryKHR.
+        let reset = lib
+            .translate_kernel("cycles_metal_integrator_reset")
+            .expect("cycles_metal_integrator_reset should emit SPIR-V");
+        assert!(
+            !reset.uses_ray_query,
+            "cycles_metal_integrator_reset must not set uses_ray_query"
+        );
+        validate_spirv_vulkan13(&reset.name, &reset.words)
+            .expect("cycles_metal_integrator_reset must pass spirv-val");
     }
 
     #[test]

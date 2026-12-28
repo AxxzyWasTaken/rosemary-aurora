@@ -13,7 +13,7 @@ use super::spirv::PsbKernelArtifact;
 use crate::sha256::{self, Sha256};
 use crate::{CACHE_VERSION, FunctionConstantValues, TranslateError};
 
-const PSB_CACHE_MAGIC: &[u8; 8] = b"RMPSBV01";
+const PSB_CACHE_MAGIC: &[u8; 8] = b"RMPSBV02";
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -94,7 +94,8 @@ fn encode(key: &[u8; 32], artifact: &PsbKernelArtifact) -> Vec<u8> {
     let flags = u8::from(artifact.uses_workgroup_mem)
         | (u8::from(artifact.uses_bindless_textures) << 1)
         | (u8::from(artifact.uses_atomic_float_add) << 2)
-        | (u8::from(artifact.uses_subgroups) << 3);
+        | (u8::from(artifact.uses_subgroups) << 3)
+        | (u8::from(artifact.uses_ray_query) << 4);
     payload.push(flags);
     payload.extend_from_slice(&artifact.scratch_bytes.to_le_bytes());
     payload.extend_from_slice(&artifact.const_bytes.to_le_bytes());
@@ -161,6 +162,7 @@ fn decode(bytes: &[u8], expected_key: &[u8; 32]) -> Option<PsbKernelArtifact> {
         uses_bindless_textures: (flags & 2) != 0,
         uses_atomic_float_add: (flags & 4) != 0,
         uses_subgroups: (flags & 8) != 0,
+        uses_ray_query: (flags & 16) != 0,
         scratch_bytes,
         const_bytes,
     })

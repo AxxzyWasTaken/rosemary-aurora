@@ -153,6 +153,11 @@ pub(super) unsafe extern "C" fn new_compute_pipeline(
                 "PSB kernel uses float32 atomic add, which the Vulkan device did not enable",
             );
         }
+        if artifact.uses_ray_query && gpu.raytracing.is_none() {
+            return fail(
+                "PSB kernel uses ray queries, which the Vulkan device did not enable",
+            );
+        }
         return match pipeline::ComputePipeline::new_psb(
             gpu,
             receiver,

@@ -1,0 +1,526 @@
+#pragma once
+#include <metal_stdlib>
+
+// Rosemary MetalRT -> Vulkan VK_KHR_ray_query C-linkage intrinsics.
+// Lowered directly to OpTypeRayQueryKHR / OpConvertUToAccelerationStructureKHR
+// / OpRayQuery*KHR by `llvm_psb::spirv`.
+extern "C" {
+  void __rosemary_rq_init(uint32_t rq, uint64_t accel_bda, uint32_t ray_flags,
+                          uint32_t cull_mask, float3 origin, float tmin,
+                          float3 direction, float tmax);
+  bool __rosemary_rq_proceed(uint32_t rq);
+  void __rosemary_rq_confirm(uint32_t rq);
+  void __rosemary_rq_generate(uint32_t rq, float t_hit);
+  void __rosemary_rq_terminate(uint32_t rq);
+
+  // Read-only RayQuery state queries (`pure` => LLVM `memory(read)`):
+  // never reordered across side-effecting init/proceed/confirm/generate/terminate,
+  // yet cleanly DCE'd by Clang -O2 when unread fields of intersection_result are unused.
+  // `committed`: 0 = Candidate, 1 = Committed.
+  __attribute__((pure)) uint32_t __rosemary_rq_commit_type(uint32_t rq);
+  __attribute__((pure)) uint32_t __rosemary_rq_cand_type(uint32_t rq);
+  __attribute__((pure)) float __rosemary_rq_t(uint32_t rq, uint32_t committed);
+  __attribute__((pure)) float2 __rosemary_rq_bary(uint32_t rq, uint32_t committed);
+  __attribute__((pure)) bool __rosemary_rq_front_facing(uint32_t rq, uint32_t committed);
+  __attribute__((pure)) uint32_t __rosemary_rq_prim_id(uint32_t rq, uint32_t committed);
+  __attribute__((pure)) uint32_t __rosemary_rq_geom_id(uint32_t rq, uint32_t committed);
+  __attribute__((pure)) uint32_t __rosemary_rq_inst_id(uint32_t rq, uint32_t committed);
+  __attribute__((pure)) uint32_t __rosemary_rq_inst_custom_idx(uint32_t rq, uint32_t committed);
+  __attribute__((pure)) uint32_t __rosemary_rq_inst_sbt_offset(uint32_t rq, uint32_t committed);
+  __attribute__((pure)) float3 __rosemary_rq_obj_to_world(uint32_t rq, uint32_t committed, uint32_t col);
+  __attribute__((pure)) float3 __rosemary_rq_world_to_obj(uint32_t rq, uint32_t committed, uint32_t col);
+}
+
+namespace __rosemary_rt {
+  // Exact 128-byte GPU layout matching `crates/metal/src/pipeline/raytracing.rs::RosemaryIft`.
+  struct alignas(8) ift_data {
+    uint64_t buffers[4];
+    uint32_t fn_ids[16];
+    uint32_t _pad[8];
+  };
+  static_assert(sizeof(ift_data) == 128, "RosemaryIft layout mismatch");
+
+  struct no_payload {};
+
+  struct candidate_outcome {
+    bool accept;
+    bool continue_search;
+    float distance;
+  };
+
+  template<typename T>
+  struct remove_cv { using type = T; };
+  template<typename T>
+  struct remove_cv<const T> { using type = T; };
+  template<typename T>
+  struct remove_cv<volatile T> { using type = T; };
+  template<typename T>
+  struct remove_cv<const volatile T> { using type = T; };
+
+  template<typename T>
+  struct remove_ref { using type = T; };
+  template<typename T>
+  struct remove_ref<T &> { using type = T; };
+  template<typename T>
+  struct remove_ref<T &&> { using type = T; };
+
+  template<typename T>
+  using decay_t = typename remove_cv<typename remove_ref<T>::type>::type;
+
+  template<bool Cond, typename T = void>
+  struct enable_if {};
+  template<typename T>
+  struct enable_if<true, T> { using type = T; };
+
+  template<typename Target, typename... List>
+  struct has_tag { static constexpr bool value = false; };
+  template<typename Target, typename Head, typename... Tail>
+  struct has_tag<Target, Head, Tail...> {
+    static constexpr bool value =
+        metal::is_same<Target, Head>::value || has_tag<Target, Tail...>::value;
+  };
+
+  // Convert a 64-bit buffer BDA from `RosemaryIft::buffers[slot]` into the exact
+  // pointer or reference parameter type expected by an `[[intersection(...)]]` function.
+  template<typename T>
+  struct buf_arg {
+    static inline T from_bda(uint64_t addr) { return (T)addr; }
+  };
+  template<typename T>
+  struct buf_arg<T &> {
+    static inline T &from_bda(uint64_t addr) { return *(T *)addr; }
+  };
+  template<typename T>
+  struct buf_arg<const T &> {
+    static inline const T &from_bda(uint64_t addr) { return *(const T *)addr; }
+  };
+
+  // Extract optional `.continue_search` from custom intersection result structs
+  // (defaults to `true` when absent, matching Metal semantics).
+  template<typename T, typename = void>
+  struct read_continue_search {
+    static inline bool get(const T &) { return true; }
+  };
+  template<typename T>
+  struct read_continue_search<T, decltype((void)(((const T *)0)->continue_search))> {
+    static inline bool get(const T &r) { return r.continue_search; }
+  };
+
+  inline candidate_outcome to_tri_outcome(bool accept) {
+    return candidate_outcome{accept, true, 0.0f};
+  }
+  template<typename R>
+  inline candidate_outcome to_tri_outcome(const R &r) {
+    return candidate_outcome{r.accept, read_continue_search<R>::get(r), 0.0f};
+  }
+  template<typename R>
+  inline candidate_outcome to_aabb_outcome(const R &r) {
+    return candidate_outcome{r.accept, read_continue_search<R>::get(r), r.distance};
+  }
+
+  // Reconstruct the full 32-bit Metal `user_instance_id` packed by Rosemary's
+  // TLAS instance converter (`customIndex | ((sbtOffset & 0xFF) << 24)`).
+  __attribute__((always_inline)) inline uint32_t user_instance_id(uint32_t rq, uint32_t committed) {
+    uint32_t lo = __rosemary_rq_inst_custom_idx(rq, committed);
+    uint32_t hi = (__rosemary_rq_inst_sbt_offset(rq, committed) & 0xFFu) << 24u;
+    return lo | hi;
+  }
+
+  __attribute__((always_inline)) inline uint32_t instance_ift_offset(uint32_t rq, uint32_t committed) {
+    return (__rosemary_rq_inst_sbt_offset(rq, committed) >> 8u) & 0xFFFFu;
+  }
+
+  __attribute__((always_inline)) inline metal::float4x3 load_obj_to_world(uint32_t rq, uint32_t committed) {
+    return metal::float4x3{
+        __rosemary_rq_obj_to_world(rq, committed, 0u),
+        __rosemary_rq_obj_to_world(rq, committed, 1u),
+        __rosemary_rq_obj_to_world(rq, committed, 2u),
+        __rosemary_rq_obj_to_world(rq, committed, 3u),
+    };
+  }
+
+  __attribute__((always_inline)) inline metal::float4x3 load_world_to_obj(uint32_t rq, uint32_t committed) {
+    return metal::float4x3{
+        __rosemary_rq_world_to_obj(rq, committed, 0u),
+        __rosemary_rq_world_to_obj(rq, committed, 1u),
+        __rosemary_rq_world_to_obj(rq, committed, 2u),
+        __rosemary_rq_world_to_obj(rq, committed, 3u),
+    };
+  }
+
+  // Declared here; primary template definitions are emitted at EOF by
+  // `clang_msl::preprocess` once all `[[intersection(...)]]` functions and
+  // payload types in the translation unit are in scope.
+  template<typename PayloadT>
+  inline candidate_outcome dispatch_triangle(uint32_t rq, uint64_t ift_bda,
+                                             float3 origin, float3 direction,
+                                             float tmin, float tmax, float time,
+                                             PayloadT &payload);
+
+  template<typename PayloadT>
+  inline candidate_outcome dispatch_aabb(uint32_t rq, uint64_t ift_bda,
+                                         float3 origin, float3 direction,
+                                         float tmin, float tmax, float time,
+                                         PayloadT &payload);
+}
+
+namespace metal {
+namespace raytracing {
+
+// Feature tags
+struct triangle_data {};
+struct instancing {};
+struct instance_motion {};
+struct primitive_motion {};
+struct curve_data {};
+struct world_space_data {};
+struct extended_limits {};
+struct barycentric_coords {};
+
+enum class intersection_type : uint32_t {
+  none = 0u,
+  triangle = 1u,
+  bounding_box = 2u,
+  curve = 3u,
+};
+
+enum class forced_opacity : uint32_t {
+  none = 0u,
+  opaque = 1u,
+  non_opaque = 2u,
+};
+
+enum class triangle_cull_mode : uint32_t {
+  none = 0u,
+  front = 1u,
+  back = 2u,
+};
+
+enum class opacity_cull_mode : uint32_t {
+  none = 0u,
+  opaque = 1u,
+  non_opaque = 2u,
+};
+
+enum class geometry_type : uint32_t {
+  none = 0u,
+  triangle = 1u,
+  bounding_box = 2u,
+  curve = 4u,
+  all = 7u,
+};
+
+constexpr inline geometry_type operator|(geometry_type a, geometry_type b) {
+  return static_cast<geometry_type>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+constexpr inline geometry_type operator&(geometry_type a, geometry_type b) {
+  return static_cast<geometry_type>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+}
+constexpr inline geometry_type operator~(geometry_type a) {
+  return static_cast<geometry_type>(~static_cast<uint32_t>(a));
+}
+
+enum class geometry_cull_mode : uint32_t {
+  none = 0u,
+  triangle = 1u,
+  bounding_box = 2u,
+  curve = 4u,
+  all = 7u,
+};
+
+constexpr inline geometry_cull_mode operator|(geometry_cull_mode a, geometry_cull_mode b) {
+  return static_cast<geometry_cull_mode>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+constexpr inline geometry_cull_mode operator&(geometry_cull_mode a, geometry_cull_mode b) {
+  return static_cast<geometry_cull_mode>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+}
+constexpr inline geometry_cull_mode operator~(geometry_cull_mode a) {
+  return static_cast<geometry_cull_mode>(~static_cast<uint32_t>(a));
+}
+
+struct ray {
+  float3 origin;
+  float3 direction;
+  float min_distance;
+  float max_distance;
+
+  ray() = default;
+  ray(const ray &) = default;
+  ray &operator=(const ray &) = default;
+  ray(float3 o, float3 d, float min_d = 0.0f, float max_d = FLT_MAX)
+      : origin(o), direction(d), min_distance(min_d), max_distance(max_d) {}
+};
+
+// 64-bit BDA acceleration structure handle (matches MTLResourceID / Vulkan AS BDA).
+template<typename... Tags>
+struct acceleration_structure {
+  uint64_t handle;
+};
+
+using instance_acceleration_structure = acceleration_structure<instancing>;
+using primitive_acceleration_structure = acceleration_structure<>;
+
+// 64-bit BDA pointing to Rosemary's 128-byte `RosemaryIft` buffer.
+template<typename... Tags>
+struct intersection_function_table {
+  uint64_t handle;
+};
+
+template<typename... Tags>
+struct intersection_result {
+  intersection_type type = intersection_type::none;
+  float distance = 0.0f;
+  bool accept = false;
+  bool continue_search = true;
+  float2 triangle_barycentric_coord = float2{0.0f, 0.0f};
+  bool triangle_front_facing = false;
+  uint primitive_id = 0u;
+  uint geometry_id = 0u;
+  uint instance_id = 0u;
+  uint user_instance_id = 0u;
+  float curve_parameter = 0.0f;
+  metal::float4x3 object_to_world_transform = {};
+  metal::float4x3 world_to_object_transform = {};
+};
+
+template<typename... Tags>
+struct intersector {
+  using result_type = intersection_result<Tags...>;
+
+  static constexpr bool k_has_instancing = __rosemary_rt::has_tag<instancing, Tags...>::value;
+  static constexpr bool k_has_motion =
+      __rosemary_rt::has_tag<primitive_motion, Tags...>::value ||
+      __rosemary_rt::has_tag<instance_motion, Tags...>::value;
+  static constexpr bool k_has_world_space =
+      k_has_instancing || __rosemary_rt::has_tag<world_space_data, Tags...>::value;
+
+  forced_opacity opacity_mode_ = forced_opacity::none;
+  triangle_cull_mode tri_cull_ = triangle_cull_mode::none;
+  opacity_cull_mode opacity_cull_ = opacity_cull_mode::none;
+  geometry_type assumed_geom_ = geometry_type::all;
+  geometry_cull_mode geom_cull_ = geometry_cull_mode::none;
+  bool accept_any_ = false;
+
+  __attribute__((always_inline)) void assume_geometry_type(geometry_type g) { assumed_geom_ = g; }
+  __attribute__((always_inline)) void force_opacity(forced_opacity o) { opacity_mode_ = o; }
+  __attribute__((always_inline)) void accept_any_intersection(bool v) { accept_any_ = v; }
+  __attribute__((always_inline)) void set_triangle_cull_mode(triangle_cull_mode m) { tri_cull_ = m; }
+  __attribute__((always_inline)) void set_opacity_cull_mode(opacity_cull_mode m) { opacity_cull_ = m; }
+  __attribute__((always_inline)) void set_geometry_cull_mode(geometry_cull_mode m) { geom_cull_ = m; }
+  __attribute__((always_inline)) void assume_identity_transforms(bool) {}
+
+  __attribute__((always_inline)) uint32_t compute_base_flags() const {
+    uint32_t flags = 0u;
+    if (accept_any_) {
+      flags |= 0x4u; // RayFlagsTerminateOnFirstHitKHR
+    }
+    if (tri_cull_ == triangle_cull_mode::back) {
+      flags |= 0x10u; // RayFlagsCullBackFacingTrianglesKHR
+    } else if (tri_cull_ == triangle_cull_mode::front) {
+      flags |= 0x20u; // RayFlagsCullFrontFacingTrianglesKHR
+    }
+    if (opacity_cull_ == opacity_cull_mode::opaque) {
+      flags |= 0x40u; // RayFlagsCullOpaqueKHR
+    } else if (opacity_cull_ == opacity_cull_mode::non_opaque) {
+      flags |= 0x80u; // RayFlagsCullNoOpaqueKHR
+    }
+    bool skip_tri = (static_cast<uint32_t>(geom_cull_) & static_cast<uint32_t>(geometry_cull_mode::triangle)) != 0u;
+    bool skip_aabb = (static_cast<uint32_t>(geom_cull_) & static_cast<uint32_t>(geometry_cull_mode::bounding_box)) != 0u;
+    uint32_t ag = static_cast<uint32_t>(assumed_geom_);
+    if (ag != 0u) {
+      if ((ag & static_cast<uint32_t>(geometry_type::triangle)) == 0u) {
+        skip_tri = true;
+      }
+      if ((ag & (static_cast<uint32_t>(geometry_type::bounding_box) |
+                 static_cast<uint32_t>(geometry_type::curve))) == 0u) {
+        skip_aabb = true;
+      }
+    }
+    // Never combine mutually exclusive SkipTrianglesKHR (0x100) and SkipAABBsKHR (0x200).
+    if (skip_tri && !skip_aabb) {
+      flags |= 0x100u;
+    } else if (skip_aabb && !skip_tri) {
+      flags |= 0x200u;
+    }
+    return flags;
+  }
+
+  __attribute__((always_inline)) result_type read_committed_result() const {
+    result_type res;
+    uint32_t ctype = __rosemary_rq_commit_type(0u);
+    if (ctype == 0u) {
+      res.type = intersection_type::none;
+      res.accept = false;
+      return res;
+    }
+    res.accept = true;
+    res.type = (ctype == 1u) ? intersection_type::triangle : intersection_type::bounding_box;
+    res.distance = __rosemary_rq_t(0u, 1u);
+    res.primitive_id = __rosemary_rq_prim_id(0u, 1u);
+    res.geometry_id = __rosemary_rq_geom_id(0u, 1u);
+    if (ctype == 1u) {
+      res.triangle_barycentric_coord = __rosemary_rq_bary(0u, 1u);
+      res.triangle_front_facing = __rosemary_rq_front_facing(0u, 1u);
+    }
+    if constexpr (k_has_instancing) {
+      res.instance_id = __rosemary_rq_inst_id(0u, 1u);
+      res.user_instance_id = __rosemary_rt::user_instance_id(0u, 1u);
+    }
+    if constexpr (k_has_world_space) {
+      res.object_to_world_transform = __rosemary_rt::load_obj_to_world(0u, 1u);
+      res.world_to_object_transform = __rosemary_rt::load_world_to_obj(0u, 1u);
+    }
+    return res;
+  }
+
+  // Core traversal without an IFT (uses Borealis GEN1 HW commit fast-path when opaque/default).
+  __attribute__((always_inline)) result_type run_no_ift(const ray &r, uint64_t as_bda, uint32_t mask) const {
+    uint32_t base_flags = compute_base_flags();
+    uint32_t flags = base_flags;
+    if (opacity_cull_ == opacity_cull_mode::none) {
+      if (opacity_mode_ == forced_opacity::non_opaque) {
+        flags |= 0x2u; // RayFlagsNoOpaqueKHR
+      } else {
+        flags |= 0x1u; // RayFlagsOpaqueKHR (Borealis GEN1 HW commit fast-path)
+      }
+    }
+    __rosemary_rq_init(0u, as_bda, flags, mask & 0xFFu, r.origin, r.min_distance, r.direction, r.max_distance);
+    if (opacity_mode_ == forced_opacity::non_opaque) {
+      while (__rosemary_rq_proceed(0u)) {
+        if (__rosemary_rq_cand_type(0u) == 0u) {
+          __rosemary_rq_confirm(0u);
+          if (accept_any_) {
+            __rosemary_rq_terminate(0u);
+          }
+        }
+      }
+    } else {
+      // Tight empty proceed loop -> Borealis GEN1 hardware commit (2x faster).
+      while (__rosemary_rq_proceed(0u)) {}
+    }
+    return read_committed_result();
+  }
+
+  // Core traversal with an IFT and payload.
+  // When `forced_opacity::opaque` is active (even dynamically, e.g. Cycles
+  // `scene_intersect_local<true>`), emits the Borealis GEN1 HW fast-path branch!
+  template<typename PayloadT>
+  __attribute__((always_inline)) result_type run_with_ift(const ray &r, uint64_t as_bda,
+                                                          uint32_t mask, float time,
+                                                          uint64_t ift_bda,
+                                                          PayloadT &payload) const {
+    uint32_t base_flags = compute_base_flags();
+    if (opacity_mode_ == forced_opacity::opaque && opacity_cull_ == opacity_cull_mode::none) {
+      uint32_t opaque_flags = base_flags | 0x1u; // RayFlagsOpaqueKHR
+      __rosemary_rq_init(0u, as_bda, opaque_flags, mask & 0xFFu, r.origin, r.min_distance, r.direction, r.max_distance);
+      while (__rosemary_rq_proceed(0u)) {}
+      return read_committed_result();
+    }
+
+    uint32_t flags = base_flags;
+    if (opacity_cull_ == opacity_cull_mode::none && opacity_mode_ == forced_opacity::non_opaque) {
+      flags |= 0x2u; // RayFlagsNoOpaqueKHR
+    }
+    bool allow_tri = (flags & 0x100u) == 0u;
+    bool allow_aabb = (flags & 0x200u) == 0u;
+
+    __rosemary_rq_init(0u, as_bda, flags, mask & 0xFFu, r.origin, r.min_distance, r.direction, r.max_distance);
+    while (__rosemary_rq_proceed(0u)) {
+      uint32_t ctype = __rosemary_rq_cand_type(0u);
+      if (allow_tri && ctype == 0u) {
+        __rosemary_rt::candidate_outcome out = __rosemary_rt::dispatch_triangle(
+            0u, ift_bda, r.origin, r.direction, r.min_distance, r.max_distance, time, payload);
+        if (out.accept) {
+          __rosemary_rq_confirm(0u);
+        }
+        if (!out.continue_search || (accept_any_ && out.accept)) {
+          __rosemary_rq_terminate(0u);
+        }
+      } else if (allow_aabb && ctype == 1u) {
+        __rosemary_rt::candidate_outcome out = __rosemary_rt::dispatch_aabb(
+            0u, ift_bda, r.origin, r.direction, r.min_distance, r.max_distance, time, payload);
+        if (out.accept) {
+          __rosemary_rq_generate(0u, out.distance);
+        }
+        if (!out.continue_search || (accept_any_ && out.accept)) {
+          __rosemary_rq_terminate(0u);
+        }
+      }
+    }
+    return read_committed_result();
+  }
+
+  // --- Standard Metal 3 `intersect(...)` overloads ---
+
+  template<typename... AsTags>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as) const {
+    return run_no_ift(r, as.handle, 0xFFu);
+  }
+
+  template<typename... AsTags>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as, uint mask) const {
+    return run_no_ift(r, as.handle, mask);
+  }
+
+  template<typename... AsTags, typename... IftTags>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as,
+      const intersection_function_table<IftTags...> &ift) const {
+    __rosemary_rt::no_payload dummy{};
+    return run_with_ift(r, as.handle, 0xFFu, 0.0f, ift.handle, dummy);
+  }
+
+  template<typename... AsTags, typename... IftTags>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as, uint mask,
+      const intersection_function_table<IftTags...> &ift) const {
+    __rosemary_rt::no_payload dummy{};
+    return run_with_ift(r, as.handle, mask, 0.0f, ift.handle, dummy);
+  }
+
+  template<typename... AsTags, typename... IftTags, typename PayloadT>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as,
+      const intersection_function_table<IftTags...> &ift, PayloadT &payload) const {
+    return run_with_ift(r, as.handle, 0xFFu, 0.0f, ift.handle, payload);
+  }
+
+  template<typename... AsTags, typename... IftTags, typename PayloadT,
+           bool HasMotion = k_has_motion,
+           typename __rosemary_rt::enable_if<!HasMotion || k_has_instancing, int>::type = 0>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as, uint mask,
+      const intersection_function_table<IftTags...> &ift, PayloadT &payload) const {
+    return run_with_ift(r, as.handle, mask, 0.0f, ift.handle, payload);
+  }
+
+  // Motion-enabled overloads (`time` parameter)
+  template<typename... AsTags, typename... IftTags, typename PayloadT,
+           bool HasMotion = k_has_motion,
+           typename __rosemary_rt::enable_if<HasMotion && !k_has_instancing, int>::type = 0>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as, float time,
+      const intersection_function_table<IftTags...> &ift, PayloadT &payload) const {
+    return run_with_ift(r, as.handle, 0xFFu, time, ift.handle, payload);
+  }
+
+  template<typename... AsTags, typename... IftTags, typename PayloadT>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as, uint mask, float time,
+      const intersection_function_table<IftTags...> &ift, PayloadT &payload) const {
+    return run_with_ift(r, as.handle, mask, time, ift.handle, payload);
+  }
+
+  template<typename... AsTags, typename... IftTags>
+  __attribute__((always_inline)) result_type intersect(
+      const ray &r, const acceleration_structure<AsTags...> &as, uint mask, float time,
+      const intersection_function_table<IftTags...> &ift) const {
+    __rosemary_rt::no_payload dummy{};
+    return run_with_ift(r, as.handle, mask, time, ift.handle, dummy);
+  }
+};
+
+} // namespace raytracing
+} // namespace metal

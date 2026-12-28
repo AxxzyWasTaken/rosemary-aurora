@@ -39,7 +39,6 @@ const _: () = assert!(std::mem::offset_of!(RosemaryIft, _pad) == 96);
 #[derive(Default)]
 pub(crate) struct LinkedFunctionTable {
     ids: HashMap<String, u32>,
-    next_id: u32,
 }
 
 impl LinkedFunctionTable {
@@ -47,8 +46,7 @@ impl LinkedFunctionTable {
         if let Some(&id) = self.ids.get(name) {
             return id;
         }
-        self.next_id = self.next_id.saturating_add(1).max(1);
-        let id = self.next_id;
+        let id = metal_translate::intersection_fn_id(name);
         self.ids.insert(name.to_owned(), id);
         id
     }

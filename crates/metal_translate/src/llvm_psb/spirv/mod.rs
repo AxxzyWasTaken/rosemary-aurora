@@ -42,6 +42,7 @@ pub struct PsbKernelArtifact {
     pub uses_bindless_textures: bool,
     pub uses_atomic_float_add: bool,
     pub uses_subgroups: bool,
+    pub uses_ray_query: bool,
     pub scratch_bytes: u32,
     pub const_bytes: u32,
 }
@@ -327,6 +328,7 @@ pub fn emit_kernel_spirv(
         uses_bindless_textures: plan.uses_bindless_textures,
         uses_atomic_float_add: emitter.uses_atomic_float_add,
         uses_subgroups: emitter.uses_subgroups,
+        uses_ray_query: plan.uses_ray_query,
         scratch_bytes: plan.total_scratch_bytes,
         const_bytes: plan.total_const_bytes,
     })
@@ -449,6 +451,7 @@ pub(super) struct KernelPlan {
     pub uses_sync: bool,
     pub uses_workgroup_mem: bool,
     pub uses_bindless_textures: bool,
+    pub uses_ray_query: bool,
 }
 
 impl KernelPlan {
@@ -466,6 +469,7 @@ impl KernelPlan {
         let mut uses_sync = false;
         let mut uses_workgroup_mem = false;
         let mut uses_bindless_textures = false;
+        let mut uses_ray_query = false;
 
         fn dfs(
             module: &PsbModule,
@@ -478,6 +482,7 @@ impl KernelPlan {
             uses_sync: &mut bool,
             uses_workgroup_mem: &mut bool,
             uses_bindless_textures: &mut bool,
+            uses_ray_query: &mut bool,
         ) {
             if !visited.insert(ctx.clone()) {
                 return;
@@ -530,6 +535,9 @@ impl KernelPlan {
                             if name.contains("texture2d") && name.contains("sample") {
                                 *uses_bindless_textures = true;
                             }
+                            if name.starts_with("__rosemary_rq_") {
+                                *uses_ray_query = true;
+                            }
                             if (name.contains("atomic_")
                                 || name.starts_with("llvm.memcpy.")
                                 || name.starts_with("llvm.memmove.")
@@ -557,6 +565,7 @@ impl KernelPlan {
                                     uses_sync,
                                     uses_workgroup_mem,
                                     uses_bindless_textures,
+                                    uses_ray_query,
                                 );
                             }
                         }
@@ -585,6 +594,7 @@ impl KernelPlan {
             &mut uses_sync,
             &mut uses_workgroup_mem,
             &mut uses_bindless_textures,
+            &mut uses_ray_query,
         );
 
         // 2. Compute own scratch frame size for every reachable FuncContext.
@@ -698,6 +708,7 @@ impl KernelPlan {
             uses_sync,
             uses_workgroup_mem,
             uses_bindless_textures,
+            uses_ray_query,
         })
     }
 }
@@ -849,6 +860,8 @@ pub(super) struct FnEmitCtx<'a> {
     pub values: HashMap<ValueId, u32>,
     /// SPIR-V `OpVariable Function` ID + element [`SpvType`] for each `TypedLocal` alloca.
     pub typed_locals: HashMap<ValueId, (u32, SpvType)>,
+    /// SPIR-V `OpVariable Function` ID for each `OpTypeRayQueryKHR` slot used in this function.
+    pub ray_query_vars: HashMap<u32, u32>,
     /// SPIR-V entry label for each IR [`BlockId`].
     pub block_entry_labels: HashMap<BlockId, u32>,
     /// SPIR-V exit label for each IR [`BlockId`] (updated whenever mid-block
@@ -893,6 +906,10 @@ pub(super) struct PsbEmitter<'a> {
     pub img2d_ty: Option<u32>,
     pub sampler_ty: Option<u32>,
     pub sampled_img_ty: Option<u32>,
+    pub as_ty: Option<u32>,
+    pub rq_ty: Option<u32>,
+    pub ptr_fn_rq_ty: Option<u32>,
+    pub mat4x3_ty: Option<u32>,
     pub builtins: HashMap<BuiltIn, u32>,
     pub func_ids: HashMap<FuncContext, u32>,
     pub uses_atomic_float_add: bool,
@@ -952,6 +969,10 @@ impl<'a> PsbEmitter<'a> {
             img2d_ty: None,
             sampler_ty: None,
             sampled_img_ty: None,
+            as_ty: None,
+            rq_ty: None,
+            ptr_fn_rq_ty: None,
+            mat4x3_ty: None,
             builtins: HashMap::new(),
             func_ids: HashMap::new(),
             uses_atomic_float_add: false,
@@ -1137,7 +1158,32 @@ impl<'a> PsbEmitter<'a> {
             self.bindless_samp_var = Some(samp_var);
         }
 
+        // Ray query capability, extension, and opaque types (emitted ONLY when
+        // this kernel actually invokes `__rosemary_rq_*` intrinsics).
+        if self.plan.uses_ray_query {
+            self.require_capability(Capability::RayQueryKHR);
+            self.require_extension("SPV_KHR_ray_query");
+            let as_ty = self.builder.type_acceleration_structure_khr();
+            let rq_ty = self.builder.type_ray_query_khr();
+            let ptr_fn_rq_ty = self
+                .builder
+                .type_pointer(None, StorageClass::Function, rq_ty);
+            self.as_ty = Some(as_ty);
+            self.rq_ty = Some(rq_ty);
+            self.ptr_fn_rq_ty = Some(ptr_fn_rq_ty);
+        }
+
         Ok(())
+    }
+
+    pub(super) fn mat4x3_type_id(&mut self) -> u32 {
+        if let Some(id) = self.mat4x3_ty {
+            return id;
+        }
+        let v3f32_ty = self.spv_type_id(&SpvType::Vector(Box::new(SpvType::f32()), 3));
+        let id = self.builder.type_matrix(v3f32_ty, 4);
+        self.mat4x3_ty = Some(id);
+        id
     }
 
     fn emit_spec_constant_op(
@@ -1796,6 +1842,7 @@ impl<'a> PsbEmitter<'a> {
             frame,
             values: HashMap::with_capacity(func.values.len()),
             typed_locals: HashMap::new(),
+            ray_query_vars: HashMap::new(),
             block_entry_labels: HashMap::with_capacity(func.blocks.len()),
             block_exit_labels: HashMap::with_capacity(func.blocks.len()),
             current_spv_block: 0,
@@ -1864,6 +1911,36 @@ impl<'a> PsbEmitter<'a> {
                             );
                             fn_ctx.typed_locals.insert(res, (var, elem_spv));
                         }
+                    }
+                }
+                if let Some(ptr_fn_rq_ty) = self.ptr_fn_rq_ty {
+                    let mut rq_slots: BTreeSet<u32> = BTreeSet::new();
+                    for b in &func.blocks {
+                        for inst in &b.insts {
+                            if let InstKind::Call {
+                                callee: Callee::Direct(cid),
+                                args,
+                                ..
+                            } = &inst.kind
+                                && self.module.func(*cid).name.starts_with("__rosemary_rq_")
+                            {
+                                let slot = args
+                                    .first()
+                                    .and_then(Operand::as_const)
+                                    .and_then(Constant::as_u128)
+                                    .unwrap_or(0) as u32;
+                                rq_slots.insert(slot);
+                            }
+                        }
+                    }
+                    for slot in rq_slots {
+                        let var = self.builder.variable(
+                            ptr_fn_rq_ty,
+                            None,
+                            StorageClass::Function,
+                            None,
+                        );
+                        fn_ctx.ray_query_vars.insert(slot, var);
                     }
                 }
             }
@@ -2286,8 +2363,12 @@ impl<'a> PsbEmitter<'a> {
                 let p = const_ptr_prov(self.module, c);
                 let eff_p = if p != Provenance::Unknown {
                     p
-                } else {
+                } else if expected_ptr_prov != Provenance::Unknown {
                     expected_ptr_prov
+                } else if matches!(self.module.ty(ty), LlvmType::Pointer { addrspace: 3 }) {
+                    Provenance::Workgroup
+                } else {
+                    Provenance::Psb
                 };
                 let base_id = self.emit_constant(base, eff_p)?;
                 let byte_off = memory::compute_const_gep_bytes(self.module, *elem_ty, indices);
