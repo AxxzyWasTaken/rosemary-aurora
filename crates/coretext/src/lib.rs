@@ -16,6 +16,7 @@ use foundation::geometry::{NSPoint, NSRect, NSSize};
 
 use chrome::fonts::{self, FaceInfo, LoadedFace};
 
+mod alias;
 mod collection;
 mod face;
 
@@ -295,6 +296,10 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
         (key("CTFontTraitsAttribute"), traits),
         (key("CTFontLanguagesAttribute"), languages),
         (
+            key("NSCTFontEnabledAttribute"),
+            own(collections::new_number(Number::Integer(1))),
+        ),
+        (
             key("CTFontURLAttribute"),
             own(corefoundation::url::new_file_url(&info.path, false)),
         ),
@@ -338,26 +343,45 @@ fn resolve(descriptor: CFTypeRef) -> Option<FaceInfo> {
         });
     }
     let traits = get(descriptor, "CTFontTraitsAttribute");
-    let weight = get_number(traits, "CTFontWeightTrait").map_or(400, weight_class);
-    let symbolic = get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32;
-    let slant = get_number(traits, "CTFontSlantTrait").unwrap_or(0.0);
-    let weight = match symbolic & BOLD_TRAIT != 0 {
-        true => weight.max(700),
-        false => weight,
+    let has_weight_trait = get_number(traits, "CTFontWeightTrait").is_some();
+    let weight_from_trait = get_number(traits, "CTFontWeightTrait").map(weight_class);
+    let symbolic = get_number(traits, "CTFontSymbolicTrait").map(|v| v as u32);
+    let slant = get_number(traits, "CTFontSlantTrait");
+    let explicit_weight = match (weight_from_trait, symbolic) {
+        (Some(w), Some(s)) if s & BOLD_TRAIT != 0 => Some(w.max(700)),
+        (Some(w), _) => Some(w),
+        (None, Some(s)) if s & BOLD_TRAIT != 0 => Some(700),
+        _ => None,
     };
-    let italic = symbolic & ITALIC_TRAIT != 0 || slant > 0.0;
-    let family = get_string(descriptor, "CTFontFamilyNameAttribute")
-        .or_else(|| get_string(descriptor, "CTFontNameAttribute"))
-        .unwrap_or_default();
-    let style = get_string(descriptor, "CTFontStyleNameAttribute");
-    if let Some(style) = style
-        && let Some(face) = fonts::all_faces().into_iter().find(|face| {
-            face.family.eq_ignore_ascii_case(&family) && face.style.eq_ignore_ascii_case(&style)
-        })
+    let explicit_italic = if symbolic.is_some_and(|s| s & ITALIC_TRAIT != 0)
+        || slant.is_some_and(|s| s > 0.0)
     {
-        return Some(face);
-    }
-    fonts::resolve(&family, weight, italic)
+        Some(true)
+    } else if symbolic.is_some() || slant.is_some() || has_weight_trait {
+        // Explicit traits dictionary without italic/slant set means upright.
+        Some(false)
+    } else {
+        None
+    };
+    let prefer_monospace = symbolic.is_some_and(|s| s & MONOSPACE_TRAIT != 0);
+    // Prefer `CTFontNameAttribute` when it carries a PostScript style suffix
+    // (e.g. `Menlo-Bold`), otherwise use `CTFontFamilyNameAttribute` first.
+    let name_attr = get_string(descriptor, "CTFontNameAttribute");
+    let family_attr = get_string(descriptor, "CTFontFamilyNameAttribute");
+    let requested = match (family_attr.as_deref(), name_attr.as_deref()) {
+        (Some(fam), Some(name)) if name != fam => name,
+        (Some(fam), _) => fam,
+        (None, Some(name)) => name,
+        (None, None) => "",
+    };
+    let style = get_string(descriptor, "CTFontStyleNameAttribute");
+    alias::resolve_face(
+        requested,
+        style.as_deref(),
+        explicit_weight,
+        explicit_italic,
+        prefer_monospace,
+    )
 }
 
 /// A font for `descriptor` at `size`, keeping every attribute the descriptor
@@ -569,8 +593,15 @@ pub unsafe extern "C" fn CTFontCreateUIFontForLanguage(
     size: f64,
     _language: CFTypeRef,
 ) -> CFTypeRef {
-    // `kCTFontUIFontUserFixedPitch` is 1; every other kind is proportional.
-    let family = fonts::default_family(kind == 1).unwrap_or_else(|| "Sans".to_string());
+    // `kCTFontUIFontUserFixedPitch` is 1; every other kind is proportional UI sans.
+    let category = if kind == 1 {
+        alias::Category::Monospace
+    } else {
+        alias::Category::Sans
+    };
+    let family = alias::preferred_family(category)
+        .or_else(|| fonts::default_family(kind == 1))
+        .unwrap_or_else(|| "Sans".to_string());
     let name = string(&family);
     let descriptor = new_dictionary(&[(key("CTFontFamilyNameAttribute"), name)]);
     let font = make_font(descriptor, if size > 0.0 { size } else { 13.0 });
@@ -979,8 +1010,8 @@ pub unsafe extern "C" fn CTFontDescriptorCreateMatchingFontDescriptor(
     }
 }
 
-/// Every face of the descriptor's family, which is how Qt populates a family;
-/// null for a family no font has.
+/// Every face of the descriptor's family (honoring macOS system font aliases
+/// and guaranteed fallback), which is how `crossfont` and Qt populate a family.
 pub unsafe extern "C" fn CTFontDescriptorCreateMatchingFontDescriptors(
     descriptor: CFTypeRef,
     _mandatory_attributes: CFTypeRef,
@@ -988,29 +1019,59 @@ pub unsafe extern "C" fn CTFontDescriptorCreateMatchingFontDescriptors(
     if descriptor.is_null() {
         return std::ptr::null();
     }
-    if get(descriptor, PATH_KEY).is_null()
-        && let Some(family) = get_string(descriptor, "CTFontFamilyNameAttribute")
-    {
-        let style = get_string(descriptor, "CTFontStyleNameAttribute");
-        let faces: Vec<CFTypeRef> = fonts::all_faces()
+    if get(descriptor, PATH_KEY).is_null() {
+        let family_attr = get_string(descriptor, "CTFontFamilyNameAttribute");
+        let name_attr = get_string(descriptor, "CTFontNameAttribute");
+        if family_attr.is_some() || name_attr.is_some() {
+            let requested = match (family_attr.as_deref(), name_attr.as_deref()) {
+                (Some(fam), Some(name)) if name != fam => name,
+                (Some(fam), _) => fam,
+                (None, Some(name)) => name,
+                (None, None) => "",
+            };
+            let style = get_string(descriptor, "CTFontStyleNameAttribute");
+            let traits = get(descriptor, "CTFontTraitsAttribute");
+            let weight_from_trait = get_number(traits, "CTFontWeightTrait").map(weight_class);
+            let symbolic = get_number(traits, "CTFontSymbolicTrait").map(|v| v as u32);
+            let slant = get_number(traits, "CTFontSlantTrait");
+            let explicit_weight = match (weight_from_trait, symbolic) {
+                (Some(w), Some(s)) if s & BOLD_TRAIT != 0 => Some(w.max(700)),
+                (Some(w), _) => Some(w),
+                (None, Some(s)) if s & BOLD_TRAIT != 0 => Some(700),
+                _ => None,
+            };
+            let explicit_italic = if symbolic.is_some_and(|s| s & ITALIC_TRAIT != 0)
+                || slant.is_some_and(|s| s > 0.0)
+            {
+                Some(true)
+            } else {
+                None
+            };
+            let prefer_monospace = symbolic.is_some_and(|s| s & MONOSPACE_TRAIT != 0);
+            let size = get_number(descriptor, "CTFontSizeAttribute").unwrap_or(0.0);
+            let faces: Vec<CFTypeRef> = alias::matching_faces(
+                requested,
+                style.as_deref(),
+                explicit_weight,
+                explicit_italic,
+                prefer_monospace,
+            )
             .iter()
-            .filter(|face| face.family.eq_ignore_ascii_case(&family))
-            .filter(|face| {
-                style
-                    .as_ref()
-                    .is_none_or(|style| face.style.eq_ignore_ascii_case(style))
-            })
-            .map(|face| face_attributes(face, 0.0))
+            .map(|face| face_attributes(face, size))
             .collect();
-        if faces.is_empty() {
-            return std::ptr::null();
+            if faces.is_empty() {
+                return std::ptr::null();
+            }
+            let array = collections::new_array(&faces, type_policy(), false);
+            faces.into_iter().for_each(release);
+            return array;
         }
-        let array = collections::new_array(&faces, type_policy(), false);
-        faces.into_iter().for_each(release);
-        return array;
     }
     let matching =
         unsafe { CTFontDescriptorCreateMatchingFontDescriptor(descriptor, std::ptr::null()) };
+    if matching.is_null() {
+        return std::ptr::null();
+    }
     let array = collections::new_array(&[matching], type_policy(), false);
     release(matching);
     array
@@ -1199,32 +1260,23 @@ pub unsafe extern "C" fn CTFontCopyVariationAxes(font: CFTypeRef) -> CFTypeRef {
     array
 }
 
-/// Fallback families after the default one, for characters it lacks.
+/// Fallback faces after the primary one, for characters it lacks.
+///
+/// Each entry is a complete face descriptor (including `CTFontURLAttribute`
+/// and `NSCTFontEnabledAttribute`) so callers such as `crossfont` accept them.
 pub unsafe extern "C" fn CTFontCopyDefaultCascadeListForLanguages(
-    _font: CFTypeRef,
+    font: CFTypeRef,
     _languages: CFTypeRef,
 ) -> CFTypeRef {
-    let mut families: Vec<String> = fonts::default_family(false).into_iter().collect();
-    for wanted in [
-        "Noto Sans CJK SC",
-        "Noto Sans",
-        "DejaVu Sans",
-        "Noto Color Emoji",
-    ] {
-        if fonts::all_faces().iter().any(|face| face.family == wanted)
-            && !families.iter().any(|family| family == wanted)
-        {
-            families.push(wanted.to_string());
-        }
-    }
-    let descriptors: Vec<CFTypeRef> = families
+    let current_family = if font.is_null() {
+        None
+    } else {
+        get_string(font, "CTFontFamilyNameAttribute")
+    };
+    let size = if font.is_null() { 0.0 } else { font_size(font) };
+    let descriptors: Vec<CFTypeRef> = alias::cascade_faces(current_family.as_deref())
         .iter()
-        .map(|family| {
-            let name = string(family);
-            let descriptor = new_dictionary(&[(key("CTFontFamilyNameAttribute"), name)]);
-            release(name);
-            descriptor
-        })
+        .map(|face| face_attributes(face, size))
         .collect();
     let array = collections::new_array(&descriptors, type_policy(), false);
     descriptors.into_iter().for_each(release);
@@ -1605,6 +1657,166 @@ mod tests {
             assert!((total - sum).abs() < 1e-9, "total {total} vs sum {sum}");
             assert!(total > 0.0);
             release(font);
+        }
+    }
+
+    #[test]
+    fn macos_system_font_aliases_resolve_with_metrics_and_glyphs() {
+        foundation::bootstrap();
+        if fonts::all_faces().is_empty() {
+            return;
+        }
+        for requested in [
+            "Menlo",
+            "SF Pro",
+            ".AppleSystemUIFont",
+            "Helvetica Neue",
+            "Times New Roman",
+            "Apple Color Emoji",
+            "Apple Symbols",
+        ] {
+            let cf_name = string(requested);
+            // SAFETY: live CoreFoundation string and font objects.
+            unsafe {
+                let font = CTFontCreateWithName(cf_name, 14.0, std::ptr::null());
+                assert!(!font.is_null(), "{requested} returned null CTFont");
+                assert!(loaded(font).is_some(), "{requested} failed to load a face");
+                assert_eq!(CTFontGetSize(font), 14.0);
+                assert!(CTFontGetUnitsPerEm(font) > 0, "{requested} unitsPerEm");
+                assert!(CTFontGetAscent(font) > 0.0, "{requested} ascent");
+
+                let bbox = CTFontGetBoundingBox(font);
+                assert!(
+                    bbox.size.width > 0.0 && bbox.size.height > 0.0,
+                    "{requested} bbox {bbox:?}"
+                );
+
+                // Verify Latin glyph mapping on non-emoji families.
+                if requested != "Apple Color Emoji" && requested != "Apple Symbols" {
+                    let chars: [u16; 2] = [b'A' as u16, b'm' as u16];
+                    let mut glyphs = [0u16; 2];
+                    let ok = CTFontGetGlyphsForCharacters(
+                        font,
+                        chars.as_ptr(),
+                        glyphs.as_mut_ptr(),
+                        2,
+                    );
+                    assert_eq!(ok, 1, "{requested} missing ASCII glyphs");
+                    assert_ne!(glyphs[0], 0);
+                }
+
+                // Verify `NSCTFontEnabledAttribute` is set to 1 (required by crossfont).
+                let enabled = CTFontCopyAttribute(font, key("NSCTFontEnabledAttribute"));
+                assert!(!enabled.is_null(), "{requested} missing enabled attr");
+                let mut val = 0i64;
+                let ok = corefoundation::api::CFNumberGetValue(
+                    enabled,
+                    4,
+                    (&mut val as *mut i64).cast(),
+                );
+                assert!(ok != 0 && val == 1, "{requested} enabled={val}");
+
+                let url = CTFontCopyAttribute(font, key("CTFontURLAttribute"));
+                assert!(!url.is_null(), "{requested} missing URL attr");
+
+                for obj in [url, enabled, font, cf_name] {
+                    release(obj);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crossfont_menlo_descriptor_collection_and_cascade_flow_succeeds() {
+        foundation::bootstrap();
+        if fonts::all_faces().is_empty() {
+            return;
+        }
+        // SAFETY: live CoreFoundation objects matching crossfont's exact call sequence.
+        unsafe {
+            let menlo = string("Menlo");
+            let attrs = new_dictionary(&[(key("CTFontFamilyNameAttribute"), menlo)]);
+            let desc = CTFontDescriptorCreateWithAttributes(attrs);
+            assert!(!desc.is_null());
+
+            let queries = collections::new_array(&[desc], type_policy(), false);
+            let opts = new_dictionary(&[(
+                key("CTFontCollectionRemoveDuplicatesOption"),
+                collections::boolean(true),
+            )]);
+            let col = CTFontCollectionCreateWithFontDescriptors(queries, opts);
+            assert!(!col.is_null());
+
+            let matched = CTFontCollectionCreateMatchingFontDescriptors(col);
+            assert!(
+                !matched.is_null(),
+                "Menlo must yield non-null matching descriptors for crossfont"
+            );
+            let count = corefoundation::api::CFArrayGetCount(matched);
+            assert!(count >= 1, "expected at least one face for Menlo");
+
+            let first = corefoundation::api::CFArrayGetValueAtIndex(matched, 0);
+            let enabled = CTFontDescriptorCopyAttribute(first, key("NSCTFontEnabledAttribute"));
+            assert!(!enabled.is_null(), "matched descriptor must have enabled=1");
+            let font = CTFontCreateWithFontDescriptor(first, 13.0, std::ptr::null());
+            assert!(!font.is_null());
+            assert!(loaded(font).is_some());
+
+            // Cascade list must return full enabled descriptors with URLs.
+            let cascade = CTFontCopyDefaultCascadeListForLanguages(font, std::ptr::null());
+            assert!(!cascade.is_null());
+            let cascade_count = corefoundation::api::CFArrayGetCount(cascade);
+            assert!(cascade_count >= 1, "cascade list must not be empty");
+            for i in 0..cascade_count {
+                let item = corefoundation::api::CFArrayGetValueAtIndex(cascade, i);
+                let item_enabled =
+                    CTFontDescriptorCopyAttribute(item, key("NSCTFontEnabledAttribute"));
+                let item_url = CTFontDescriptorCopyAttribute(item, key("CTFontURLAttribute"));
+                assert!(!item_enabled.is_null(), "cascade[{i}] missing enabled attr");
+                assert!(!item_url.is_null(), "cascade[{i}] missing URL attr");
+                release(item_enabled);
+                release(item_url);
+            }
+
+            for obj in [cascade, font, enabled, matched, col, opts, queries, desc, attrs, menlo] {
+                release(obj);
+            }
+        }
+    }
+
+    #[test]
+    fn postscript_bold_and_ui_fixed_pitch_preserve_traits() {
+        foundation::bootstrap();
+        if fonts::all_faces().is_empty() {
+            return;
+        }
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            let menlo_bold = string("Menlo-Bold");
+            let font = CTFontCreateWithName(menlo_bold, 12.0, std::ptr::null());
+            assert!(!font.is_null());
+            assert!(loaded(font).is_some());
+            // If the resolved monospace family has a bold face, BOLD_TRAIT must be set.
+            let family = get_string(font, "CTFontFamilyNameAttribute").unwrap_or_default();
+            let has_bold_face = fonts::all_faces()
+                .iter()
+                .any(|f| f.family.eq_ignore_ascii_case(&family) && f.weight >= 600);
+            if has_bold_face {
+                assert_ne!(
+                    CTFontGetSymbolicTraits(font) & BOLD_TRAIT,
+                    0,
+                    "Menlo-Bold should select bold face in {family}"
+                );
+            }
+
+            let ui_mono = CTFontCreateUIFontForLanguage(1, 13.0, std::ptr::null());
+            let ui_sans = CTFontCreateUIFontForLanguage(0, 13.0, std::ptr::null());
+            assert!(!ui_mono.is_null() && loaded(ui_mono).is_some());
+            assert!(!ui_sans.is_null() && loaded(ui_sans).is_some());
+
+            for obj in [ui_sans, ui_mono, font, menlo_bold] {
+                release(obj);
+            }
         }
     }
 }
