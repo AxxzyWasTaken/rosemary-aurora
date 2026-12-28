@@ -182,7 +182,11 @@ pub fn class() -> &'static Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let p = *CLASS.get_or_init(|| {
         let base = crate::base::mutable_pair(c"NSString", c"NSMutableString");
-        crate::base::note_type_class(base);
+        // Note the immutable root (`NSString`), not `NSMutableString`, so
+        // `CFGetTypeID` recognizes every `NSString` subclass (including Swift's
+        // bridged string storages) as `CFStringGetTypeID()`.
+        let root = base.superclass().unwrap_or(base);
+        crate::base::note_type_class(root);
         let class =
             crate::base::register(c"__NSCFString", Some(base), size_of::<CFString>(), false);
         install_string_methods(class);
@@ -411,6 +415,71 @@ pub unsafe fn as_string<'a>(string: CFTypeRef) -> Option<&'a CFString> {
     is_string.then(|| unsafe { &*(string as *const CFString) })
 }
 
+/// Whether `string` is any `NSString` subclass (including Swift's bridged
+/// string storage classes such as `_TtCs15__StringStorage`).
+///
+/// # Safety
+///
+/// `string` must be null or a live Objective-C object.
+pub unsafe fn is_ns_string(string: CFTypeRef) -> bool {
+    if string.is_null() {
+        return false;
+    }
+    let Some(root) = objc::class::lookup(c"NSString") else {
+        return false;
+    };
+    // SAFETY: the caller's guarantee.
+    unsafe { crate::base::is_kind_of(string, root) }
+}
+
+/// Length in UTF-16 code units of any `CFString` or `NSString` subclass.
+///
+/// # Safety
+///
+/// `string` must be null or a live Objective-C object.
+pub unsafe fn length_of(string: CFTypeRef) -> Option<crate::base::CFIndex> {
+    if let Some(s) = unsafe { as_string(string) } {
+        return Some(s.length());
+    }
+    if !unsafe { is_ns_string(string) } {
+        return None;
+    }
+    // SAFETY: `-length` is `NSUInteger (id, SEL)` on any `NSString`.
+    let len: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel) -> usize =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    Some(unsafe { len(string as objc::object::Id, objc::sel::get("length")) } as crate::base::CFIndex)
+}
+
+/// UTF-16 code units of any `CFString` or foreign `NSString` subclass (such as
+/// Swift's `__StringStorage`).
+///
+/// # Safety
+///
+/// `string` must be null or a live Objective-C object.
+pub unsafe fn utf16_units_of(string: CFTypeRef) -> Option<Vec<u16>> {
+    if let Some(s) = unsafe { as_string(string) } {
+        return Some(s.units());
+    }
+    if !unsafe { is_ns_string(string) } {
+        return None;
+    }
+    // SAFETY: `-length` and `-characterAtIndex:` are the primitive `NSString`
+    // methods every subclass implements.
+    unsafe {
+        let len_fn: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel) -> usize =
+            std::mem::transmute(objc::msg::entry());
+        let char_fn: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel, usize) -> u16 =
+            std::mem::transmute(objc::msg::entry());
+        let n = len_fn(string as objc::object::Id, objc::sel::get("length"));
+        let sel = objc::sel::get("characterAtIndex:");
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(char_fn(string as objc::object::Id, sel, i));
+        }
+        Some(out)
+    }
+}
+
 impl CFString {
     /// The characters, as UTF-8 bytes.
     ///
@@ -478,6 +547,10 @@ impl CFString {
     /// Whether the characters are code units rather than bytes.
     pub fn is_wide(&self) -> bool {
         self.flags & WIDE != 0
+    }
+
+    pub fn is_mutable(&self) -> bool {
+        self.flags & MUTABLE != 0
     }
 
     /// Characters, which is what `CFStringGetLength` reports.

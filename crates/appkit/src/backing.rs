@@ -4005,9 +4005,10 @@ fn compose_window(window: Id) {
     let composed_before = stores
         .as_ref()
         .is_some_and(|stores| stores.contains_key(&(sdl as usize)));
-    // A window with chrome always has something of its own to show.
+    // A window with painted chrome rows always has something of its own to show.
     let chrome = crate::decor::pixels(sdl);
-    if !composed_before && holes.is_empty() && chrome.is_none() && !has_effect_views {
+    let has_chrome_rows = chrome.as_ref().is_some_and(|c| c.height > 0);
+    if !composed_before && holes.is_empty() && !has_chrome_rows && !has_effect_views {
         let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
         let drawn = views.as_ref().is_some_and(|views| {
             placed
@@ -5021,7 +5022,15 @@ fn present_dirty_stores() -> Vec<sdl3::Window> {
                 let chrome_rows = chrome.as_ref().map_or(0, |chrome| chrome.height as usize);
                 make_opaque(pixels, columns, rows, pitch, chrome_rows);
                 if let Some(chrome) = chrome.as_ref().filter(|chrome| chrome.radius > 0.0) {
-                    chrome::corners::clip(pixels, columns, rows, pitch, chrome.radius, false, true);
+                    chrome::corners::clip(
+                        pixels,
+                        columns,
+                        rows,
+                        pitch,
+                        chrome.radius,
+                        chrome_rows == 0,
+                        true,
+                    );
                 }
             }
             rows > 0 && columns > 0

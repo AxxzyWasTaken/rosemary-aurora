@@ -184,6 +184,7 @@ fn glass_pixel_at(
     radius_px: f64,
     base_rgba: [f64; 4],
     dark: bool,
+    density: f64,
 ) -> ([u8; 4], f64) {
     let sdf = rounded_rect_sdf(px, py, view_rect, radius_px);
     let cov = if radius_px <= 0.0 {
@@ -219,15 +220,19 @@ fn glass_pixel_at(
         a = (a + sheen * 0.35).min(0.95);
     }
 
-    // 1px specular rim highlight along the inner perimeter of the rounded rect,
-    // strongest along the top edge and softer along sides and bottom.
-    if (-1.5..=0.5).contains(&sdf) {
-        let edge_strength = (1.0 - (sdf + 0.5).abs()).clamp(0.0, 1.0);
+    // Specular rim highlight along the inner perimeter of the rounded rect,
+    // scaled cleanly for 1x and 2x Retina displays: strongest along the top
+    // edge and softer along sides and bottom.
+    let scale = density.clamp(1.0, 4.0);
+    let rim_band = 1.0 * scale;
+    let rim_center = -0.5 * scale;
+    if sdf >= -(rim_band + 0.5) && sdf <= 0.5 {
+        let edge_strength = (1.0 - ((sdf - rim_center).abs() / (rim_band * 0.75).max(1.0))).clamp(0.0, 1.0);
         let dist_top = (py - view_rect.y as f64).max(0.0);
         let dist_bottom = ((view_rect.y + view_rect.height) as f64 - py).max(0.0);
-        let top_bias = if dist_top <= 2.0 + radius_px * 0.35 {
+        let top_bias = if dist_top <= 2.0 * scale + radius_px * 0.35 {
             1.0
-        } else if dist_bottom <= 2.0 {
+        } else if dist_bottom <= 2.0 * scale {
             0.42
         } else {
             0.58
@@ -319,7 +324,7 @@ unsafe extern "C" fn draw_glass_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
             let row = &mut pixels[row_start..row_start + width as usize * 4];
             for (x, dst) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let px = x as f64 + 0.5;
-                let (pixel, _) = glass_pixel_at(px, py, view_rect, radius_px, rgba, dark);
+                let (pixel, _) = glass_pixel_at(px, py, view_rect, radius_px, rgba, dark, density);
                 *dst = pixel;
             }
         }
@@ -700,6 +705,7 @@ pub(crate) fn render_effect_into_buffer(
                     radius_px,
                     rgba,
                     dark,
+                    density,
                 )
             } else {
                 (flat_pixel, 1.0)
@@ -1273,5 +1279,24 @@ mod tests {
         assert!(crate::decor::has_blur_regions(sdl));
 
         close_test_window(window);
+    }
+
+    #[test]
+    fn glass_specular_rim_scales_cleanly_at_2x_retina() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 120,
+        };
+        let base = [0.16, 0.17, 0.21, 0.56];
+        let (rim_top, cov_top) = glass_pixel_at(80.5, 1.5, rect, 20.0, base, true, 2.0);
+        let (interior, cov_mid) = glass_pixel_at(80.5, 60.5, rect, 20.0, base, true, 2.0);
+        assert!((cov_top - 1.0).abs() < 1e-6);
+        assert!((cov_mid - 1.0).abs() < 1e-6);
+        assert!(
+            rim_top[3] > interior[3],
+            "2x Retina glass top rim ({rim_top:?}) must brighten above interior ({interior:?})"
+        );
     }
 }

@@ -2524,13 +2524,28 @@ static REMOVE_IMAGE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The `objc_addLoadImageFunc` callbacks, as native-callable addresses.
 static LOAD_IMAGE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// Whether the image at `header` has Objective-C metadata, which is what
-/// libobjc keeps an image for and so what its load-image callbacks hear about.
+/// Whether the image at `header` has Objective-C or Swift runtime metadata,
+/// which is what `objc_addLoadImageFunc` callbacks (notably `libswiftCore`'s
+/// protocol-conformance and type-metadata scanner) need to hear about.
 fn has_objc(header: u64) -> bool {
+    const SWIFT_SECTIONS: &[&[u8]] = &[
+        b"__swift5_proto",
+        b"__swift5_protos",
+        b"__swift5_types",
+        b"__swift5_types2",
+        b"__swift5_assocty",
+        b"__swift5_fieldmd",
+        b"__swift5_builtin",
+        b"__swift5_capture",
+        b"__swift5_mpenum",
+    ];
     [b"__DATA".as_slice(), b"__DATA_CONST", b"__DATA_DIRTY"]
         .into_iter()
         .any(|segment| load_command_in(header, segment, Some(b"__objc_imageinfo")) != 0)
         || load_command_in(header, b"__OBJC", Some(b"__image_info")) != 0
+        || SWIFT_SECTIONS
+            .iter()
+            .any(|section| load_command_in(header, b"__TEXT", Some(section)) != 0)
 }
 
 /// Tell one `objc_func_loadImage` about one image.
@@ -3375,6 +3390,9 @@ pub(crate) mod entry {
         let record = super::load_command_in(header, segment.to_bytes(), Some(section.to_bytes()))
             as *const u8;
         if text.is_null() || record.is_null() {
+            // SAFETY: `size` was checked non-null above and is writable per Apple's
+            // `getsectiondata` contract, which zeroes `*size` when the section is absent.
+            unsafe { size.write_unaligned(0) };
             return 0;
         }
         // SAFETY: a `segment_command_64` and a `section_64` inside the mapped
@@ -3783,7 +3801,7 @@ pub(crate) mod entry {
 
 /// Every name [`provider`] defines, the library that really exports it, and
 /// the function it binds to.
-fn entries() -> [(&'static str, &'static str, *const ()); 34] {
+fn entries() -> [(&'static str, &'static str, *const ()); 35] {
     [
         (
             "_NSAddImage",
@@ -3897,6 +3915,11 @@ fn entries() -> [(&'static str, &'static str, *const ()); 34] {
         ),
         (
             "_objc_addLoadImageFunc",
+            crate::frameworks::LIBOBJC,
+            entry::objc_add_load_image_func as *const (),
+        ),
+        (
+            "_objc_addLoadImageFunc2",
             crate::frameworks::LIBOBJC,
             entry::objc_add_load_image_func as *const (),
         ),
@@ -4392,5 +4415,73 @@ mod tests {
     fn reexport_with_no_mapped_target_is_unresolved() {
         let peers = [linked("/usr/lib/libc++.1.dylib", 0x1000, Vec::new())];
         assert!(peers[0].resolve(&peers, "___dynamic_cast", 0).is_none());
+    }
+
+    /// Build a minimal in-memory 64-bit Mach-O header with a `__TEXT` segment
+    /// containing one named section so `has_objc` and `getsectiondata` can be
+    /// exercised directly.
+    fn synthetic_header_with_text_section(section_name: &[u8], section_size: u64) -> Vec<u8> {
+        const MH_MAGIC_64: u32 = 0xfeed_facf;
+        const LC_SEGMENT_64: u32 = 0x19;
+        const HEADER_SIZE: usize = 32;
+        const SEG_CMD_SIZE: usize = 72;
+        const SECT_SIZE: usize = 80;
+        let cmd_size = (SEG_CMD_SIZE + SECT_SIZE) as u32;
+        let mut buf = vec![0u8; HEADER_SIZE + cmd_size as usize + 16];
+        buf[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds
+        buf[20..24].copy_from_slice(&cmd_size.to_le_bytes()); // sizeofcmds
+        let seg = HEADER_SIZE;
+        buf[seg..seg + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        buf[seg + 4..seg + 8].copy_from_slice(&cmd_size.to_le_bytes());
+        buf[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+        buf[seg + 24..seg + 32].copy_from_slice(&0x1000u64.to_le_bytes()); // vmaddr
+        buf[seg + 64..seg + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects
+        let sect = seg + SEG_CMD_SIZE;
+        buf[sect..sect + section_name.len()].copy_from_slice(section_name);
+        buf[sect + 16..sect + 22].copy_from_slice(b"__TEXT");
+        buf[sect + 32..sect + 40].copy_from_slice(&0x1080u64.to_le_bytes()); // addr
+        buf[sect + 40..sect + 48].copy_from_slice(&section_size.to_le_bytes()); // size
+        buf
+    }
+
+    /// Pure-Swift images carrying `__TEXT,__swift5_proto` without
+    /// `__objc_imageinfo` must still pass `has_objc` so `libswiftCore`'s
+    /// `objc_addLoadImageFunc` discovers protocol conformances such as
+    /// `String : _ObjectiveCBridgeable`.
+    #[test]
+    fn has_objc_recognizes_swift_metadata_sections_and_getsectiondata_zeroes_on_miss() {
+        let swift_only = synthetic_header_with_text_section(b"__swift5_proto", 24);
+        let header = swift_only.as_ptr() as usize as u64;
+        assert!(has_objc(header));
+
+        let mut size = 0xdead_beefu64;
+        // SAFETY: `header` points at a valid synthetic Mach-O header and `size` is writable.
+        let addr = unsafe {
+            entry::getsectiondata(
+                header,
+                c"__TEXT".as_ptr(),
+                c"__swift5_proto".as_ptr(),
+                &mut size,
+            )
+        };
+        assert_eq!(addr, header + 0x80);
+        assert_eq!(size, 24);
+
+        // Missing section must zero `*size` rather than leaving stale bytes.
+        // SAFETY: as above.
+        let missing = unsafe {
+            entry::getsectiondata(
+                header,
+                c"__TEXT".as_ptr(),
+                c"__swift5_types".as_ptr(),
+                &mut size,
+            )
+        };
+        assert_eq!(missing, 0);
+        assert_eq!(size, 0);
+
+        let plain = synthetic_header_with_text_section(b"__text", 16);
+        assert!(!has_objc(plain.as_ptr() as usize as u64));
     }
 }

@@ -129,6 +129,7 @@ exports::exports! {
         "CFArrayExchangeValuesAtIndices" => api::CFArrayExchangeValuesAtIndices,
         "CFArraySortValues" => api::CFArraySortValues,
         "CFArrayCreateCopy" => api::CFArrayCreateCopy,
+        "CFArrayCreateMutableCopy" => api::CFArrayCreateMutableCopy,
         "CFArrayInsertValueAtIndex" => api::CFArrayInsertValueAtIndex,
         "CFArrayRemoveValueAtIndex" => api::CFArrayRemoveValueAtIndex,
         "CFArrayRemoveAllValues" => api::CFArrayRemoveAllValues,

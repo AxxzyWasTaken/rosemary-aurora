@@ -269,13 +269,43 @@ unsafe extern "C" fn get_bytes_in_range(
             }
         };
     }
-    converted > 0
+    converted > 0 || range.length == 0
 }
 
 /// `-isNSString__`, which libswiftCore asks to tell an NSString from another
 /// object it was handed as one.
 unsafe extern "C" fn is_ns_string(_receiver: Id, _sel: Sel) -> i8 {
     1
+}
+
+/// `-isNSCFConstantString__` on `__NSCFConstantString`.
+unsafe extern "C" fn is_nscf_constant_string(_receiver: Id, _sel: Sel) -> i8 {
+    1
+}
+
+/// `-_isCString`: whether this string's backing buffer is 8-bit ASCII/C-string
+/// storage rather than UTF-16.
+unsafe extern "C" fn is_c_string(receiver: Id, _sel: Sel) -> bool {
+    // SAFETY: an `NSString`.
+    unsafe { corefoundation::string::as_string(receiver as CFTypeRef) }
+        .is_some_and(|s| !s.is_wide())
+}
+
+/// `-fastestEncoding` / `-smallestEncoding`: `NSASCIIStringEncoding` for pure
+/// 7-bit ASCII, `NSUTF8StringEncoding` for 8-bit UTF-8, and
+/// `NSUnicodeStringEncoding` (UTF-16) for wide strings.
+unsafe extern "C" fn fastest_encoding(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: an `NSString`.
+    match unsafe { corefoundation::string::as_string(receiver as CFTypeRef) } {
+        Some(s) if !s.is_wide() => {
+            if s.utf8().is_ascii() {
+                ns_encoding::ASCII
+            } else {
+                ns_encoding::UTF8
+            }
+        }
+        _ => ns_encoding::UNICODE,
+    }
 }
 
 /// A new autoreleased string of `units[from..to]`, clamped to its length.
@@ -329,8 +359,14 @@ unsafe extern "C" fn description(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn copy(receiver: Id, _sel: Sel) -> Id {
-    // A copy of an immutable string is the string, which is what Apple's does
-    // and why `-copy` on one is free.
+    // A copy of an immutable string is the string itself (free, as Apple's is);
+    // a copy of a mutable string must return an independent immutable snapshot.
+    // SAFETY: an `NSString`.
+    if unsafe { corefoundation::string::as_string(receiver as CFTypeRef) }
+        .is_some_and(|s| s.is_mutable())
+    {
+        return unsafe { api::CFStringCreateCopy(std::ptr::null(), receiver as CFTypeRef) as Id };
+    }
     objc::arc::retain(receiver)
 }
 
@@ -1973,6 +2009,9 @@ pub(crate) fn install() {
         "getCharacters:" => get_characters, c"v24@0:8^S16";
         "_fastCStringContents:" => fast_c_string_contents, c"r*20@0:8c16";
         "_fastCharacterContents" => fast_character_contents, c"r^S16@0:8";
+        "_isCString" => is_c_string, c"B16@0:8";
+        "fastestEncoding" => fastest_encoding, c"Q16@0:8";
+        "smallestEncoding" => fastest_encoding, c"Q16@0:8";
         "getBytes:maxLength:usedLength:encoding:options:range:remainingRange:"
             => get_bytes_in_range, c"B80@0:8^v16Q24^Q32Q40Q48{_NSRange=QQ}56^{_NSRange=QQ}72";
         "isNSString__" => is_ns_string, c"c16@0:8";
@@ -2091,6 +2130,10 @@ pub(crate) fn install() {
         "initWithCharacters:length:" => init_with_characters, c"@32@0:8^S16Q24";
         "initWithCharactersNoCopy:length:freeWhenDone:" => init_with_characters_no_copy,
             c"@36@0:8^S16Q24c32";
+    });
+    let constant = corefoundation::string::constant_class();
+    methods!(constant, {
+        "isNSCFConstantString__" => is_nscf_constant_string, c"c16@0:8";
     });
 }
 
@@ -2418,5 +2461,142 @@ mod tests {
         };
         // SAFETY: an NSString this call created.
         assert_eq!(unsafe { bytes(encoded) }, b"/login/a%20b%3Fnext=x");
+    }
+
+    #[test]
+    fn swift_bridging_empty_get_bytes_mutable_copy_and_type_predicates() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+
+        // 1. Empty string getBytes:maxLength:... must return YES (true) for length 0.
+        let empty = from_str("");
+        let sel_get =
+            objc::sel::get("getBytes:maxLength:usedLength:encoding:options:range:remainingRange:");
+        let mut used = 99usize;
+        let mut remaining = NSRange {
+            location: 7,
+            length: 7,
+        };
+        let ok = unsafe {
+            get_bytes_in_range(
+                empty,
+                sel_get,
+                std::ptr::null_mut(),
+                0,
+                &mut used,
+                ns_encoding::UTF8,
+                0,
+                NSRange {
+                    location: 0,
+                    length: 0,
+                },
+                &mut remaining,
+            )
+        };
+        assert!(ok, "empty range conversion must succeed");
+        assert_eq!(used, 0);
+        assert_eq!(remaining.location, 0);
+        assert_eq!(remaining.length, 0);
+
+        // 2. Mutable string -copy returns an independent immutable snapshot.
+        let mutable = corefoundation::string::new_mutable() as Id;
+        unsafe {
+            corefoundation::string::set_bytes(mutable as CFTypeRef, b"alpha");
+            let snapshot = copy(mutable, objc::sel::get("copy"));
+            assert_ne!(snapshot, mutable);
+            assert!(
+                !corefoundation::string::as_string(snapshot as CFTypeRef)
+                    .expect("CFString")
+                    .is_mutable()
+            );
+            corefoundation::string::set_bytes(mutable as CFTypeRef, b"beta");
+            assert_eq!(bytes(snapshot), b"alpha");
+            assert_eq!(bytes(mutable), b"beta");
+            objc::arc::release(snapshot);
+        }
+
+        // 3. _isCString, fastestEncoding, isNSString__ on NSString vs plain NSObject,
+        //    and CFGetTypeID / CFCopyTypeIDDescription on NSString subclasses.
+        let ascii = from_str("iina-video");
+        let wide = corefoundation::string::from_utf16(&[0x0061, 0x2603]) as Id;
+        let nsobject = objc::object::create_instance(
+            objc::class::lookup(c"NSObject").expect("NSObject"),
+            0,
+        );
+        unsafe {
+            let ask_i8: unsafe extern "C" fn(Id, Sel) -> i8 =
+                std::mem::transmute(objc::msg::entry());
+            let ask_bool: unsafe extern "C" fn(Id, Sel) -> bool =
+                std::mem::transmute(objc::msg::entry());
+            let ask_usize: unsafe extern "C" fn(Id, Sel) -> usize =
+                std::mem::transmute(objc::msg::entry());
+
+            assert_eq!(ask_i8(ascii, objc::sel::get("isNSString__")), 1);
+            assert_eq!(ask_i8(nsobject, objc::sel::get("isNSString__")), 0);
+            assert_eq!(ask_i8(nsobject, objc::sel::get("isNSObject__")), 1);
+            assert_eq!(ask_i8(ascii, objc::sel::get("isNSCFConstantString__")), 0);
+            assert!(ask_bool(ascii, objc::sel::get("_isCString")));
+            assert!(!ask_bool(wide, objc::sel::get("_isCString")));
+            assert_eq!(
+                ask_usize(ascii, objc::sel::get("fastestEncoding")),
+                ns_encoding::ASCII
+            );
+            assert_eq!(
+                ask_usize(wide, objc::sel::get("fastestEncoding")),
+                ns_encoding::UNICODE
+            );
+
+            // __NSCFString descends from NSString and reports CFStringGetTypeID().
+            let ns_string_cls = objc::class::lookup(c"NSString").expect("NSString");
+            let is_kind: unsafe extern "C" fn(Id, Sel, Id) -> bool =
+                std::mem::transmute(objc::msg::entry());
+            assert!(is_kind(
+                ascii,
+                objc::sel::get("isKindOfClass:"),
+                objc::class::ptr(ns_string_cls) as Id
+            ));
+            assert_eq!(
+                api::CFGetTypeID(ascii as CFTypeRef),
+                api::CFStringGetTypeID()
+            );
+            let desc = api::CFCopyTypeIDDescription(api::CFStringGetTypeID());
+            assert_eq!(bytes(desc as Id), b"CFString");
+            api::CFRelease(desc);
+
+            // A direct NSString subclass (like Swift's __StringStorage) also gets
+            // CFStringGetTypeID() and works with CFStringGetLength / CFStringCreateCopy.
+            unsafe extern "C" fn custom_len(_r: Id, _s: Sel) -> usize {
+                3
+            }
+            unsafe extern "C" fn custom_char(_r: Id, _s: Sel, idx: usize) -> u16 {
+                [b'a' as u16, b'b' as u16, b'c' as u16][idx]
+            }
+            let sub = corefoundation::base::register(
+                c"RosemarySwiftBridgeTestString",
+                Some(ns_string_cls),
+                std::mem::size_of::<usize>(),
+                false,
+            );
+            crate::define::methods!(sub, {
+                "length" => custom_len, c"Q16@0:8";
+                "characterAtIndex:" => custom_char, c"S24@0:8Q16";
+            });
+            let swift_like = objc::object::create_instance(sub, 0);
+            assert_eq!(
+                api::CFGetTypeID(swift_like as CFTypeRef),
+                api::CFStringGetTypeID()
+            );
+            assert_eq!(api::CFStringGetLength(swift_like as CFTypeRef), 3);
+            let copied = api::CFStringCreateCopy(std::ptr::null(), swift_like as CFTypeRef);
+            assert!(!copied.is_null());
+            assert_eq!(bytes(copied as Id), b"abc");
+            api::CFRelease(copied);
+            objc::arc::release(swift_like);
+        }
+
+        objc::arc::pool_pop(pool);
+        for obj in [empty, mutable, ascii, wide, nsobject] {
+            objc::arc::release(obj);
+        }
     }
 }
