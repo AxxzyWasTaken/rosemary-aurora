@@ -431,6 +431,9 @@ fn analyze_function_ctx(
     let mut return_prov = Provenance::Unknown;
     let mut return_origin = ReturnOrigin::Unknown;
     let mut fallback_psb = false;
+    let mut fb_restarts = 0u32;
+    let mut clean_alloca_mem: HashMap<(ValueId, Option<i64>), Provenance> = HashMap::new();
+    let mut clean_param_mem: ParamMemMap = ParamMemMap::new();
     for _iter in 0..64 {
         let mut changed = false;
         discovered_callees.clear();
@@ -1537,8 +1540,89 @@ fn analyze_function_ctx(
             }
         }
 
+        // If Phase 2 (`fallback_psb = true`) discovered any new non-`Psb`
+        // (e.g. `PrivateScratch`) stored pointer in a local alloca or private
+        // parameter — for example via a callee whose `FuncContext` only matched
+        // `all_states` once another argument defaulted to `Psb` — restart from
+        // a clean `prov` map with those newly discovered non-`Psb` entries
+        // pre-seeded so earlier loads do not retain a stale speculative `Psb`
+        // that conflicts with the true `PrivateScratch` provenance.
+        if fallback_psb && fb_restarts < 4 {
+            let mut discovered_non_psb = false;
+            for (&key, &p) in &stored_in_alloca {
+                if matches!(
+                    p,
+                    Provenance::PrivateScratch | Provenance::Workgroup | Provenance::ConstGlobal
+                ) {
+                    let prev = clean_alloca_mem
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(Provenance::Unknown);
+                    let joined = prev.join(p);
+                    if joined != prev {
+                        clean_alloca_mem.insert(key, joined);
+                        discovered_non_psb = true;
+                    }
+                }
+            }
+            for (&key, &p) in &stored_in_param {
+                if matches!(
+                    p,
+                    Provenance::PrivateScratch | Provenance::Workgroup | Provenance::ConstGlobal
+                ) {
+                    let prev = clean_param_mem
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(Provenance::Unknown);
+                    let joined = prev.join(p);
+                    if joined != prev {
+                        clean_param_mem.insert(key, joined);
+                        discovered_non_psb = true;
+                    }
+                }
+            }
+            if discovered_non_psb {
+                fb_restarts += 1;
+                stored_in_alloca = clean_alloca_mem.clone();
+                stored_in_param = clean_param_mem.clone();
+                prov.clear();
+                for (p, &pp) in func.params.iter().zip(&ctx.param_provs) {
+                    if module.ty(p.ty).is_pointer() {
+                        prov.insert(p.value, pp);
+                    }
+                }
+                for bb in &func.blocks {
+                    for inst in &bb.insts {
+                        if let (
+                            Some(res),
+                            InstKind::Alloca { addrspace, .. },
+                        ) = (inst.result, &inst.kind)
+                        {
+                            if *addrspace == 3 {
+                                prov.insert(res, Provenance::Workgroup);
+                            } else {
+                                let desired = if alloca_escaped.get(&res).copied().unwrap_or(false)
+                                {
+                                    Provenance::PrivateScratch
+                                } else {
+                                    Provenance::TypedLocal
+                                };
+                                prov.insert(res, desired);
+                            }
+                        }
+                    }
+                }
+                return_prov = Provenance::Unknown;
+                return_origin = ReturnOrigin::Unknown;
+                fallback_psb = false;
+                continue;
+            }
+        }
+
         if !changed {
             if !fallback_psb {
+                clean_alloca_mem = stored_in_alloca.clone();
+                clean_param_mem = stored_in_param.clone();
                 fallback_psb = true;
                 continue;
             }

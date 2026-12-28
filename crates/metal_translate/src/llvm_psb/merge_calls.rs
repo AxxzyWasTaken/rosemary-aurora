@@ -379,6 +379,18 @@ pub fn merge_call_sites(
     let mut merged_callees: Vec<(String, usize)> = Vec::new();
     let mut inlined_wrappers = 0usize;
 
+    // For kernels without exponential inlining blowup (e.g. `shade_surface` at
+    // ~273k inlined insts vs `shade_shadow`/`shade_volume` at 2.4M-3.6M), avoid
+    // aggressively pulling up wrappers and wrapping small helpers into synthetic
+    // state-machine dispatch loops: doing so bloats caller CFGs (945 -> 6,570
+    // blocks), spills live SSA values into multi-KB Private scratch, and defeats
+    // native CFG structurization.
+    let effective_threshold = if config.cost_threshold >= 1_000 && before_inlined_insts <= 500_000 {
+        config.cost_threshold.max(40_000)
+    } else {
+        config.cost_threshold
+    };
+
     for _iter in 0..config.max_iterations {
         let metrics = compute_call_graph_metrics(module, kernel_id);
         let mut did_work = false;
@@ -399,9 +411,14 @@ pub fn merge_call_sites(
                     continue;
                 }
                 let c_inl = metrics.inlined_size.get(&cid).copied().unwrap_or(1);
-                // Merge when duplicating `cid` across its call sites exceeds threshold.
-                let total_cost = eff_caller.saturating_mul(cnt).saturating_mul(c_inl);
-                if total_cost > config.cost_threshold {
+                // Merge only when the duplicated instructions saved by merging
+                // exceed `effective_threshold` (avoids wrapping small helpers
+                // into state-machine dispatch loops that bloat caller CFGs and
+                // spill live registers to Private scratch).
+                let dup_cost = eff_caller
+                    .saturating_mul(cnt.saturating_sub(1))
+                    .saturating_mul(c_inl);
+                if dup_cost > effective_threshold {
                     targets.insert(cid);
                     merged_callees.push((module.func(cid).name.clone(), cnt));
                 }
@@ -417,7 +434,7 @@ pub fn merge_call_sites(
         }
 
         // Step B: Cross-function pull-up. Find the hottest callee still having
-        // `effective_calls >= 2` and `effective_calls * inlined_size > threshold`.
+        // `effective_calls >= 2` and `dup > effective_threshold`.
         // Such a callee is reached through multiple distinct callers. Inline one
         // single-call-site intermediate wrapper on a path from `kernel_id` to a
         // caller of that hot callee (zero duplication!), bringing multiple sites
@@ -428,8 +445,9 @@ pub fn merge_call_sites(
             .filter_map(|&fid| {
                 let eff = metrics.effective_calls.get(&fid).copied().unwrap_or(0);
                 let inl = metrics.inlined_size.get(&fid).copied().unwrap_or(0);
-                if eff >= 2 && eff.saturating_mul(inl) > config.cost_threshold {
-                    Some((eff.saturating_mul(inl), fid))
+                let dup = eff.saturating_sub(1).saturating_mul(inl);
+                if eff >= 2 && dup > effective_threshold {
+                    Some((dup, fid))
                 } else {
                     None
                 }
