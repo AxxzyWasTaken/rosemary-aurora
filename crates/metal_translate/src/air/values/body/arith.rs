@@ -1,6 +1,37 @@
 use super::*;
 
 impl BodyLowering<'_> {
+    /// `UNOP`: `[operand(+type), opcode, fast-math flags?]`.
+    pub(super) fn unary(
+        &mut self,
+        record: &llvm_bitcode::bitcode::Record,
+        fields: &[u64],
+    ) -> Result<Lowered, TranslateError> {
+        let (operand, declared, rest) = self.typed_operand_fields(fields)?;
+        let ([opcode] | [opcode, _]) = rest else {
+            return Err(semantic(format!(
+                "LLVM unary record has operands {fields:?}"
+            )));
+        };
+        let (ty, value) = self.operand(*operand, declared, record, fields)?;
+        let scalar = match self.types[ty] {
+            DecodedType::Vector { element, .. } => &self.types[element],
+            _ => &self.types[ty],
+        };
+        let kind = match (scalar, *opcode) {
+            (DecodedType::Float(_), 0) => InstructionKind::FloatUnary {
+                op: FloatUnaryOp::Negate,
+                value,
+            },
+            _ => {
+                return Err(semantic(format!(
+                    "unsupported LLVM unary opcode {opcode}"
+                )));
+            }
+        };
+        Ok(Lowered::Value(ty, kind))
+    }
+
     pub(super) fn binary(
         &mut self,
         lhs: &u64,

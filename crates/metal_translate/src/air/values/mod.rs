@@ -24,11 +24,15 @@ const GLOBAL_EXPLICIT_TYPE: u64 = 1 << 1;
 const GLOBAL_ADDRESS_SPACE_SHIFT: u64 = 2;
 /// LLVM's `CE_CAST` opcode for `bitcast`.
 const CAST_BITCAST: u64 = 11;
+/// LLVM's `CE_CAST` opcode for `addrspacecast`.
+const CAST_ADDRSPACECAST: u64 = 12;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Constant {
-    /// A pointer `bitcast` of another constant.
+    /// A pointer `bitcast` or `addrspacecast` of another constant.
     Bitcast(usize),
+    /// A module function reference (used in `@llvm.global_ctors` aggregates).
+    Function(usize),
     Null,
     Undef,
     Integer(u64),
@@ -102,7 +106,11 @@ impl ValueTable {
                     let fields = record_values(record);
                     let ty =
                         type_reference(fields.get(if *version == 2 { 2 } else { 0 }), types.len())?;
-                    table.values.push(Value { ty, constant: None });
+                    let id = table.values.len();
+                    table.values.push(Value {
+                        ty,
+                        constant: Some(Constant::Function(id)),
+                    });
                 }
                 // A module global: Metal's constant lookup tables and its
                 // `threadgroup` arrays live here.
@@ -111,11 +119,13 @@ impl ValueTable {
                     let index = if *version == 2 { 2 } else { 0 };
                     let declared = type_reference(fields.get(index), types.len())?;
                     let flags = fields.get(index + 1).copied().unwrap_or(0);
-                    // Empty appending arrays (notably llvm.global_ctors) have
-                    // a value ID but no storage or initializers to lower.
+                    // Appending metadata arrays (`@llvm.global_ctors`,
+                    // `@llvm.compiler.used`, `@llvm.used`) have a value ID but
+                    // no shader storage; `air.static_init` functions are
+                    // already discovered directly by their section name.
                     const APPENDING: u64 = 2;
                     if fields.get(index + 3) == Some(&APPENDING)
-                        && matches!(types[declared], DecodedType::Array { count: 0, .. })
+                        && matches!(types[declared], DecodedType::Array { .. })
                     {
                         table.values.push(Value {
                             ty: declared,
@@ -242,7 +252,15 @@ impl ValueTable {
                     let member = self.values.get(id).ok_or_else(|| {
                         semantic("LLVM aggregate constant refers to a missing value")
                     })?;
-                    if member.ty != ty || member.constant.is_none() {
+                    let type_matches = member.ty == ty
+                        || matches!(
+                            (&member.constant, &types[ty]),
+                            (
+                                Some(Constant::Function(_)),
+                                DecodedType::Pointer { pointee, .. }
+                            ) if *pointee == member.ty
+                        );
+                    if !type_matches || member.constant.is_none() {
                         return Err(semantic(
                             "LLVM aggregate constant has an invalid element type or nonconstant value",
                         ));
@@ -422,6 +440,9 @@ impl ValueTable {
                 .cloned()
                 .ok_or_else(|| semantic("LLVM constant pointer bitcast needs lowering"));
         }
+        if let Constant::Function(_) = constant {
+            return Err(semantic("LLVM function constant cannot be materialized"));
+        }
         let ty = ir_type(value.ty, types)?;
         active.push(id);
         let result = match constant {
@@ -457,7 +478,9 @@ impl ValueTable {
             }
             Constant::Null => zero_composite(&ty)?,
             Constant::Global(index) => Operand::Global { index: *index, ty },
-            Constant::Bitcast(_) => unreachable!("answered before its type is needed"),
+            Constant::Bitcast(_) | Constant::Function(_) => {
+                unreachable!("answered before its type is needed")
+            }
         };
         active.pop();
         operands.insert(id, result.clone());
@@ -540,14 +563,20 @@ fn decode_constant(
 ) -> Result<Constant, TranslateError> {
     match (code, fields, ty) {
         // CE_CAST: opcode, source type, source.
-        (11, [CAST_BITCAST, _, source], DecodedType::Pointer { .. }) => Ok(Constant::Bitcast(
-            usize::try_from(*source).map_err(|_| semantic("LLVM constant reference overflows"))?,
-        )),
-        (2 | 3, [], DecodedType::Void | DecodedType::Function { .. } | DecodedType::Metadata) => {
-            Err(semantic("LLVM constant has a nonvalue type"))
-        }
+        (
+            11,
+            [CAST_BITCAST | CAST_ADDRSPACECAST, _, source],
+            DecodedType::Pointer { .. },
+        ) => Ok(Constant::Bitcast(usize::try_from(*source).map_err(|_| {
+            semantic("LLVM constant reference overflows")
+        })?)),
+        (
+            2 | 3 | 26,
+            [],
+            DecodedType::Void | DecodedType::Function { .. } | DecodedType::Metadata,
+        ) => Err(semantic("LLVM constant has a nonvalue type")),
         (2, [], _) => Ok(Constant::Null),
-        (3, [], _) => Ok(Constant::Undef),
+        (3 | 26, [], _) => Ok(Constant::Undef),
         (4, [encoded], DecodedType::Integer(bits @ 1..=64)) => {
             let value = decode_sign_rotated(*encoded) as u64;
             Ok(Constant::Integer(if *bits == 64 {

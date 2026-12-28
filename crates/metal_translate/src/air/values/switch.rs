@@ -108,8 +108,12 @@ pub(super) struct PhiFixup {
 }
 
 /// LLVM record codes which end a basic block.
+///
+/// Record 55 is `FUNC_CODE_OPERAND_BUNDLE` and 56 is `FUNC_CODE_INST_UNOP`
+/// (`fneg`), neither of which is a terminator; 48 (`cleanupret`), 49
+/// (`catchret`), 52 (`catchswitch`), and 57 (`callbr`) are terminators.
 pub(super) fn is_terminator(code: u64) -> bool {
-    matches!(code, 10 | 11 | 12 | 13 | 15 | 31 | 39 | 55 | 56)
+    matches!(code, 10 | 11 | 12 | 13 | 15 | 31 | 39 | 48 | 49 | 52 | 57)
 }
 
 pub(super) fn block_id(index: u64, count: usize) -> Result<BlockId, TranslateError> {

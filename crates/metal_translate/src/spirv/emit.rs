@@ -72,6 +72,10 @@ pub(super) struct Emitter {
     /// The signed type a stage input is declared with, where it differs from
     /// its signless parameter.
     pub(super) signed_inputs: HashMap<ValueId, u32>,
+    /// 32-bit SPIR-V integer types for Vulkan integer scalar BuiltIns
+    /// (`VertexIndex`, `InstanceIndex`, etc.) whose Metal parameter is narrower
+    /// (e.g. `ushort vid [[vertex_id]]`); loads narrow via `OpUConvert`.
+    pub(super) widened_builtin_inputs: HashMap<ValueId, u32>,
     /// Output variables in the order of the entry point's output list; each
     /// receives one component of the returned value.
     pub(super) stage_outputs: Vec<StageOutputVar>,
@@ -120,6 +124,7 @@ impl Emitter {
             glsl_std_450,
             stage_inputs: HashMap::new(),
             signed_inputs: HashMap::new(),
+            widened_builtin_inputs: HashMap::new(),
             stage_outputs: Vec::new(),
             return_type: None,
             writes_depth: false,

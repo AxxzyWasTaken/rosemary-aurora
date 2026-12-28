@@ -492,6 +492,7 @@ impl BodyLowering<'_> {
             (2, [lhs, rhs, opcode] | [lhs, rhs, opcode, _] | [lhs, _, rhs, opcode, _]) => {
                 self.binary(lhs, rhs, opcode, record, fields)
             }
+            (56, _) => self.unary(record, fields),
             (34, [_, cc, callee, args @ ..])
                 if cc & ((1 << CALL_EXPLICIT_TYPE) | (1 << CALL_FMF)) == 0 =>
             {

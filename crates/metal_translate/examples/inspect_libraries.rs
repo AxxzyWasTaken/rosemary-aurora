@@ -12,16 +12,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.parse())
         .transpose()?
         .unwrap_or(10usize);
-    // Report what a device with 64-bit integer support would accept; that is
-    // the common desktop Vulkan profile.
+    // Report what a Vulkan 1.3 desktop / Apple Silicon (Honeykrisp) device
+    // accepts, including 8/16/64-bit integer and fp16 storage/IO capabilities.
     let target = TargetProfile {
         shader_int8: true,
+        shader_int16: true,
         shader_int64: true,
+        shader_float16: true,
         storage_buffer8_bit_access: true,
+        uniform_and_storage_buffer8_bit_access: true,
+        storage_buffer16_bit_access: true,
+        uniform_and_storage_buffer16_bit_access: true,
+        storage_input_output16: true,
+        shader_storage_image_read_without_format: true,
         shader_storage_image_write_without_format: true,
         variable_pointers_storage_buffer: true,
         variable_pointers: true,
         demote_to_helper_invocation: true,
+        group_non_uniform: true,
         ..TargetProfile::vulkan_1_3()
     };
     for (ordinal, offset) in bytes
@@ -63,6 +71,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .collect::<Vec<_>>();
                     match emit_spirv(&module, &target) {
                         Ok(library) => {
+                            if let Some(directory) = std::env::var_os("ROSEMARY_SPIRV_OUT") {
+                                let _ = std::fs::create_dir_all(&directory);
+                                for (entry_idx, entry) in library.entries.iter().enumerate() {
+                                    let bytes: Vec<u8> = entry
+                                        .words
+                                        .iter()
+                                        .flat_map(|w| w.to_le_bytes())
+                                        .collect();
+                                    let path = std::path::Path::new(&directory).join(format!(
+                                        "{ordinal}-{mod_idx}-{entry_idx}-{}.spv",
+                                        entry.name.replace('/', "_")
+                                    ));
+                                    let _ = std::fs::write(path, bytes);
+                                }
+                            }
                             println!(
                                 "{ordinal}#{mod_idx} ({entries:?}): OK {:?}",
                                 library

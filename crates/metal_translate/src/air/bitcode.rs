@@ -364,7 +364,7 @@ fn parse_packed_air(
         functions: vec![function],
         globals,
         entries: vec![EntryPoint {
-            early_fragment_tests: false,
+            early_fragment_tests: interface.early_fragment_tests,
             function: 0,
             stage,
             resources,
