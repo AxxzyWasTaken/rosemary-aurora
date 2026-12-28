@@ -98,7 +98,7 @@ pub(crate) fn linked_function_names(linked: Id) -> Vec<String> {
             if !func_id.is_null() && object::is_kind(func_id, c"RosemaryMTLFunction") {
                 // SAFETY: checked `RosemaryMTLFunction`.
                 let func = unsafe { object::body_ref::<crate::Function>(func_id) };
-                names.push(func.name.clone());
+                names.push(func.entry_name.clone());
             }
         }
     }
@@ -518,11 +518,15 @@ pub(super) unsafe extern "C" fn function_handle_with_function(
     // SAFETY: checked classes above.
     let pipeline = unsafe { object::body_ref::<ComputePipeline>(receiver) };
     let func = unsafe { object::body_ref::<crate::Function>(function) };
-    let function_id = pipeline.function_id(&func.name);
-    let function_type = match func.stage {
-        metal_translate::ir::Stage::Vertex => 1,
-        metal_translate::ir::Stage::Fragment => 2,
-        _ => 3,
+    let function_id = pipeline.function_id(&func.entry_name);
+    let function_type = if func.is_intersection {
+        6
+    } else {
+        match func.stage {
+            metal_translate::ir::Stage::Vertex => 1,
+            metal_translate::ir::Stage::Fragment => 2,
+            _ => 3,
+        }
     };
     objc::arc::autorelease(object::make(
         c"RosemaryMTLFunctionHandle",

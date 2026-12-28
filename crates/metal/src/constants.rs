@@ -59,6 +59,18 @@ pub(super) unsafe extern "C" fn constant_values_reset(receiver: Id, _sel: Sel) {
         metal_translate::FunctionConstantValues::new();
 }
 
+pub(super) unsafe extern "C" fn constant_values_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: an initialized `MTLFunctionConstantValues`.
+    let values = unsafe { object::body_ref::<ConstantValues>(receiver) }
+        .values
+        .clone();
+    object::make(c"MTLFunctionConstantValues", ConstantValues { values })
+}
+
 pub(super) unsafe extern "C" fn constant_values_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: the body `-init` established, dropped once as the object goes.
     unsafe { std::ptr::drop_in_place(object::body::<ConstantValues>(receiver)) };

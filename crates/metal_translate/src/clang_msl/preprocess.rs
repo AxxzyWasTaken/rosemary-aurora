@@ -47,6 +47,74 @@ pub fn preprocess_msl(source: &str) -> String {
     rewrite_vector_constructors(&with_attrs)
 }
 
+/// Extract all `[[intersection(...)]]` function names declared in `source`,
+/// preserving source order without duplicates.
+pub fn extract_intersection_function_names(source: &str) -> Vec<String> {
+    if !source.contains("intersection(") {
+        return Vec::new();
+    }
+    let bytes = source.as_bytes();
+    let mut names = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // String or char literal
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len()
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(close_rel) = source[i + 2..].find("]]")
+        {
+            let attr_end = i + 2 + close_rel + 2;
+            let inner = source[i + 2..i + 2 + close_rel].trim();
+            if strip_attr_call(inner, "intersection").is_some()
+                && let Some((fn_name, _open_paren, close_paren)) =
+                    find_intersection_fn_signature(source, attr_end)
+            {
+                if !names.contains(&fn_name) {
+                    names.push(fn_name);
+                }
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        let ch = source[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    names
+}
+
 /// Normalize a declaration/signature fragment by stripping address-space
 /// qualifiers (`device`, `thread`, `ccl_global`, `ccl_private`) and collapsing
 /// whitespace so duplicate overloads that collide under flat C++17 can be

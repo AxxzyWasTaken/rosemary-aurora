@@ -1251,4 +1251,82 @@ kernel void fc_specialize_test(
             &all_failures[..all_failures.len().min(10)]
         );
     }
+
+    #[test]
+    fn cycles_clang23_shade_background_specializes_light_pass_flag() {
+        let path = std::path::Path::new(
+            "/home/gast/.cache/agent-tmp/cycles-clang23/857d94143ef71a976d733231e96de06eb74280d5445a3313f8514c3432ee955c.bc",
+        );
+        if !path.is_file() {
+            return;
+        }
+        let bc = std::fs::read(path).expect("read 857d bc");
+        let mut module = decode_bitcode(&bc).expect("decode 857d bc");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink");
+        for name in [
+            "kernel_data_film_pass_flag",
+            "kernel_data_film_denoising_pass_flag",
+            "kernel_data_film_light_pass_flag",
+            "kernel_data_film_pass_stride",
+            "kernel_data_film_pass_combined",
+            "kernel_data_film_pass_volume_majorant",
+            "kernel_data_film_pass_volume_majorant_sample_count",
+            "kernel_data_kernel_features",
+        ] {
+            let fc = module.function_constants.iter().find(|f| f.name == name);
+            eprintln!("FC {name}: {fc:?}");
+        }
+        let mut vals = FunctionConstantValues::new();
+        // Mirror real Cycles scene constants where every unused pass is -1,
+        // `light_pass_flag = 2` (PASSMASK(COMBINED)), `pass_stride = 4`,
+        // `pass_combined = 0`, and `kernel_features = 0x80000803`.
+        for idx in [40u32, 41, 42, 63, 64, 66, 67, 71, 72, 77] {
+            vals.set_index(idx, crate::MTL_DATA_TYPE_INT, &(-1i32).to_le_bytes())
+                .unwrap();
+        }
+        vals.set_index(37, crate::MTL_DATA_TYPE_INT, &2i32.to_le_bytes())
+            .unwrap();
+        vals.set_index(38, crate::MTL_DATA_TYPE_INT, &4i32.to_le_bytes())
+            .unwrap();
+        vals.set_index(39, crate::MTL_DATA_TYPE_INT, &0i32.to_le_bytes())
+            .unwrap();
+        vals.set_index(275, crate::MTL_DATA_TYPE_ULONG, &0x8000_0803u64.to_le_bytes())
+            .unwrap();
+        let art = translate_llvm_psb_kernel_with_constants(
+            &module,
+            "cycles_metal_integrator_shade_background",
+            &vals,
+        )
+        .expect("translate shade_background");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("validate");
+        let dis = disassemble_spirv(&art.words).expect("dis");
+        let atomic_fadd_count = dis.matches("OpAtomicFAddEXT").count();
+        eprintln!(
+            "Specialized shade_background with light_pass_flag=2, features=0x80000803: words={}, OpAtomicFAddEXT={}",
+            art.words.len(),
+            atomic_fadd_count
+        );
+
+        let mut zero_vals = vals.clone();
+        zero_vals
+            .set_index(37, crate::MTL_DATA_TYPE_INT, &0i32.to_le_bytes())
+            .unwrap();
+        let zero_art = translate_llvm_psb_kernel_with_constants(
+            &module,
+            "cycles_metal_integrator_shade_background",
+            &zero_vals,
+        )
+        .expect("translate shade_background (flag=0)");
+        let zero_dis = disassemble_spirv(&zero_art.words).expect("dis0");
+        let zero_atomics = zero_dis.matches("OpAtomicFAddEXT").count();
+        eprintln!(
+            "Specialized shade_background with light_pass_flag=0: words={}, OpAtomicFAddEXT={}",
+            zero_art.words.len(),
+            zero_atomics
+        );
+        assert!(
+            atomic_fadd_count >= zero_atomics + 4,
+            "expected pass_combined (4+ OpAtomicFAddEXT) to survive when light_pass_flag=2 (got {atomic_fadd_count} vs {zero_atomics} when flag=0)"
+        );
+    }
 }

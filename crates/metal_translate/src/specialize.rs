@@ -32,6 +32,14 @@ impl FunctionConstantValues {
         self.by_index.is_empty() && self.by_name.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.by_index.len() + self.by_name.len()
+    }
+
+    pub fn get_index(&self, slot_index: u32) -> Option<&ConstantValue> {
+        self.by_index.get(&slot_index)
+    }
+
     /// `-setConstantValue:type:atIndex:`. Only as many bytes as the type
     /// occupies are read; fewer is an error.
     pub fn set_index(&mut self, index: u32, data_type: u64, bytes: &[u8]) -> Result<(), String> {

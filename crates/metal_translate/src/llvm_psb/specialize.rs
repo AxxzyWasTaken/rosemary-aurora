@@ -508,10 +508,13 @@ fn specialize_function(
                     default_bb,
                     cases,
                 } => {
-                    if let Some(v) = c.as_u128() {
+                    if let Some(raw_v) = c.as_u128()
+                        && let LlvmType::Integer(bits) = *layout_view.ty(c.ty())
+                    {
+                        let v = mask_u128(raw_v, bits);
                         let target = cases
                             .iter()
-                            .find_map(|&(cv, target)| (cv == v).then_some(target))
+                            .find_map(|&(cv, target)| (mask_u128(cv, bits) == v).then_some(target))
                             .unwrap_or(*default_bb);
                         bb.term = Terminator::Br(target);
                         changed = true;
@@ -721,12 +724,21 @@ fn fold_binop(
 fn fold_icmp(
     layout_view: &PsbModule,
     pred: ICmpPred,
-    ty: TypeId,
+    res_ty: TypeId,
     lhs: &Constant,
     rhs: &Constant,
     i1_ty: TypeId,
 ) -> Option<Constant> {
-    let LlvmType::Integer(bits) = *layout_view.ty(ty) else {
+    // `InstKind::ICmp.ty` is the result type (`i1` for scalar icmp, `<N x i1>`
+    // for vector icmp); compare using the operands' integer width, NOT `res_ty`.
+    if !matches!(*layout_view.ty(res_ty), LlvmType::Integer(1)) {
+        return None;
+    }
+    let op_ty = lhs.ty();
+    if rhs.ty() != op_ty {
+        return None;
+    }
+    let LlvmType::Integer(bits) = *layout_view.ty(op_ty) else {
         return None;
     };
     let a = mask_u128(lhs.as_u128()?, bits);
@@ -799,5 +811,65 @@ fn fold_cast(
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llvm_psb::ir::PsbModule;
+
+    #[test]
+    fn fold_icmp_uses_operand_bitwidth_not_i1_result_type() {
+        let mut m = PsbModule {
+            triple: String::new(),
+            datalayout: String::new(),
+            types: Vec::new(),
+            globals: Vec::new(),
+            functions: Vec::new(),
+            function_constants: Vec::new(),
+        };
+        let i1_ty = m.get_or_intern_type(LlvmType::Integer(1));
+        let i32_ty = m.get_or_intern_type(LlvmType::Integer(32));
+        let i64_ty = m.get_or_intern_type(LlvmType::Integer(64));
+
+        // Even bitflag `2 == 0` must fold to false (0), not true via 1-bit masking.
+        let c_two = Constant::Int {
+            ty: i32_ty,
+            value: 2,
+        };
+        let c_zero32 = Constant::Int {
+            ty: i32_ty,
+            value: 0,
+        };
+        let res = fold_icmp(&m, ICmpPred::Eq, i1_ty, &c_two, &c_zero32, i1_ty).unwrap();
+        assert_eq!(res.as_u128(), Some(0));
+
+        // 64-bit even bitflag `0x8000_0800 != 0` must fold to true (1).
+        let c_feat = Constant::Int {
+            ty: i64_ty,
+            value: 0x8000_0800,
+        };
+        let c_zero64 = Constant::Null(i64_ty);
+        let res64 = fold_icmp(&m, ICmpPred::Ne, i1_ty, &c_feat, &c_zero64, i1_ty).unwrap();
+        assert_eq!(res64.as_u128(), Some(1));
+
+        // Signed comparison `-1 < 0` on i32 must fold to true (1), `2 > 0` to true (1).
+        let c_neg1 = Constant::Int {
+            ty: i32_ty,
+            value: u32::MAX as u128,
+        };
+        assert_eq!(
+            fold_icmp(&m, ICmpPred::Slt, i1_ty, &c_neg1, &c_zero32, i1_ty)
+                .unwrap()
+                .as_u128(),
+            Some(1)
+        );
+        assert_eq!(
+            fold_icmp(&m, ICmpPred::Sgt, i1_ty, &c_two, &c_zero32, i1_ty)
+                .unwrap()
+                .as_u128(),
+            Some(1)
+        );
     }
 }

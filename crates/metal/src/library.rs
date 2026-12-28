@@ -412,7 +412,7 @@ fn compile_psb_library(
         Err(psb_error) => return fail_library(error, &psb_error.to_string()),
     };
     let function_constants = compiled.function_constants();
-    let function_reflection = compiled
+    let mut function_reflection: Vec<metal_translate::FunctionReflection> = compiled
         .kernel_names()
         .into_iter()
         .map(|name| {
@@ -425,6 +425,16 @@ fn compile_psb_library(
             }
         })
         .collect();
+    for name in compiled.intersection_function_names() {
+        if !function_reflection.iter().any(|f| f.name == *name) {
+            function_reflection.push(metal_translate::FunctionReflection {
+                name: name.clone(),
+                stage: metal_translate::ir::Stage::Kernel,
+                entry: None,
+                constants: Vec::new(),
+            });
+        }
+    }
     let translated = metal_translate::TranslatedLibrary {
         entries: Vec::new(),
         function_constants,
@@ -495,6 +505,7 @@ pub(super) unsafe extern "C" fn new_function_with_name(receiver: Id, _sel: Sel, 
         report_rejected(library, name);
         return std::ptr::null_mut();
     };
+    let is_intersection = matches!(&library.input, Some(LibraryInput::Psb(psb)) if psb.compiled.is_intersection_function(&definition.name));
     let psb_constants = matches!(&library.input, Some(LibraryInput::Psb(_)))
         .then(metal_translate::FunctionConstantValues::new);
     let entry_name = definition.name.clone();
@@ -506,6 +517,7 @@ pub(super) unsafe extern "C" fn new_function_with_name(receiver: Id, _sel: Sel, 
             entry_name,
             label: std::ptr::null_mut(),
             stage: definition.stage,
+            is_intersection,
             base_entry: definition.entry,
             constants: definition.constants,
             specialized: None,
@@ -587,6 +599,7 @@ pub(super) unsafe fn function_with_constants(
         if let Err(err) = psb.compiled.validate_constants(&values) {
             return fail_library(error, &err.to_string());
         }
+        let is_intersection = psb.compiled.is_intersection_function(&definition.name);
         let entry_name = definition.name.clone();
         return object::make(
             c"RosemaryMTLFunction",
@@ -596,6 +609,7 @@ pub(super) unsafe fn function_with_constants(
                 entry_name,
                 label: std::ptr::null_mut(),
                 stage: definition.stage,
+                is_intersection,
                 base_entry: None,
                 constants: Vec::new(),
                 specialized: None,
@@ -673,6 +687,7 @@ pub(super) unsafe fn function_with_constants(
             entry_name,
             label: std::ptr::null_mut(),
             stage: definition.stage,
+            is_intersection: false,
             base_entry,
             constants: Vec::new(),
             specialized,
@@ -751,11 +766,14 @@ pub(super) unsafe extern "C" fn function_name(receiver: Id, _sel: Sel) -> Id {
     objc::arc::autorelease(foundation::string::from_str(&function.name))
 }
 
-/// `-[MTLFunction functionType]`: `MTLFunctionTypeVertex`, `Fragment` or
-/// `Kernel`.
+/// `-[MTLFunction functionType]`: `MTLFunctionTypeVertex`, `Fragment`,
+/// `Kernel`, or `Intersection` (6).
 pub(super) unsafe extern "C" fn function_type(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: an `RosemaryMTLFunction`.
     let function = unsafe { object::body::<Function>(receiver) };
+    if function.is_intersection {
+        return 6;
+    }
     match function.stage {
         metal_translate::ir::Stage::Vertex => 1,
         metal_translate::ir::Stage::Fragment => 2,
@@ -1106,14 +1124,39 @@ unsafe extern "C" fn function_descriptor_set_object(receiver: Id, sel: Sel, valu
     // SAFETY: an `MTLFunctionDescriptor` of this crate's.
     let desc = unsafe { object::body::<FunctionDescriptor>(receiver) };
     // SAFETY: a selector the runtime owns.
-    let slot = match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
-        b"setName:" => &mut desc.name,
-        b"setSpecializedName:" => &mut desc.specialized_name,
-        b"setConstantValues:" => &mut desc.constant_values,
-        b"setBinaryArchives:" => &mut desc.binary_archives,
+    match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
+        b"setName:" => {
+            objc::arc::release(std::mem::replace(&mut desc.name, objc::arc::retain(value)));
+        }
+        b"setSpecializedName:" => {
+            objc::arc::release(std::mem::replace(
+                &mut desc.specialized_name,
+                objc::arc::retain(value),
+            ));
+        }
+        b"setConstantValues:" => {
+            // `MTLFunctionDescriptor.constantValues` is a `copy` property in Metal
+            // so later mutations or `-reset` on the caller's object do not alter
+            // the descriptor's snapshot.
+            let copied = if !value.is_null() && object::is_kind(value, c"MTLFunctionConstantValues")
+            {
+                let values = unsafe { object::body_ref::<ConstantValues>(value) }
+                    .values
+                    .clone();
+                object::make(c"MTLFunctionConstantValues", ConstantValues { values })
+            } else {
+                objc::arc::retain(value)
+            };
+            objc::arc::release(std::mem::replace(&mut desc.constant_values, copied));
+        }
+        b"setBinaryArchives:" => {
+            objc::arc::release(std::mem::replace(
+                &mut desc.binary_archives,
+                objc::arc::retain(value),
+            ));
+        }
         _ => unreachable!("only registered MTLFunctionDescriptor setters reach this method"),
-    };
-    objc::arc::release(std::mem::replace(slot, objc::arc::retain(value)));
+    }
 }
 
 unsafe extern "C" fn function_descriptor_options(receiver: Id, _sel: Sel) -> u64 {

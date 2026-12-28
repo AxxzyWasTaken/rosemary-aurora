@@ -97,6 +97,8 @@ pub(crate) struct Function {
     pub(crate) entry_name: String,
     label: Id,
     pub(crate) stage: metal_translate::ir::Stage,
+    /// True for MetalRT `[[intersection(...)]]` functions (`MTLFunctionTypeIntersection`).
+    pub(crate) is_intersection: bool,
     base_entry: Option<usize>,
     /// Only the library constants this entry point uses.
     constants: Vec<metal_translate::FunctionConstantInfo>,
@@ -421,6 +423,7 @@ pub fn bootstrap() {
         methods!(constant_values_class, {
             "init" => constant_values_init, c"@16@0:8";
             "reset" => constant_values_reset, c"v16@0:8";
+            "copyWithZone:" => constant_values_copy, c"@24@0:8^{_NSZone=}16";
             "dealloc" => constant_values_dealloc, c"v16@0:8";
             "setConstantValue:type:atIndex:" => set_constant_at_index, c"v40@0:8r^v16Q24Q32";
             "setConstantValue:type:withName:" => set_constant_with_name, c"v40@0:8r^v16Q24@32";

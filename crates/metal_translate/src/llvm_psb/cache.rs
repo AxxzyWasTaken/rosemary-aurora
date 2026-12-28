@@ -13,7 +13,7 @@ use super::spirv::PsbKernelArtifact;
 use crate::sha256::{self, Sha256};
 use crate::{CACHE_VERSION, FunctionConstantValues, TranslateError};
 
-const PSB_CACHE_MAGIC: &[u8; 8] = b"RMPSBV03";
+const PSB_CACHE_MAGIC: &[u8; 8] = b"RMPSBV04";
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);

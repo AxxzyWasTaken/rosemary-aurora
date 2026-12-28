@@ -53,6 +53,7 @@ pub struct PsbKernelArtifact {
 pub struct PsbCompiledLibrary {
     module: PsbModule,
     bc_digest: [u8; 32],
+    intersection_functions: Vec<String>,
 }
 
 impl PsbCompiledLibrary {
@@ -60,11 +61,17 @@ impl PsbCompiledLibrary {
     /// unsink mixed-provenance pointer loads. Individual kernels are translated
     /// lazily via [`Self::translate_kernel`] or [`Self::translate_kernel_cached`].
     pub fn compile(source: &str, macros: &[(String, String)]) -> Result<Self, TranslateError> {
+        let intersection_functions =
+            clang_msl::preprocess::extract_intersection_function_names(source);
         let bc = clang_msl::compile_msl_to_bc(source, macros)?;
         let bc_digest = sha256::digest(&bc);
         let mut module = decode_bitcode(&bc)?;
         unsink_mixed_pointer_loads(&mut module)?;
-        Ok(Self { module, bc_digest })
+        Ok(Self {
+            module,
+            bc_digest,
+            intersection_functions,
+        })
     }
 
     /// SHA-256 digest of the compiled LLVM bitcode backing this library.
@@ -75,6 +82,16 @@ impl PsbCompiledLibrary {
     /// Names of all compute kernels in this library.
     pub fn kernel_names(&self) -> Vec<String> {
         self.module.kernels().map(|f| f.name.clone()).collect()
+    }
+
+    /// Names of all `[[intersection(...)]]` functions declared in the MSL
+    /// source of this library.
+    pub fn intersection_function_names(&self) -> &[String] {
+        &self.intersection_functions
+    }
+
+    pub fn is_intersection_function(&self, name: &str) -> bool {
+        self.intersection_functions.iter().any(|n| n == name)
     }
 
     pub fn has_kernel(&self, name: &str) -> bool {
