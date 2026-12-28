@@ -72,7 +72,8 @@ impl ReadOnlyPlan {
             }
         }
 
-        // Also check whether any reachable function mentions `addrspace(2)` pointers.
+        // Also check whether any reachable function mentions `addrspace(2)` pointers
+        // or is an immutable `RosemaryIft` dispatcher (`dispatch_triangle`/`dispatch_aabb`).
         let has_any_as2 = always_ro_mask != 0
             || contexts_postorder.iter().any(|ctx| {
                 let f = module.func(ctx.func);
@@ -80,8 +81,11 @@ impl ReadOnlyPlan {
                     .iter()
                     .any(|&tid| matches!(module.ty(tid), LlvmType::Pointer { addrspace: 2 }))
             });
+        let has_ift_dispatch = contexts_postorder
+            .iter()
+            .any(|ctx| is_ift_dispatch_func(&module.func(ctx.func).name));
 
-        if !has_any_as2 && noalias_cand_mask == 0 {
+        if !has_any_as2 && noalias_cand_mask == 0 && !has_ift_dispatch {
             return Self::default();
         }
 
@@ -111,7 +115,7 @@ impl ReadOnlyPlan {
         };
 
         let verified_ro_mask = always_ro_mask | (noalias_cand_mask & !tainted);
-        if verified_ro_mask == 0 && !has_any_as2 {
+        if verified_ro_mask == 0 && !has_any_as2 && !has_ift_dispatch {
             if std::env::var_os("ROSEMARY_DEBUG_READONLY").is_some() {
                 eprintln!(
                     "readonly_plan {}: always_as2={:#x} noalias_cand={:#x} tainted={:#x} verified=0x0 ro_values=0",
@@ -367,6 +371,32 @@ fn is_readonly_intrinsic(name: &str) -> bool {
     is_noop_intrinsic(name)
         || name.starts_with("llvm.prefetch")
         || name.starts_with("llvm.invariant.")
+}
+
+/// Returns true for Rosemary's generated MetalRT IFT dispatchers
+/// (`__rosemary_rt::dispatch_triangle` / `__rosemary_rt::dispatch_aabb`), whose
+/// `ift_bda` argument points to host-populated, shader-immutable `RosemaryIft`.
+fn is_ift_dispatch_func(name: &str) -> bool {
+    name.starts_with("_ZN13__rosemary_rt17dispatch_triangle")
+        || name.starts_with("_ZN13__rosemary_rt13dispatch_aabb")
+}
+
+fn ift_bda_param_value(module: &PsbModule, func: &PsbFunction) -> Option<ValueId> {
+    if !is_ift_dispatch_func(&func.name) {
+        return None;
+    }
+    // Signature: ([sret ptr,] i32 rq, i64 ift_bda, ...)
+    let idx = if func
+        .params
+        .first()
+        .is_some_and(|p| module.ty(p.ty).is_pointer())
+    {
+        2
+    } else {
+        1
+    };
+    let p = func.params.get(idx)?;
+    matches!(module.ty(p.ty), LlvmType::Integer(64)).then_some(p.value)
 }
 
 const MAX_TRACKED_OFFSETS_PER_ROOT: usize = 64;
@@ -1336,6 +1366,7 @@ fn run_must_readonly_phase(
                 continue;
             };
             let orig_map = &origins[ctx];
+            let ift_bda_param = ift_bda_param_value(module, func);
 
             let mut callee_param_updates: Vec<(FuncContext, ValueId, RoState)> = Vec::new();
             let mut callee_slot_updates: Vec<(FuncContext, SlotRoot, i64, RoState)> = Vec::new();
@@ -1381,10 +1412,14 @@ fn run_must_readonly_phase(
                                 if let Some(res) = inst.result
                                     && module.ty(*dst_ty).is_pointer()
                                 {
+                                    let is_ift_cast = *op == CastOp::IntToPtr
+                                        && ift_bda_param
+                                            .is_some_and(|p| *val == Operand::Value(p));
                                     let r = if matches!(
                                         module.ty(*dst_ty),
                                         LlvmType::Pointer { addrspace: 2 }
-                                    ) {
+                                    ) || is_ift_cast
+                                    {
                                         RoState::ReadOnly
                                     } else if matches!(
                                         op,

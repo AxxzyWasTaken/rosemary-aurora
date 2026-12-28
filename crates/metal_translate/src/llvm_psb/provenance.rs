@@ -1630,6 +1630,76 @@ fn analyze_function_ctx(
         }
     }
 
+    // Resolve any remaining `Provenance::Unknown` local pointer values (e.g.
+    // Phis/Selects of `null`/`undef` created by CFG structurization or call-site
+    // merging) backward from their pointer uses so SPIR-V lowering assigns the
+    // matching pointer width (`u32` vs `u64`) instead of defaulting `Unknown`
+    // to `Psb` (`u64`) inside a `PrivateScratch` `OpPhi`.
+    let param_values: HashSet<ValueId> = func.params.iter().map(|p| p.value).collect();
+    loop {
+        let mut demand: HashMap<ValueId, Provenance> = HashMap::new();
+        let mut record_demand = |op: &Operand, needed: Provenance| {
+            if matches!(needed, Provenance::Unknown | Provenance::Conflict) {
+                return;
+            }
+            let needed = if needed == Provenance::TypedLocal {
+                Provenance::PrivateScratch
+            } else {
+                needed
+            };
+            if let Operand::Value(v) = op
+                && !param_values.contains(v)
+                && module.ty(func.value_ty(*v)).is_pointer()
+                && prov.get(v).copied().unwrap_or(Provenance::Unknown) == Provenance::Unknown
+            {
+                let e = demand.entry(*v).or_insert(Provenance::Unknown);
+                *e = e.join(needed);
+            }
+        };
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                let Some(res) = inst.result else { continue };
+                let res_p = prov.get(&res).copied().unwrap_or(Provenance::Unknown);
+                match &inst.kind {
+                    InstKind::Phi { incoming, .. } => {
+                        for (op, _) in incoming {
+                            record_demand(op, res_p);
+                        }
+                    }
+                    InstKind::Select {
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        record_demand(true_val, res_p);
+                        record_demand(false_val, res_p);
+                    }
+                    InstKind::Gep { ptr, .. } | InstKind::Freeze { val: ptr, .. } => {
+                        record_demand(ptr, res_p);
+                    }
+                    InstKind::Cast {
+                        op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                        val,
+                        ..
+                    } => {
+                        record_demand(val, res_p);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut back_changed = false;
+        for (v, dp) in demand {
+            if !matches!(dp, Provenance::Unknown | Provenance::Conflict) {
+                prov.insert(v, dp);
+                back_changed = true;
+            }
+        }
+        if !back_changed {
+            break;
+        }
+    }
+
     let alloca_class = alloca_escaped
         .into_iter()
         .map(|(v, esc)| {
