@@ -270,6 +270,10 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: libc::
 /// about a different directory. No `may_write` either: a name the prefix's
 /// base owns already exists, and the host answers `EEXIST` for it.
 fn make_dir(dirfd: c_int, path: &CStr, mode: libc::mode_t) -> c_int {
+    if prefix::ns::is_readonly_macos_sys_at(dirfd, path) {
+        crate::errno::set(libc::EROFS);
+        return -1;
+    }
     // SAFETY: a NUL-terminated path, and the caller's descriptor.
     let rc = unsafe { libc::mkdirat(dirfd, path.as_ptr(), mode) };
     if rc == 0 && crate::credentials::creates_as_another() {

@@ -903,6 +903,7 @@ dependencies = [
  "darwin",
  "exports",
  "foundation",
+ "libc",
  "objc",
  "owned_ttf_parser",
  "prefix",

@@ -19,6 +19,7 @@ use chrome::fonts::{self, FaceInfo, LoadedFace};
 mod alias;
 mod collection;
 mod face;
+mod macos_fonts;
 
 pub use collection::*;
 pub use face::*;
@@ -327,7 +328,7 @@ fn resolve(descriptor: CFTypeRef) -> Option<FaceInfo> {
         let index = get_number(descriptor, INDEX_KEY).unwrap_or(0.0) as u32;
         let family = get_string(descriptor, "CTFontFamilyNameAttribute").unwrap_or_default();
         let style = get_string(descriptor, "CTFontStyleNameAttribute").unwrap_or_default();
-        if let Some(found) = fonts::all_faces()
+        if let Some(found) = macos_fonts::all_faces()
             .into_iter()
             .find(|face| face.path == path && face.index == index)
         {
@@ -595,6 +596,10 @@ pub unsafe extern "C" fn CTFontCreateUIFontForLanguage(
     size: f64,
     _language: CFTypeRef,
 ) -> CFTypeRef {
+    let effective_size = if size > 0.0 { size } else { 13.0 };
+    if let Some(face) = alias::resolve_ui_face(kind) {
+        return face_attributes(&face, effective_size);
+    }
     // `kCTFontUIFontUserFixedPitch` is 1; every other kind is proportional UI sans.
     let category = if kind == 1 {
         alias::Category::Monospace
@@ -606,7 +611,7 @@ pub unsafe extern "C" fn CTFontCreateUIFontForLanguage(
         .unwrap_or_else(|| "Sans".to_string());
     let name = string(&family);
     let descriptor = new_dictionary(&[(key("CTFontFamilyNameAttribute"), name)]);
-    let font = make_font(descriptor, if size > 0.0 { size } else { 13.0 });
+    let font = make_font(descriptor, effective_size);
     release(descriptor);
     release(name);
     font
@@ -1298,7 +1303,7 @@ pub unsafe extern "C" fn CTFontCopyDefaultCascadeListForLanguages(
 }
 
 pub unsafe extern "C" fn CTFontManagerCopyAvailableFontFamilyNames() -> CFTypeRef {
-    let mut families: Vec<String> = fonts::all_faces()
+    let mut families: Vec<String> = macos_fonts::all_faces()
         .into_iter()
         .map(|face| face.family)
         .collect();
@@ -1332,7 +1337,9 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorsFromURL(url: CFTypeRe
     // Translated once, here: `register_file` keeps the path in each `FaceInfo`
     // and `fonts::load` reads it again later.
     let path = prefix::ns::host_path(&path);
-    descriptors_for(&fonts::register_file(&path.to_string_lossy()))
+    let faces = fonts::register_file(&path.to_string_lossy());
+    macos_fonts::note_registered(&faces);
+    descriptors_for(&faces)
 }
 
 /// `CTFontManagerScope`. Every scope makes the fonts visible to this process,
@@ -1344,6 +1351,7 @@ fn register_url(url: CFTypeRef) -> Option<Vec<FaceInfo>> {
     // SAFETY: null or an object this runtime allocated.
     let path = unsafe { corefoundation::url::as_url(url) }?.file_path()?;
     let faces = fonts::register_file(&prefix::ns::host_path(&path).to_string_lossy());
+    macos_fonts::note_registered(&faces);
     (!faces.is_empty()).then_some(faces)
 }
 
@@ -1433,6 +1441,7 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeR
         return std::ptr::null();
     };
     let faces = fonts::register_file(&path);
+    macos_fonts::note_registered(&faces);
     let Some(first) = faces.first() else {
         return std::ptr::null();
     };

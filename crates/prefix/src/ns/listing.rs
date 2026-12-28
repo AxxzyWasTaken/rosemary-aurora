@@ -98,7 +98,62 @@ fn build(table: &Table, dev: u64, ino: u64) -> Option<Listing> {
             kind: kind(target.file_type()),
         });
     }
-    (!listing.hidden.is_empty()).then_some(listing)
+    if let Some(sys_root) = table.macos_sys() {
+        const ASSET_PARENTS: &[(&str, &[&str])] = &[
+            (
+                "/System/Library",
+                &[
+                    "Fonts",
+                    "ColorSync",
+                    "CoreServices",
+                    "Sounds",
+                    "LinguisticData",
+                    "Keyboard Layouts",
+                    "Frameworks",
+                    "PrivateFrameworks",
+                ],
+            ),
+            ("/System/Library/CoreServices", &["SystemVersion.plist"]),
+            ("/usr/share", &["zoneinfo", "icu"]),
+        ];
+        for &(parent_guest, children) in ASSET_PARENTS {
+            let Some(parent_host) = table.to_host(parent_guest) else {
+                continue;
+            };
+            let Ok(parent_meta) = std::fs::metadata(&parent_host) else {
+                continue;
+            };
+            if (parent_meta.dev(), parent_meta.ino()) != (dev, ino) {
+                continue;
+            }
+            let sys_parent = sys_root.join(parent_guest.trim_start_matches('/'));
+            for &child in children {
+                if listing.hides(child.as_bytes())
+                    || listing
+                        .shown
+                        .iter()
+                        .any(|s| s.name.as_bytes() == child.as_bytes())
+                {
+                    continue;
+                }
+                if parent_host.join(child).symlink_metadata().is_ok() {
+                    continue;
+                }
+                let Ok(target) = std::fs::metadata(sys_parent.join(child)) else {
+                    continue;
+                };
+                let Ok(name) = CString::new(OsStr::new(child).as_bytes()) else {
+                    continue;
+                };
+                listing.shown.push(Shown {
+                    name,
+                    ino: target.ino(),
+                    kind: kind(target.file_type()),
+                });
+            }
+        }
+    }
+    (!listing.hidden.is_empty() || !listing.shown.is_empty()).then_some(listing)
 }
 
 /// The `DT_*` value for a file type.
@@ -217,5 +272,39 @@ mod tests {
             root,
             [("/private/etc/resolv.conf", file.to_path_buf(), true)],
         )
+    }
+
+    #[test]
+    fn macos_sys_asset_directories_appear_in_system_library_listing() {
+        let root = prefix("macos-sys");
+        std::fs::create_dir_all(root.join("System/Library/CoreServices")).unwrap();
+        let sys_root = root.join("ro-macos-sys");
+        std::fs::create_dir_all(sys_root.join("System/Library/Fonts")).unwrap();
+        std::fs::create_dir_all(sys_root.join("System/Library/ColorSync")).unwrap();
+        std::fs::create_dir_all(sys_root.join("System/Library/CoreServices")).unwrap();
+        std::fs::write(
+            sys_root.join("System/Library/CoreServices/SystemVersion.plist"),
+            b"<plist/>",
+        )
+        .unwrap();
+
+        let table = Table::rooted(&root, "user", None).with_macos_sys(Some(sys_root));
+        let sys_lib = of(&table, &root.join("System/Library")).expect("System/Library listing");
+        let names: Vec<&[u8]> = sys_lib.shown().iter().map(|s| s.name.as_bytes()).collect();
+        assert!(names.contains(&b"Fonts".as_slice()));
+        assert!(names.contains(&b"ColorSync".as_slice()));
+        // CoreServices already exists in prefix root so it must not be duplicated.
+        assert!(!names.contains(&b"CoreServices".as_slice()));
+
+        let core_services =
+            of(&table, &root.join("System/Library/CoreServices")).expect("CoreServices listing");
+        assert!(
+            core_services
+                .shown()
+                .iter()
+                .any(|s| s.name.as_bytes() == b"SystemVersion.plist" && s.kind == libc::DT_REG)
+        );
+
+        std::fs::remove_dir_all(root).expect("the fixture is removed");
     }
 }

@@ -412,6 +412,13 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
     with_fallback(path, |path| {
+        if mode & libc::W_OK != 0
+            && !path.is_null()
+            && prefix::ns::is_readonly_macos_sys_at(libc::AT_FDCWD, unsafe { CStr::from_ptr(path) })
+        {
+            crate::errno::set(libc::EROFS);
+            return (-1, false);
+        }
         let rc = unsafe { libc::access(path, mode) };
         (rc, rc == 0)
     })
@@ -778,6 +785,13 @@ pub unsafe extern "C" fn faccessat(
         fd => fd,
     };
     with_fallback_at(dirfd, path, |path| {
+        if mode & libc::W_OK != 0
+            && !path.is_null()
+            && prefix::ns::is_readonly_macos_sys_at(dirfd, unsafe { CStr::from_ptr(path) })
+        {
+            crate::errno::set(libc::EROFS);
+            return (-1, false);
+        }
         let rc = unsafe { libc::faccessat(dirfd, path, mode, host_flag) };
         (rc, rc == 0)
     })

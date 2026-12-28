@@ -9,6 +9,8 @@
 
 use chrome::fonts::{self, FaceInfo};
 
+use crate::macos_fonts::{self, MacOsFontCatalog};
+
 /// Broad typographic bucket for macOS font aliasing and fallback selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Category {
@@ -20,7 +22,13 @@ pub(crate) enum Category {
 }
 
 /// Ordered preference lists for each macOS font category.
+/// Real Apple system fonts (present when `macos_sys_root()` is active) lead
+/// each list, followed by crisp Linux equivalents when absent.
 const MONOSPACE_PREFERENCES: &[&str] = &[
+    ".SF NS Mono",
+    "SF Mono",
+    "Menlo",
+    "Monaco",
     "CaskaydiaCove Nerd Font Mono",
     "JetBrains Mono",
     "Adwaita Mono",
@@ -39,9 +47,14 @@ const MONOSPACE_PREFERENCES: &[&str] = &[
 ];
 
 const SANS_PREFERENCES: &[&str] = &[
-    "Inter",
+    ".SF NS",
     "SF Pro",
     "SF Pro Text",
+    "SF Pro Display",
+    "Helvetica Neue",
+    "Helvetica",
+    "Lucida Grande",
+    "Inter",
     "Adwaita Sans",
     "Noto Sans",
     "DejaVu Sans",
@@ -54,18 +67,22 @@ const SANS_PREFERENCES: &[&str] = &[
 ];
 
 const SERIF_PREFERENCES: &[&str] = &[
+    ".New York",
+    "New York",
+    "Times New Roman",
+    "Times",
+    "Georgia",
     "Noto Serif",
     "DejaVu Serif",
     "Liberation Serif",
     "FreeSerif",
     "Nimbus Roman",
-    "Georgia",
-    "Times New Roman",
     "URW Bookman",
     "C059",
 ];
 
 const EMOJI_PREFERENCES: &[&str] = &[
+    "Apple Color Emoji",
     "Noto Color Emoji",
     "Twemoji",
     "JoyPixels",
@@ -76,6 +93,7 @@ const EMOJI_PREFERENCES: &[&str] = &[
 ];
 
 const SYMBOL_PREFERENCES: &[&str] = &[
+    "Apple Symbols",
     "Noto Sans Symbols 2",
     "Noto Sans Symbols",
     "Symbola",
@@ -94,7 +112,7 @@ pub(crate) struct NameStyle {
 
 /// Normalize a font name for alias table lookup: ASCII lowercase with spaces,
 /// underscores, hyphens, and leading dots stripped where appropriate.
-fn compact_key(name: &str) -> String {
+pub(crate) fn compact_key(name: &str) -> String {
     name.trim()
         .chars()
         .filter(|c| !matches!(c, ' ' | '-' | '_'))
@@ -204,6 +222,8 @@ pub(crate) fn category_for_name(name: &str) -> Option<Category> {
         "applesystemuifont"
         | "applesystemuifontui"
         | "applesystemuifontrounded"
+        | "applesystem"
+        | "blinkmacsystemfont"
         | "sfns"
         | "sfnstext"
         | "sfnsdisplay"
@@ -342,8 +362,34 @@ pub(crate) fn preferred_family_in(faces: &[FaceInfo], category: Category) -> Opt
 }
 
 pub(crate) fn preferred_family(category: Category) -> Option<String> {
+    if let Some(cat) = macos_fonts::catalog()
+        && let Some(face) = cat.preferred_face(category, 400, false)
+    {
+        return Some(face.family);
+    }
     let faces = fonts::all_faces();
     preferred_family_in(&faces, category)
+}
+
+/// Resolve a UI font kind (`kCTFontUIFont*`) directly to a real macOS UI font
+/// when `macos_sys_root()` is active, falling back to Linux fonts when absent.
+pub(crate) fn resolve_ui_face(kind: u32) -> Option<FaceInfo> {
+    // `kCTFontUIFontUserFixedPitch` = 1; emphasized system UI kinds = 3, 5, 7, 15.
+    let (category, weight) = match kind {
+        1 => (Category::Monospace, 400),
+        3 | 5 | 7 | 15 => (Category::Sans, 700),
+        _ => (Category::Sans, 400),
+    };
+    if let Some(cat) = macos_fonts::catalog()
+        && let Some(face) = cat.preferred_face(category, weight, false)
+    {
+        return Some(face);
+    }
+    let faces = fonts::all_faces();
+    let family = preferred_family_in(&faces, category)
+        .or_else(|| fonts::default_family(kind == 1))?;
+    pick_best_face_in_family(&faces, &family, None, weight, false)
+        .or_else(|| fonts::resolve(&family, weight, false))
 }
 
 /// Resolve a requested family or PostScript name to an installed family name,
@@ -461,7 +507,8 @@ fn pick_best_face_in_family(
 }
 
 /// Resolve a CoreText font request to a concrete installed [`FaceInfo`],
-/// honoring macOS aliases, PostScript style suffixes, and explicit traits.
+/// prioritizing real macOS system fonts when `macos_sys_root()` is active and
+/// falling back cleanly to host Linux fonts.
 pub(crate) fn resolve_face(
     requested: &str,
     style: Option<&str>,
@@ -469,8 +516,119 @@ pub(crate) fn resolve_face(
     explicit_italic: Option<bool>,
     prefer_monospace: bool,
 ) -> Option<FaceInfo> {
-    let faces = fonts::all_faces();
-    if faces.is_empty() {
+    let app = macos_fonts::app_registered_faces();
+    if !app.is_empty()
+        && !requested.trim().is_empty()
+        && let Some(face) = resolve_exact_in_faces(
+            &app,
+            requested,
+            style,
+            explicit_weight,
+            explicit_italic,
+        )
+    {
+        return Some(face);
+    }
+    if let Some(cat) = macos_fonts::catalog()
+        && let Some(face) = cat.resolve_face(
+            requested,
+            style,
+            explicit_weight,
+            explicit_italic,
+            prefer_monospace,
+        )
+    {
+        return Some(face);
+    }
+    let linux_faces = fonts::all_faces();
+    resolve_face_with_catalog(
+        macos_fonts::catalog(),
+        &linux_faces,
+        requested,
+        style,
+        explicit_weight,
+        explicit_italic,
+        prefer_monospace,
+    )
+}
+
+fn resolve_exact_in_faces(
+    faces: &[FaceInfo],
+    requested: &str,
+    style: Option<&str>,
+    explicit_weight: Option<u16>,
+    explicit_italic: Option<bool>,
+) -> Option<FaceInfo> {
+    let trimmed = requested.trim();
+    if explicit_weight.is_none()
+        && explicit_italic.is_none()
+        && style.is_none()
+        && let Some(face) = faces
+            .iter()
+            .find(|f| !f.postscript.is_empty() && f.postscript.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(face.clone());
+    }
+    let (base, suffix_style) = split_name_style(trimmed);
+    let weight = explicit_weight.or(suffix_style.weight).unwrap_or(400);
+    let italic = explicit_italic.or(suffix_style.italic).unwrap_or(false);
+    if let Some(fam) = find_installed_family(faces, trimmed) {
+        return pick_best_face_in_family(faces, &fam, style, weight, italic);
+    }
+    if base != trimmed
+        && let Some(fam) = find_installed_family(faces, base)
+    {
+        return pick_best_face_in_family(faces, &fam, style, weight, italic);
+    }
+    None
+}
+
+/// Pure, testable face resolver combining an optional macOS font catalog with
+/// fallback host faces.
+pub(crate) fn resolve_face_with_catalog(
+    catalog: Option<&MacOsFontCatalog>,
+    linux_faces: &[FaceInfo],
+    requested: &str,
+    style: Option<&str>,
+    explicit_weight: Option<u16>,
+    explicit_italic: Option<bool>,
+    prefer_monospace: bool,
+) -> Option<FaceInfo> {
+    let trimmed = requested.trim();
+    let (base, suffix_style) = split_name_style(trimmed);
+    let weight = explicit_weight.or(suffix_style.weight).unwrap_or(400);
+    let italic = explicit_italic.or(suffix_style.italic).unwrap_or(false);
+
+    if let Some(cat) = catalog {
+        if let Some(face) = cat.resolve_face(
+            trimmed,
+            style,
+            explicit_weight,
+            explicit_italic,
+            prefer_monospace,
+        ) {
+            return Some(face);
+        }
+        // If `requested` is a known macOS category (e.g. generic Sans/Monospace/Serif),
+        // prefer the macOS catalog's primary face for that category before Linux.
+        if let Some(category) = category_for_name(trimmed).or_else(|| category_for_name(base))
+            && let Some(face) = cat.preferred_face(category, weight, italic)
+        {
+            return Some(face);
+        }
+    }
+
+    if linux_faces.is_empty() {
+        if let Some(cat) = catalog {
+            let fallback_cat = if prefer_monospace {
+                Category::Monospace
+            } else {
+                Category::Sans
+            };
+            return cat
+                .preferred_face(fallback_cat, weight, italic)
+                .or_else(|| cat.faces().first().cloned());
+        }
         return fonts::resolve(
             requested,
             explicit_weight.unwrap_or(400),
@@ -478,26 +636,25 @@ pub(crate) fn resolve_face(
         );
     }
 
-    let trimmed = requested.trim();
     // Exact PostScript face match when no explicit traits override it.
     if explicit_weight.is_none()
         && explicit_italic.is_none()
         && style.is_none()
         && !trimmed.is_empty()
-        && let Some(face) = faces
+        && let Some(face) = linux_faces
             .iter()
             .find(|f| !f.postscript.is_empty() && f.postscript.eq_ignore_ascii_case(trimmed))
     {
         return Some(face.clone());
     }
 
-    let (resolved_family, name_style) = resolve_family_in(&faces, trimmed, prefer_monospace)?;
+    let (resolved_family, name_style) = resolve_family_in(linux_faces, trimmed, prefer_monospace)?;
     let weight = explicit_weight.or(name_style.weight).unwrap_or(400);
     let italic = explicit_italic.or(name_style.italic).unwrap_or(false);
 
-    pick_best_face_in_family(&faces, &resolved_family, style, weight, italic)
+    pick_best_face_in_family(linux_faces, &resolved_family, style, weight, italic)
         .or_else(|| fonts::resolve(&resolved_family, weight, italic))
-        .or_else(|| faces.into_iter().next())
+        .or_else(|| linux_faces.first().cloned())
 }
 
 /// Return all matching installed faces for a descriptor query (used by
@@ -513,6 +670,17 @@ pub(crate) fn matching_faces(
     explicit_italic: Option<bool>,
     prefer_monospace: bool,
 ) -> Vec<FaceInfo> {
+    if let Some(cat) = macos_fonts::catalog()
+        && let Some(found) = cat.matching_faces(
+            requested,
+            style,
+            explicit_weight,
+            explicit_italic,
+            prefer_monospace,
+        )
+    {
+        return found;
+    }
     let faces = fonts::all_faces();
     if faces.is_empty() {
         return fonts::resolve(
@@ -592,23 +760,34 @@ pub(crate) fn matching_faces(
 /// Build an ordered list of representative installed fallback faces for
 /// `CTFontCopyDefaultCascadeListForLanguages`, excluding `current_family`.
 pub(crate) fn cascade_faces(current_family: Option<&str>) -> Vec<FaceInfo> {
-    let faces = fonts::all_faces();
-    if faces.is_empty() {
-        return Vec::new();
+    let mut out: Vec<FaceInfo> = Vec::new();
+    let mut chosen_families: Vec<String> = Vec::new();
+
+    if let Some(cat) = macos_fonts::catalog() {
+        for face in cat.cascade_faces(current_family) {
+            chosen_families.push(face.family.clone());
+            out.push(face);
+        }
     }
 
-    let mut chosen_families: Vec<String> = Vec::new();
+    let faces = fonts::all_faces();
+    if faces.is_empty() {
+        return out;
+    }
+
+    let mut linux_families: Vec<String> = Vec::new();
     let mut push_family = |family: String| {
         if current_family.is_some_and(|cur| cur.eq_ignore_ascii_case(&family)) {
             return;
         }
         if chosen_families
             .iter()
+            .chain(linux_families.iter())
             .any(|seen| seen.eq_ignore_ascii_case(&family))
         {
             return;
         }
-        chosen_families.push(family);
+        linux_families.push(family);
     };
 
     if let Some(sans) = preferred_family_in(&faces, Category::Sans) {
@@ -636,16 +815,19 @@ pub(crate) fn cascade_faces(current_family: Option<&str>) -> Vec<FaceInfo> {
     if let Some(symbols) = preferred_family_in(&faces, Category::Symbols) {
         push_family(symbols);
     }
-    if chosen_families.is_empty()
+    if out.is_empty()
+        && linux_families.is_empty()
         && let Some(first) = faces.first()
     {
-        chosen_families.push(first.family.clone());
+        linux_families.push(first.family.clone());
     }
 
-    chosen_families
-        .into_iter()
-        .filter_map(|family| pick_best_face_in_family(&faces, &family, None, 400, false))
-        .collect()
+    out.extend(
+        linux_families
+            .into_iter()
+            .filter_map(|family| pick_best_face_in_family(&faces, &family, None, 400, false)),
+    );
+    out
 }
 
 #[cfg(test)]
