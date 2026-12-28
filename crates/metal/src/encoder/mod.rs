@@ -981,9 +981,12 @@ pub(crate) fn install() {
     methods!(encoder, {
         "device" => encoder_device, c"@16@0:8";
         "label" => crate::nil, c"@16@0:8";
+        "dispatchType" => encoder_dispatch_type, c"Q16@0:8";
         "endEncoding" => end_encoding, c"v16@0:8";
         "dealloc" => encoder_dealloc, c"v16@0:8";
         "setAccelerationStructure:atBufferIndex:" => set_acceleration_structure, c"v32@0:8@16Q24";
+        "setVertexAccelerationStructure:atBufferIndex:" => crate::no_op, c"v32@0:8@16Q24";
+        "setFragmentAccelerationStructure:atBufferIndex:" => crate::no_op, c"v32@0:8@16Q24";
         "setIntersectionFunctionTable:atBufferIndex:" => set_intersection_function_table,
             c"v32@0:8@16Q24";
         "setIntersectionFunctionTables:withBufferRange:" => set_intersection_function_tables,

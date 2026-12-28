@@ -623,6 +623,8 @@ impl Bound {
 pub(crate) struct EncoderHandle {
     /// Retained: an encoder uses its command buffer for as long as it lives.
     command: Id,
+    /// `MTLDispatchTypeSerial` (0) or `MTLDispatchTypeConcurrent` (1).
+    dispatch_type: u64,
     /// The encoder itself where this command buffer records on the guest's
     /// thread; otherwise the recorder has it.
     here: Option<Box<Encoder>>,
@@ -641,6 +643,12 @@ impl EncoderHandle {
 
     /// A new encoder on `command`, vended autoreleased as Metal vends one.
     pub fn vend(command: Id, begin: Op) -> Id {
+        let dispatch_type = match &begin {
+            Op::Begin {
+                concurrent: true, ..
+            } => 1, // MTLDispatchTypeConcurrent
+            _ => 0, // MTLDispatchTypeSerial
+        };
         // SAFETY: a command buffer of this crate's, called by the guest.
         let handle = unsafe { CommandHandle::of(command) };
         let here = if handle.deferred {
@@ -654,6 +662,7 @@ impl EncoderHandle {
         objc::arc::autorelease(object::make_with(c"RosemaryMTLCommandEncoder", move || {
             EncoderHandle {
                 command: objc::arc::retain(command),
+                dispatch_type,
                 here,
                 bound: Bound::NOTHING,
             }
@@ -842,6 +851,11 @@ pub(super) unsafe extern "C" fn encoder_device(receiver: Id, _sel: Sel) -> Id {
     let encoder = unsafe { EncoderHandle::of(receiver) };
     let gpu = unsafe { CommandHandle::of(encoder.command) }.gpu;
     crate::device_of_gpu(gpu)
+}
+
+pub(super) unsafe extern "C" fn encoder_dispatch_type(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }.dispatch_type
 }
 
 pub(super) unsafe extern "C" fn encoder_dealloc(receiver: Id, _sel: Sel) {
