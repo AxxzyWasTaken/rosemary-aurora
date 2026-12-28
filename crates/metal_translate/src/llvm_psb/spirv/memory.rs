@@ -10,7 +10,7 @@ use super::{FnEmitCtx, PsbEmitter, SpvType, emit_err, ptr_prov};
 use crate::TranslateError;
 
 /// Compute constant byte offset for a `ConstGep`.
-pub(super) fn compute_const_gep_bytes(
+pub(in crate::llvm_psb) fn compute_const_gep_bytes(
     module: &PsbModule,
     elem_ty: TypeId,
     indices: &[Constant],
@@ -78,7 +78,7 @@ fn spv_scalar_byte_size(st: &SpvType) -> u32 {
 
 /// Serialize an LLVM [`Constant`] into exact little-endian bytes according to
 /// `spir64-unknown-unknown` data layout.
-pub(super) fn serialize_constant_bytes(
+pub(in crate::llvm_psb) fn serialize_constant_bytes(
     module: &PsbModule,
     c: &Constant,
     ty: TypeId,
@@ -483,7 +483,7 @@ impl<'a> PsbEmitter<'a> {
         }
     }
 
-    fn emit_external_builtin_load(&mut self, name: &str, ty: TypeId) -> Result<u32, TranslateError> {
+    pub(super) fn emit_external_builtin_load(&mut self, name: &str, ty: TypeId) -> Result<u32, TranslateError> {
         let u32_ty = self.spv_type_id(&SpvType::u32());
         let v3_ty = self.spv_type_id(&SpvType::v3u32());
 

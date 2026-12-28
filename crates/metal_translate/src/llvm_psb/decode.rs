@@ -9,7 +9,7 @@ use llvm_bitcode::bitcode::{BitcodeElement, Block as BitcodeBlock, Payload, Reco
 use super::ir::{
     AtomicOrdering, AtomicRmwOp, BasicBlock, BinOp, BlockId, Callee, CastOp, Constant, FCmpPred,
     FuncId, GlobalId, GlobalVar, ICmpPred, Inst, InstKind, LlvmType, Operand, Param, PsbFunction,
-    PsbModule, Terminator, TypeId, UnOp, ValueId,
+    PsbFunctionConstant, PsbModule, Terminator, TypeId, UnOp, ValueId,
 };
 use crate::{Diagnostic, Phase, TranslateError};
 
@@ -218,6 +218,7 @@ fn decode_parsed_bitcode(bitcode: &Bitcode) -> Result<PsbModule, TranslateError>
         types: Vec::new(),
         globals: Vec::new(),
         functions: Vec::new(),
+        function_constants: Vec::new(),
     };
     module.types = std::mem::take(&mut types);
 
@@ -384,6 +385,9 @@ fn decode_parsed_bitcode(bitcode: &Bitcode) -> Result<PsbModule, TranslateError>
     // Mark entry-point kernels from `@llvm.compiler.used` or `@llvm.used`.
     mark_kernels_from_used_globals(&mut module);
 
+    // Extract Metal `[[function_constant(N)]]` metadata from `@llvm.global.annotations`.
+    extract_function_constants_from_annotations(&mut module);
+
     // Decode every defined FUNCTION_BLOCK in order.
     let func_blocks: Vec<&BitcodeBlock> = module_block
         .elements
@@ -430,6 +434,123 @@ fn collect_func_refs(c: &Constant, out: &mut Vec<FuncId>) {
         Constant::ConstCast { val, .. } => collect_func_refs(val, out),
         _ => {}
     }
+}
+
+pub(in crate::llvm_psb) fn constant_to_cstr(c: &Constant) -> Option<String> {
+    let mut bytes = Vec::new();
+    match c {
+        Constant::Bytes { data, .. } => bytes.extend_from_slice(data),
+        Constant::Data { elements, .. } => {
+            for &e in elements {
+                bytes.push(e as u8);
+            }
+        }
+        Constant::Aggregate { elements, .. } => {
+            for e in elements {
+                if let Some(v) = e.as_u128() {
+                    bytes.push(v as u8);
+                }
+            }
+        }
+        _ => return None,
+    }
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(nul);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn llvm_type_fc_encoding(module: &PsbModule, ty: TypeId) -> Option<String> {
+    let scalar = |t: TypeId| -> Option<&'static str> {
+        match module.ty(t) {
+            LlvmType::Integer(1 | 8) => Some("b"),
+            LlvmType::Integer(16) => Some("s"),
+            LlvmType::Integer(32) => Some("i"),
+            LlvmType::Integer(64) => Some("m"),
+            LlvmType::Half => Some("Dh"),
+            LlvmType::Float => Some("f"),
+            _ => None,
+        }
+    };
+    match module.ty(ty) {
+        LlvmType::Vector { elem, lanes } if (2..=4).contains(lanes) => {
+            Some(format!("Dv{lanes}_{}", scalar(*elem)?))
+        }
+        _ => scalar(ty).map(str::to_owned),
+    }
+}
+
+fn extract_function_constants_from_annotations(module: &mut PsbModule) {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for g in &module.globals {
+        if g.name != "llvm.global.annotations" {
+            continue;
+        }
+        let Some(Constant::Aggregate { elements, .. }) = &g.initializer else {
+            continue;
+        };
+        for entry in elements {
+            let Constant::Aggregate {
+                elements: fields, ..
+            } = entry
+            else {
+                continue;
+            };
+            if fields.len() < 2 {
+                continue;
+            }
+            let Some(target_gid) = fields[0].base_global() else {
+                continue;
+            };
+            let Some(annot_gid) = fields[1].base_global() else {
+                continue;
+            };
+            let Some(annot_init) = &module.global(annot_gid).initializer else {
+                continue;
+            };
+            let Some(annot) = constant_to_cstr(annot_init) else {
+                continue;
+            };
+            let index = if annot == "msl:fc" {
+                fields
+                    .get(4)
+                    .and_then(Constant::base_global)
+                    .and_then(|args_gid| module.global(args_gid).initializer.as_ref())
+                    .and_then(|args_init| match args_init {
+                        Constant::Null(_) => Some(0u32),
+                        Constant::Int { value, .. } => Some(*value as u32),
+                        Constant::Aggregate { elements, .. } => elements
+                            .first()
+                            .and_then(Constant::as_u128)
+                            .map(|v| v as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            } else if let Some(rest) = annot.strip_prefix("msl:fc:") {
+                let Ok(idx) = rest.parse::<u32>() else {
+                    continue;
+                };
+                idx
+            } else {
+                continue;
+            };
+            if !seen.insert(target_gid) {
+                continue;
+            }
+            let target = module.global(target_gid);
+            let encoding = llvm_type_fc_encoding(module, target.value_ty)
+                .unwrap_or_else(|| "i".to_owned());
+            found.push(PsbFunctionConstant {
+                global: target_gid,
+                index,
+                name: target.name.clone(),
+                value_ty: target.value_ty,
+                encoding,
+            });
+        }
+    }
+    module.function_constants = found;
 }
 
 fn decode_type_table(block: &BitcodeBlock) -> Result<Vec<LlvmType>, TranslateError> {

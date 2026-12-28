@@ -303,6 +303,8 @@ namespace metal {
 #undef _MSL_DECL_BINARY_I
 
 using metal::threadgroup_barrier;
+extern "C" bool __rosemary_is_fc_defined(const void *p);
+#define is_function_constant_defined(x) __rosemary_is_fc_defined(&(x))
 uint atomic_fetch_add_explicit(metal::atomic_uint *, uint, metal::memory_order);
 uint atomic_fetch_sub_explicit(metal::atomic_uint *, uint, metal::memory_order);
 uint atomic_fetch_or_explicit(metal::atomic_uint *, uint, metal::memory_order);

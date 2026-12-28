@@ -134,6 +134,39 @@ pub(super) unsafe extern "C" fn new_compute_pipeline(
     };
     // SAFETY: an `RosemaryMTLFunction`, checked above.
     let entry = unsafe { object::body::<Function>(function) };
+    if entry.is_psb() {
+        if !gpu.buffer_device_address {
+            return fail("PSB compute pipeline requires Vulkan bufferDeviceAddress");
+        }
+        // SAFETY: a function holds the library which vended it.
+        let (artifact, profile_label) = match unsafe { entry.resolve_psb_artifact() } {
+            Ok(resolved) => resolved,
+            Err(reason) => return fail(&reason),
+        };
+        if artifact.uses_bindless_textures && !gpu.bindless_textures {
+            return fail(
+                "PSB kernel uses bindless textures, which the Vulkan device did not enable",
+            );
+        }
+        if artifact.uses_atomic_float_add && !gpu.atomic_float_add {
+            return fail(
+                "PSB kernel uses float32 atomic add, which the Vulkan device did not enable",
+            );
+        }
+        return match pipeline::ComputePipeline::new_psb(
+            gpu,
+            receiver,
+            &artifact.words,
+            &artifact.name,
+            profile_label,
+        ) {
+            Ok(state) => {
+                objc::arc::retain(receiver);
+                object::make(c"RosemaryMTLComputePipelineState", state)
+            }
+            Err(reason) => fail(&reason),
+        };
+    }
     // SAFETY: a function holds the library which vended it.
     let Some(artifact) = (unsafe { entry.artifact() }) else {
         return fail("the MTLFunction has no translated entry point");
@@ -304,10 +337,14 @@ pub(super) unsafe extern "C" fn supports_bc(receiver: Id, _sel: Sel) -> bool {
     gpu_of(receiver).is_some()
 }
 
-/// `-argumentBuffersSupport`: `MTLArgumentBuffersTier1`, which is the tier
-/// whose argument buffers this runtime could lower to descriptor sets.
-pub(super) unsafe extern "C" fn argument_buffers_tier(_receiver: Id, _sel: Sel) -> u64 {
-    MTL_ARGUMENT_BUFFERS_TIER_1
+/// `-argumentBuffersSupport`: Tier 2 when BDA + bindless textures are active
+/// (Metal 3 / Cycles bindless ABI), otherwise Tier 1.
+pub(super) unsafe extern "C" fn argument_buffers_tier(receiver: Id, _sel: Sel) -> u64 {
+    if gpu_of(receiver).is_some_and(|gpu| gpu.buffer_device_address && gpu.bindless_textures) {
+        MTL_ARGUMENT_BUFFERS_TIER_2
+    } else {
+        MTL_ARGUMENT_BUFFERS_TIER_1
+    }
 }
 
 /// `-readWriteTextureSupport`: tier 1, the single-channel 32-bit formats

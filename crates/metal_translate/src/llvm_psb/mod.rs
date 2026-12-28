@@ -1,18 +1,21 @@
 //! LLVM 22 opaque-pointer bitcode decoder, pointer-provenance classifier, and
 //! call-site merger for the PhysicalStorageBuffer (PSB) Vulkan compute path.
 
+pub mod cache;
 pub mod decode;
 pub mod ir;
 pub mod merge_calls;
 pub mod provenance;
+pub mod specialize;
 pub mod spirv;
 pub mod structurize;
 
+pub use cache::{PsbCacheStats, psb_cache_stats};
 pub use decode::decode_bitcode;
 pub use ir::{
     AtomicOrdering, AtomicRmwOp, BasicBlock, BinOp, BlockId, Callee, CastOp, Constant, FCmpPred,
     FuncId, GlobalId, GlobalVar, ICmpPred, Inst, InstKind, LlvmType, Operand, Param, PsbFunction,
-    PsbModule, Terminator, TypeId, UnOp, ValueId, verify_function,
+    PsbFunctionConstant, PsbModule, Terminator, TypeId, UnOp, ValueId, verify_function,
 };
 pub use merge_calls::{
     MergeConfig, MergeReport, estimate_inlined_instructions, extract_kernel_module,
@@ -22,9 +25,10 @@ pub use provenance::{
     AllocaClass, FuncContext, FuncProvenance, Provenance, ProvenanceConflict, ProvenanceResult,
     analyze_module, unsink_mixed_pointer_loads,
 };
+pub use specialize::{specialize_psb_module, validate_psb_constants};
 pub use spirv::{
     PsbCompiledLibrary, PsbKernelArtifact, compile_msl_psb_library, emit_kernel_spirv,
-    translate_llvm_psb_kernel,
+    translate_llvm_psb_kernel, translate_llvm_psb_kernel_with_constants,
 };
 
 pub type Module = PsbModule;
@@ -32,6 +36,7 @@ pub type Module = PsbModule;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FunctionConstantValues;
     use crate::clang_msl::compile_msl_to_bc;
 
     #[test]
@@ -583,5 +588,157 @@ kernel void simple_dispatch_bounds(
         if filter.is_none() {
             assert_eq!(passed, 78);
         }
+    }
+
+    #[test]
+    fn specializes_function_constants_including_enum_indices_and_defined_checks() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+enum MyFcIds {
+    FC_MODE = 0,
+    FC_FLAG = 1,
+    FC_SCALE = 2,
+    FC_COLOR = 3,
+};
+
+constant uint k_mode [[function_constant(FC_MODE)]];
+constant bool k_flag [[function_constant(FC_FLAG)]];
+constant float k_scale [[function_constant(FC_SCALE)]];
+constant float4 k_color [[function_constant(FC_COLOR)]];
+
+kernel void fc_specialize_test(
+    device const float *in_buf [[buffer(0)]],
+    device float *out_buf [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint m = is_function_constant_defined(k_mode) ? k_mode : 7u;
+    float s = is_function_constant_defined(k_scale) ? k_scale : 1.0f;
+    float4 c = is_function_constant_defined(k_color) ? k_color : float4(0.0f);
+    float v = in_buf[gid] * s;
+    if (m == 1u && k_flag) {
+        out_buf[gid] = v + c.x + c.w + 100.0f;
+    } else if (m == 0u) {
+        out_buf[gid] = v + 10.0f;
+    } else {
+        out_buf[gid] = v + float(m);
+    }
+}
+"#;
+        let lib = compile_msl_psb_library(msl, &[]).expect("FC test MSL should compile");
+        let fcs = lib.function_constants();
+        assert_eq!(fcs.len(), 4, "expected 4 function constants, got {fcs:?}");
+        assert_eq!(fcs[0].index, 0);
+        assert_eq!(fcs[0].name, "k_mode");
+        assert_eq!(fcs[1].index, 1);
+        assert_eq!(fcs[1].name, "k_flag");
+        assert_eq!(fcs[2].index, 2);
+        assert_eq!(fcs[2].name, "k_scale");
+        assert_eq!(fcs[3].index, 3);
+        assert_eq!(fcs[3].name, "k_color");
+
+        // Unspecialized: valid SPIR-V.
+        let art_default = lib
+            .translate_kernel_with_constants("fc_specialize_test", &FunctionConstantValues::new())
+            .expect("default specialization should succeed");
+        validate_spirv_vulkan13("fc_default", &art_default.words)
+            .expect("default FC SPIR-V must validate");
+
+        // Mode 0:
+        let mut fc0 = FunctionConstantValues::new();
+        fc0.set_index(0, crate::MTL_DATA_TYPE_UINT, &0u32.to_le_bytes())
+            .unwrap();
+        fc0.set_index(1, crate::MTL_DATA_TYPE_BOOL, &[0u8]).unwrap();
+        fc0.set_index(2, crate::MTL_DATA_TYPE_FLOAT, &2.5f32.to_le_bytes())
+            .unwrap();
+        lib.validate_constants(&fc0).expect("fc0 must validate");
+        let art0 = lib
+            .translate_kernel_with_constants("fc_specialize_test", &fc0)
+            .expect("fc0 specialization should succeed");
+        validate_spirv_vulkan13("fc0", &art0.words).expect("fc0 SPIR-V must validate");
+
+        // Mode 1 with bool=true and float4 color:
+        let mut fc1 = FunctionConstantValues::new();
+        fc1.set_index(0, crate::MTL_DATA_TYPE_UINT, &1u32.to_le_bytes())
+            .unwrap();
+        fc1.set_index(1, crate::MTL_DATA_TYPE_BOOL, &[1u8]).unwrap();
+        fc1.set_index(2, crate::MTL_DATA_TYPE_FLOAT, &3.0f32.to_le_bytes())
+            .unwrap();
+        let mut color_bytes = [0u8; 16];
+        for (i, f) in [1.5f32, 2.5, 3.5, 4.5].iter().enumerate() {
+            color_bytes[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        const MTL_DATA_TYPE_FLOAT4: u64 = crate::MTL_DATA_TYPE_FLOAT + 3;
+        fc1.set_index(3, MTL_DATA_TYPE_FLOAT4, &color_bytes)
+            .unwrap();
+        lib.validate_constants(&fc1).expect("fc1 must validate");
+        let art1 = lib
+            .translate_kernel_with_constants("fc_specialize_test", &fc1)
+            .expect("fc1 specialization should succeed");
+        validate_spirv_vulkan13("fc1", &art1.words).expect("fc1 SPIR-V must validate");
+
+        assert_ne!(
+            art0.words, art1.words,
+            "distinct function constant values must produce distinct SPIR-V"
+        );
+        assert_ne!(
+            art0.words, art_default.words,
+            "specialized SPIR-V must differ from unspecialized default"
+        );
+
+        // On-disk PSB SPIR-V cache miss -> write -> hit roundtrip.
+        let stats_before = psb_cache_stats();
+        let cached_a = lib
+            .translate_kernel_cached("fc_specialize_test", &fc1)
+            .expect("cached translate (1st call) should succeed");
+        let cached_b = lib
+            .translate_kernel_cached("fc_specialize_test", &fc1)
+            .expect("cached translate (2nd call) should hit disk cache");
+        let stats_after = psb_cache_stats();
+        assert_eq!(cached_a.words, cached_b.words);
+        assert_eq!(cached_a.words, art1.words);
+        assert!(
+            stats_after.hits > stats_before.hits,
+            "expected on-disk PSB SPIR-V cache hit (before={stats_before:?}, after={stats_after:?})"
+        );
+    }
+
+    #[test]
+    fn cycles_exposes_function_constants_and_specializes_cleanly() {
+        let cycles_path = std::path::Path::new("/home/gast/.cache/agent-tmp/cycles-msl.metal");
+        if !cycles_path.is_file() {
+            return;
+        }
+        let source = std::fs::read_to_string(cycles_path).expect("read cycles-msl.metal");
+        let lib = compile_msl_psb_library(&source, &[])
+            .expect("compile_msl_psb_library should succeed on cycles-msl.metal");
+        let fcs = lib.function_constants();
+        assert!(
+            fcs.len() >= 100,
+            "expected Cycles to expose >100 function constants, got {}",
+            fcs.len()
+        );
+        let features = fcs
+            .iter()
+            .find(|fc| fc.name == "kernel_data_kernel_features")
+            .expect("expected kernel_data_kernel_features function constant");
+        assert!(features.index > 0);
+
+        let mut values = FunctionConstantValues::new();
+        values
+            .set_index(
+                features.index,
+                crate::MTL_DATA_TYPE_ULONG,
+                &0x1234u64.to_le_bytes(),
+            )
+            .unwrap();
+        lib.validate_constants(&values)
+            .expect("Cycles kernel_features constant should validate");
+        let art = lib
+            .translate_kernel_with_constants("cycles_metal_integrator_reset", &values)
+            .expect("specialized cycles_metal_integrator_reset should emit SPIR-V");
+        validate_spirv_vulkan13(&art.name, &art.words)
+            .expect("specialized cycles_metal_integrator_reset must pass spirv-val");
     }
 }

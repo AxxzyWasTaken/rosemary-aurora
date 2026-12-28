@@ -107,7 +107,6 @@ impl ComputePipeline {
 
     /// Build a compute pipeline using the Metal 3 PSB ABI (48-byte compute push
     /// constants + global bindless Set 0 + SpecIds 0..3 + subgroup size 32).
-    #[allow(dead_code)]
     pub fn new_psb(
         gpu: &'static Gpu,
         device: objc::object::Id,
@@ -249,9 +248,12 @@ impl ComputePipeline {
             .name(&self.name)
             .specialization_info(&specialization);
         if self.abi == ComputeAbi::Psb && self.gpu.subgroup_size_32 {
-            stage = stage
-                .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
-                .push_next(&mut subgroup_info);
+            // `REQUIRE_FULL_SUBGROUPS` is only valid when `local_size_x` is a
+            // multiple of the required subgroup size (32) per Vulkan VUID-02784.
+            if size[0].is_multiple_of(32) {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            stage = stage.push_next(&mut subgroup_info);
         }
         let pipeline_layout = match self.abi {
             ComputeAbi::Logical => self.layouts.pipeline,

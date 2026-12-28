@@ -3,6 +3,7 @@ mod compute;
 mod compute_descriptor;
 pub(crate) use compute_descriptor::{
     descriptor_function as compute_descriptor_function,
+    descriptor_linked_functions as compute_descriptor_linked_functions,
     new_with_descriptor as new_compute_pipeline_with_descriptor,
     new_with_function_reflection as new_compute_pipeline_with_reflection,
 };
@@ -345,6 +346,8 @@ pub(crate) struct CompileOptions {
     pub math_functions: Option<u64>,
     pub preserve_invariance: Option<bool>,
     pub language_version: Option<u64>,
+    pub optimization_level: u64,
+    pub library_type: u64,
 }
 
 unsafe extern "C" fn compile_options_init(receiver: Id, _sel: Sel) -> Id {
@@ -358,6 +361,8 @@ unsafe extern "C" fn compile_options_init(receiver: Id, _sel: Sel) -> Id {
                 math_functions: None,
                 preserve_invariance: None,
                 language_version: None,
+                optimization_level: 0,
+                library_type: 0,
             },
         )
     };
@@ -478,6 +483,22 @@ unsafe extern "C" fn set_compile_language_version(receiver: Id, _sel: Sel, value
     unsafe { object::body::<CompileOptions>(receiver) }.language_version = Some(value);
 }
 
+unsafe extern "C" fn get_optimization_level(receiver: Id, _sel: Sel) -> u64 {
+    unsafe { object::body::<CompileOptions>(receiver) }.optimization_level
+}
+
+unsafe extern "C" fn set_optimization_level(receiver: Id, _sel: Sel, value: u64) {
+    unsafe { object::body::<CompileOptions>(receiver) }.optimization_level = value;
+}
+
+unsafe extern "C" fn get_library_type(receiver: Id, _sel: Sel) -> u64 {
+    unsafe { object::body::<CompileOptions>(receiver) }.library_type
+}
+
+unsafe extern "C" fn set_library_type(receiver: Id, _sel: Sel, value: u64) {
+    unsafe { object::body::<CompileOptions>(receiver) }.library_type = value;
+}
+
 pub(crate) fn install() {
     buffer_descriptor::install();
     compute_descriptor::install();
@@ -504,6 +525,10 @@ pub(crate) fn install() {
         "preserveInvariance" => preserve_invariance, c"c16@0:8";
         "languageVersion" => compile_language_version, c"Q16@0:8";
         "setLanguageVersion:" => set_compile_language_version, c"v24@0:8Q16";
+        "optimizationLevel" => get_optimization_level, c"q16@0:8";
+        "setOptimizationLevel:" => set_optimization_level, c"v24@0:8q16";
+        "libraryType" => get_library_type, c"q16@0:8";
+        "setLibraryType:" => set_library_type, c"v24@0:8q16";
         "setPreprocessorMacros:" => set_preprocessor_macros, c"v24@0:8@16";
     });
     methods!(descriptor, {
@@ -614,6 +639,8 @@ pub(crate) fn install() {
         "device" => compute_pipeline_device, c"@16@0:8";
         "threadExecutionWidth" => compute_pipeline_thread_width, c"Q16@0:8";
         "maxTotalThreadsPerThreadgroup" => compute_pipeline_max_threads, c"Q16@0:8";
+        "staticThreadgroupMemoryLength" => crate::zero, c"Q16@0:8";
+        "supportIndirectCommandBuffers" => crate::device::no, c"B16@0:8";
         "newIntersectionFunctionTableWithDescriptor:" => raytracing::new_intersection_function_table,
             c"@24@0:8@16";
         "functionHandleWithFunction:" => raytracing::function_handle_with_function, c"@24@0:8@16";

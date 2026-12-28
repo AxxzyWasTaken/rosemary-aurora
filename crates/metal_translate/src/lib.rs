@@ -33,7 +33,9 @@ pub use cache::{
     translate_specialized_cached,
 };
 pub use llvm_psb::{
-    PsbCompiledLibrary, PsbKernelArtifact, compile_msl_psb_library, translate_llvm_psb_kernel,
+    PsbCacheStats, PsbCompiledLibrary, PsbFunctionConstant, PsbKernelArtifact,
+    compile_msl_psb_library, psb_cache_stats, translate_llvm_psb_kernel,
+    translate_llvm_psb_kernel_with_constants,
 };
 pub use msl::parse_msl;
 pub use passes::{Pass, PassPipeline};

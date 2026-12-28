@@ -23,7 +23,7 @@ const SHIM_METAL_PACK: &str = include_str!("shim/metal_pack");
 const SHIM_SIMD_H: &str = include_str!("shim/simd/simd.h");
 
 /// Bump whenever preprocessing or Clang invocation flags change.
-const FRONTEND_VERSION: &str = "rosemary-clang-msl-v1";
+const FRONTEND_VERSION: &str = "rosemary-clang-msl-v3";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

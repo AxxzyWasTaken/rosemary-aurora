@@ -1,7 +1,7 @@
 //! Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V emitter for decoded,
 //! provenance-verified, call-site-merged LLVM 22 IR (`llvm_psb`).
 
-mod memory;
+pub(in crate::llvm_psb) mod memory;
 mod ops;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -13,6 +13,7 @@ use rspirv::spirv::{
     FunctionControl, ImageFormat, LoopControl, MemoryModel, Op, SelectionControl, StorageClass,
 };
 
+use super::cache as psb_cache;
 use super::decode::decode_bitcode;
 use super::ir::{
     BlockId, Callee, Constant, FuncId, GlobalId, InstKind, LlvmType, Operand, PsbFunction,
@@ -23,10 +24,12 @@ use super::provenance::{
     AllocaClass, FuncContext, FuncProvenance, Provenance, analyze_module,
     unsink_mixed_pointer_loads,
 };
+use super::specialize::{specialize_psb_module, validate_psb_constants};
 use super::structurize::{StructuredMerge, structurize_function};
+use crate::sha256;
 use crate::{
-    Diagnostic, PSB_BINDLESS_SET, Phase, TranslateError, WORKGROUP_MEM_SPEC_ID,
-    WORKGROUP_SIZE_SPEC_IDS, clang_msl,
+    Diagnostic, FunctionConstantInfo, FunctionConstantValues, PSB_BINDLESS_SET, Phase,
+    TranslateError, WORKGROUP_MEM_SPEC_ID, WORKGROUP_SIZE_SPEC_IDS, clang_msl,
 };
 
 /// Translated Vulkan 1.3 `PhysicalStorageBuffer64` compute shader artifact for
@@ -48,17 +51,24 @@ pub struct PsbKernelArtifact {
 #[derive(Clone, Debug)]
 pub struct PsbCompiledLibrary {
     module: PsbModule,
+    bc_digest: [u8; 32],
 }
 
 impl PsbCompiledLibrary {
     /// Compile MSL source with Clang SPIR-64, decode LLVM 22 bitcode, and
     /// unsink mixed-provenance pointer loads. Individual kernels are translated
-    /// lazily via [`Self::translate_kernel`].
+    /// lazily via [`Self::translate_kernel`] or [`Self::translate_kernel_cached`].
     pub fn compile(source: &str, macros: &[(String, String)]) -> Result<Self, TranslateError> {
         let bc = clang_msl::compile_msl_to_bc(source, macros)?;
+        let bc_digest = sha256::digest(&bc);
         let mut module = decode_bitcode(&bc)?;
         unsink_mixed_pointer_loads(&mut module)?;
-        Ok(Self { module })
+        Ok(Self { module, bc_digest })
+    }
+
+    /// SHA-256 digest of the compiled LLVM bitcode backing this library.
+    pub fn bc_digest(&self) -> &[u8; 32] {
+        &self.bc_digest
     }
 
     /// Names of all compute kernels in this library.
@@ -76,9 +86,103 @@ impl PsbCompiledLibrary {
         &self.module
     }
 
-    /// Translate one kernel to Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V.
+    /// All `[[function_constant(N)]]` globals declared in this library.
+    pub fn function_constants(&self) -> Vec<FunctionConstantInfo> {
+        self.module
+            .function_constants
+            .iter()
+            .map(|fc| FunctionConstantInfo {
+                index: fc.index,
+                name: fc.name.clone(),
+                encoding: fc.encoding.clone(),
+            })
+            .collect()
+    }
+
+    /// Function constants referenced by `kernel_name` (transitively across its
+    /// reachable call graph).
+    pub fn function_constants_for(&self, kernel_name: &str) -> Vec<FunctionConstantInfo> {
+        if self.module.function_constants.is_empty() {
+            return Vec::new();
+        }
+        let Some(kid) = self.module.find_function(kernel_name) else {
+            return Vec::new();
+        };
+        let mut visited = HashSet::new();
+        let mut stack = vec![kid];
+        visited.insert(kid);
+        let mut referenced_globals = BTreeSet::new();
+        while let Some(fid) = stack.pop() {
+            let f = self.module.func(fid);
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        ..
+                    } = &inst.kind
+                        && visited.insert(*cid)
+                    {
+                        stack.push(*cid);
+                    }
+                    inst.kind.visit_operands(|op| {
+                        if let Operand::Const(c) = op {
+                            collect_const_globals(c, &mut referenced_globals);
+                        }
+                    });
+                }
+                bb.term.visit_operands(|op| {
+                    if let Operand::Const(c) = op {
+                        collect_const_globals(c, &mut referenced_globals);
+                    }
+                });
+            }
+        }
+        self.module
+            .function_constants
+            .iter()
+            .filter(|fc| referenced_globals.contains(&fc.global))
+            .map(|fc| FunctionConstantInfo {
+                index: fc.index,
+                name: fc.name.clone(),
+                encoding: fc.encoding.clone(),
+            })
+            .collect()
+    }
+
+    /// Validate that `constants` contains compatible `MTLDataType` values for
+    /// this library's declared function constants without emitting SPIR-V.
+    pub fn validate_constants(
+        &self,
+        constants: &FunctionConstantValues,
+    ) -> Result<(), TranslateError> {
+        validate_psb_constants(&self.module, constants)
+    }
+
+    /// Translate one kernel to Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V
+    /// with default (empty) function constants.
     pub fn translate_kernel(&self, kernel_name: &str) -> Result<PsbKernelArtifact, TranslateError> {
         translate_llvm_psb_kernel(&self.module, kernel_name)
+    }
+
+    /// Translate one kernel specialized with `constants` (bypassing disk cache).
+    pub fn translate_kernel_with_constants(
+        &self,
+        kernel_name: &str,
+        constants: &FunctionConstantValues,
+    ) -> Result<PsbKernelArtifact, TranslateError> {
+        translate_llvm_psb_kernel_with_constants(&self.module, kernel_name, constants)
+    }
+
+    /// Translate one kernel specialized with `constants`, using the on-disk
+    /// PSB SPIR-V cache when enabled.
+    pub fn translate_kernel_cached(
+        &self,
+        kernel_name: &str,
+        constants: &FunctionConstantValues,
+    ) -> Result<PsbKernelArtifact, TranslateError> {
+        psb_cache::get_or_emit(&self.bc_digest, kernel_name, constants, || {
+            translate_llvm_psb_kernel_with_constants(&self.module, kernel_name, constants)
+        })
     }
 }
 
@@ -97,12 +201,24 @@ pub fn translate_llvm_psb_kernel(
     module: &PsbModule,
     kernel_name: &str,
 ) -> Result<PsbKernelArtifact, TranslateError> {
+    translate_llvm_psb_kernel_with_constants(module, kernel_name, &FunctionConstantValues::new())
+}
+
+/// Extract, specialize function constants (folding constants and pruning dead
+/// branches), unsink mixed pointers, call-site-merge, structurize, and emit
+/// Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V for a single kernel in `module`.
+pub fn translate_llvm_psb_kernel_with_constants(
+    module: &PsbModule,
+    kernel_name: &str,
+    constants: &FunctionConstantValues,
+) -> Result<PsbKernelArtifact, TranslateError> {
     let kernel_id = module.find_function(kernel_name).ok_or_else(|| {
         emit_err(format!(
             "kernel `{kernel_name}` not found in LLVM PSB module"
         ))
     })?;
     let (mut sub, sub_kernel) = extract_kernel_module(module, kernel_id);
+    specialize_psb_module(&mut sub, constants)?;
     // Ensure mixed pointer loads are unsunk even if the caller passed a freshly
     // decoded module directly without running `unsink_mixed_pointer_loads`.
     unsink_mixed_pointer_loads(&mut sub)?;
@@ -1541,24 +1657,105 @@ impl<'a> PsbEmitter<'a> {
     }
 
     fn build_kernel_call_args(&mut self, kernel_func: &PsbFunction) -> Result<Vec<u32>, TranslateError> {
+        // Extract `[[buffer(N)]]` and `[[thread_position_in_grid]]` etc.
+        // annotations emitted by Clang as `llvm.var.annotation` calls in the
+        // entry block (preserving parameter declaration order).
+        let mut buffer_slots: Vec<u32> = Vec::new();
+        let mut builtin_names: Vec<String> = Vec::new();
+        if let Some(entry_bb) = kernel_func.blocks.first() {
+            for inst in &entry_bb.insts {
+                let InstKind::Call {
+                    callee: Callee::Direct(fid),
+                    args,
+                    ..
+                } = &inst.kind
+                else {
+                    continue;
+                };
+                if !self.module.func(*fid).name.starts_with("llvm.var.annotation") {
+                    continue;
+                }
+                let Some(annot_gid) = args
+                    .get(1)
+                    .and_then(Operand::as_const)
+                    .and_then(Constant::base_global)
+                else {
+                    continue;
+                };
+                let Some(annot_init) = &self.module.global(annot_gid).initializer else {
+                    continue;
+                };
+                let Some(annot) = super::decode::constant_to_cstr(annot_init) else {
+                    continue;
+                };
+                if let Some(rest) = annot.strip_prefix("msl:buffer:") {
+                    if let Ok(slot) = rest.parse::<u32>() {
+                        buffer_slots.push(slot);
+                    }
+                } else if let Some(bname) = annot.strip_prefix("msl:builtin:") {
+                    builtin_names.push(bname.to_owned());
+                }
+            }
+        }
+
+        // Collect which parameter SSA values are actually referenced in the
+        // kernel body so unused Cycles macro builtin parameters (e.g. subgroup
+        // builtins on simple kernels) don't spuriously pull in capabilities.
+        let mut used_values: HashSet<ValueId> = HashSet::new();
+        for bb in &kernel_func.blocks {
+            for inst in &bb.insts {
+                inst.kind.visit_operands(|op| {
+                    if let Operand::Value(v) = op {
+                        used_values.insert(*v);
+                    }
+                });
+            }
+            bb.term.visit_operands(|op| {
+                if let Operand::Value(v) = op {
+                    used_values.insert(*v);
+                }
+            });
+        }
+
+        let total_dev_ptrs = kernel_func
+            .params
+            .iter()
+            .filter(|p| matches!(self.module.ty(p.ty), LlvmType::Pointer { addrspace } if *addrspace != 3))
+            .count();
+        let use_explicit_buf_slots = buffer_slots.len() == total_dev_ptrs;
+
         let mut args = Vec::with_capacity(kernel_func.params.len());
-        let mut buf_slot = 0u32;
+        let mut ptr_idx = 0usize;
+        let mut scalar_idx = 0usize;
         for p in &kernel_func.params {
             match self.module.ty(p.ty) {
                 LlvmType::Pointer { addrspace: 3 } => {
                     args.push(self.const_u32(0));
                 }
                 LlvmType::Pointer { .. } => {
-                    if buf_slot < 4 {
-                        args.push(self.load_pc_u64(buf_slot)?);
+                    let slot = if use_explicit_buf_slots {
+                        buffer_slots[ptr_idx]
+                    } else {
+                        ptr_idx as u32
+                    };
+                    if slot < 4 {
+                        args.push(self.load_pc_u64(slot)?);
                     } else {
                         args.push(self.const_u64(0));
                     }
-                    buf_slot += 1;
+                    ptr_idx += 1;
                 }
                 _ => {
-                    let st = self.lower_llvm_type(p.ty, Provenance::Unknown)?;
-                    args.push(self.const_null(&st));
+                    let bname = builtin_names.get(scalar_idx).map(String::as_str);
+                    scalar_idx += 1;
+                    if let Some(bname) = bname
+                        && used_values.contains(&p.value)
+                    {
+                        args.push(self.emit_external_builtin_load(bname, p.ty)?);
+                    } else {
+                        let st = self.lower_llvm_type(p.ty, Provenance::Unknown)?;
+                        args.push(self.const_null(&st));
+                    }
                 }
             }
         }

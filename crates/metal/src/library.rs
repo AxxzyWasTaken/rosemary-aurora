@@ -289,14 +289,53 @@ pub(super) unsafe fn library_from_source(
     };
     report_source_library(source);
     dump_source_library(source);
+    let force_psb = std::env::var("ROSEMARY_FORCE_LLVM_PSB").as_deref() == Ok("1");
+    let gpu_supports_bda = gpu_of(receiver).is_some_and(|gpu| gpu.buffer_device_address);
+
+    if force_psb {
+        if !gpu_supports_bda {
+            return fail_library(
+                error,
+                "ROSEMARY_FORCE_LLVM_PSB=1 requires a Vulkan device with bufferDeviceAddress",
+            );
+        }
+        return compile_psb_library(receiver, source, macros, target, error);
+    }
+
     let (translated, source_input) = match metal_translate::MslSource::load_cached(
         source,
         macros,
         target,
         metal_translate::PassPipeline::from_env(),
     ) {
-        Ok(result) => result,
-        Err(translation_error) => return fail_library(error, &translation_error.to_string()),
+        Ok((translated, source_input)) => {
+            if gpu_supports_bda && should_fallback_to_psb(&translated) {
+                let mut psb_err = std::ptr::null_mut();
+                let psb_lib = compile_psb_library(receiver, source, macros, target, &mut psb_err);
+                if !psb_lib.is_null() {
+                    if !error.is_null() {
+                        // SAFETY: caller's error slot.
+                        unsafe { *error = std::ptr::null_mut() };
+                    }
+                    return psb_lib;
+                }
+            }
+            (translated, source_input)
+        }
+        Err(translation_error) => {
+            if gpu_supports_bda {
+                let psb_lib = compile_psb_library(receiver, source, macros, target, error);
+                if !psb_lib.is_null() {
+                    if !error.is_null() {
+                        // SAFETY: caller's error slot.
+                        unsafe { *error = std::ptr::null_mut() };
+                    }
+                    return psb_lib;
+                }
+                return std::ptr::null_mut();
+            }
+            return fail_library(error, &translation_error.to_string());
+        }
     };
     let library = retain_library(
         receiver,
@@ -323,11 +362,98 @@ pub(super) unsafe fn library_from_source(
     library
 }
 
+/// Decide whether a partially-translated Metal 2 `TranslatedLibrary` should
+/// fall back to the Metal 3 LLVM PSB compiler.
+///
+/// `MslSource` uses partial recovery: if a compute library contains both a
+/// simple Metal 2 kernel and a Metal 3 C++17 / BDA kernel, `load_cached`
+/// returns `Ok` with the Metal 3 kernel in `rejected`. Fall back to PSB when
+/// at least one entry failed for a non-specialization reason and the library
+/// has no graphics (vertex/fragment/mesh) entry points.
+fn should_fallback_to_psb(translated: &metal_translate::TranslatedLibrary) -> bool {
+    if translated.rejected.is_empty() {
+        return false;
+    }
+    let has_graphics = translated
+        .function_reflection
+        .iter()
+        .any(|f| f.stage != metal_translate::ir::Stage::Kernel)
+        || translated
+            .entries
+            .iter()
+            .any(|e| e.stage != metal_translate::ir::Stage::Kernel);
+    if has_graphics {
+        return false;
+    }
+    translated.rejected.iter().any(|rejected| {
+        let deferred_for_constants = translated
+            .function_reflection
+            .iter()
+            .any(|f| f.name == rejected.name)
+            && rejected.reason.contains("has no defined value for function");
+        !deferred_for_constants
+    })
+}
+
+/// Compile MSL source into a lazy PhysicalStorageBuffer64 `MTLLibrary`.
+///
+/// Only Clang bitcode compilation, LLVM 22 decoding, and mixed-pointer
+/// unsinking happen here; SPIR-V is emitted lazily per kernel when a compute
+/// pipeline is created.
+fn compile_psb_library(
+    receiver: Id,
+    source: &str,
+    macros: &[(String, String)],
+    target: &'static metal_translate::TargetProfile,
+    error: *mut Id,
+) -> Id {
+    let compiled = match metal_translate::PsbCompiledLibrary::compile(source, macros) {
+        Ok(compiled) => compiled,
+        Err(psb_error) => return fail_library(error, &psb_error.to_string()),
+    };
+    let function_constants = compiled.function_constants();
+    let function_reflection = compiled
+        .kernel_names()
+        .into_iter()
+        .map(|name| {
+            let constants = compiled.function_constants_for(&name);
+            metal_translate::FunctionReflection {
+                name,
+                stage: metal_translate::ir::Stage::Kernel,
+                entry: None,
+                constants,
+            }
+        })
+        .collect();
+    let translated = metal_translate::TranslatedLibrary {
+        entries: Vec::new(),
+        function_constants,
+        function_reflection,
+        rejected: Vec::new(),
+    };
+    let input = Some(LibraryInput::Psb(PsbLibraryState {
+        compiled,
+        artifacts: Mutex::new(HashMap::new()),
+        source_hash: fnv1a64(source.as_bytes()),
+    }));
+    let library = retain_library(receiver, translated, input, Some(target));
+    if library.is_null() {
+        return fail_library(
+            error,
+            "an entry point requires a feature the Vulkan device did not enable",
+        );
+    }
+    library
+}
+
 fn function_definition(
     library: &Library,
     name: &str,
 ) -> Option<metal_translate::FunctionReflection> {
-    if matches!(&library.input, Some(LibraryInput::Msl(_))) {
+    if matches!(
+        &library.input,
+        Some(LibraryInput::Msl(_) | LibraryInput::Psb(_))
+    ) {
         return library
             .translated
             .function_reflection
@@ -369,16 +495,21 @@ pub(super) unsafe extern "C" fn new_function_with_name(receiver: Id, _sel: Sel, 
         report_rejected(library, name);
         return std::ptr::null_mut();
     };
+    let psb_constants = matches!(&library.input, Some(LibraryInput::Psb(_)))
+        .then(metal_translate::FunctionConstantValues::new);
+    let entry_name = definition.name.clone();
     object::make(
         c"RosemaryMTLFunction",
         Function {
             library: objc::arc::retain(receiver),
             name: definition.name,
+            entry_name,
             label: std::ptr::null_mut(),
             stage: definition.stage,
             base_entry: definition.entry,
             constants: definition.constants,
             specialized: None,
+            psb_constants,
         },
     )
 }
@@ -449,6 +580,29 @@ pub(super) unsafe fn function_with_constants(
     let Some(definition) = function_definition(library, name) else {
         return fail_library(error, &missing_function(&library.translated, name));
     };
+    // PSB libraries defer per-kernel specialization & SPIR-V emission until
+    // compute pipeline creation; validate constant types eagerly so callers
+    // still receive immediate NSErrors on type mismatch.
+    if let Some(LibraryInput::Psb(psb)) = &library.input {
+        if let Err(err) = psb.compiled.validate_constants(&values) {
+            return fail_library(error, &err.to_string());
+        }
+        let entry_name = definition.name.clone();
+        return object::make(
+            c"RosemaryMTLFunction",
+            Function {
+                library: objc::arc::retain(receiver),
+                name: definition.name,
+                entry_name,
+                label: std::ptr::null_mut(),
+                stage: definition.stage,
+                base_entry: None,
+                constants: Vec::new(),
+                specialized: None,
+                psb_constants: Some(values),
+            },
+        );
+    }
     // A library which declares no function constants has nothing to
     // specialize: Metal ignores the values, and so does this.
     let specialized = match (
@@ -482,6 +636,7 @@ pub(super) unsafe fn function_with_constants(
                     metal_translate::PassPipeline::from_env(),
                     &values,
                 ),
+                LibraryInput::Psb(_) => unreachable!("handled above"),
             };
             match translated {
                 Ok(mut translated) => {
@@ -509,16 +664,19 @@ pub(super) unsafe fn function_with_constants(
         _ => None,
     };
     let base_entry = definition.entry;
+    let entry_name = definition.name.clone();
     let function = object::make(
         c"RosemaryMTLFunction",
         Function {
             library: objc::arc::retain(receiver),
             name: definition.name,
+            entry_name,
             label: std::ptr::null_mut(),
             stage: definition.stage,
             base_entry,
             constants: Vec::new(),
             specialized,
+            psb_constants: None,
         },
     );
     if crate::profile::enabled() {
@@ -556,7 +714,7 @@ pub(super) unsafe extern "C" fn library_function_names(receiver: Id, _sel: Sel) 
     // SAFETY: an `RosemaryMTLLibrary`.
     let library = unsafe { object::body::<Library>(receiver) };
     let names: Vec<CFTypeRef> = match &library.input {
-        Some(LibraryInput::Msl(_)) => library
+        Some(LibraryInput::Msl(_) | LibraryInput::Psb(_)) => library
             .translated
             .function_reflection
             .iter()
@@ -995,6 +1153,34 @@ pub(super) fn install_function_descriptor() {
     });
 }
 
+/// What `newFunctionWithDescriptor:` reads of its argument on the calling thread.
+///
+/// # Safety
+///
+/// `descriptor` must be null or a guest ObjC object.
+pub(super) unsafe fn descriptor_inputs(
+    descriptor: Id,
+) -> Result<(Vec<u8>, Option<String>, metal_translate::FunctionConstantValues), &'static str> {
+    if !object::is_kind(descriptor, c"MTLFunctionDescriptor") {
+        return Err("newFunctionWithDescriptor: requires an MTLFunctionDescriptor");
+    }
+    // SAFETY: checked `MTLFunctionDescriptor` above.
+    let desc = unsafe { object::body_ref::<FunctionDescriptor>(descriptor) };
+    if desc.name.is_null() {
+        return Err("newFunctionWithDescriptor: requires a function name");
+    }
+    // SAFETY: `desc.name` and `desc.constant_values` are guest ObjC objects or nil.
+    let (name, values) = unsafe { constant_inputs(desc.name, desc.constant_values) };
+    let specialized_name = if !desc.specialized_name.is_null() {
+        // SAFETY: `desc.specialized_name` is a non-null `NSString`.
+        let bytes = unsafe { foundation::string::bytes(desc.specialized_name) };
+        String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    Ok((name, specialized_name, values))
+}
+
 /// `-[MTLLibrary newFunctionWithDescriptor:error:]`.
 pub(super) unsafe extern "C" fn new_function_with_descriptor(
     receiver: Id,
@@ -1006,33 +1192,18 @@ pub(super) unsafe extern "C" fn new_function_with_descriptor(
         // SAFETY: the guest passed a writable `NSError **`.
         unsafe { *error = std::ptr::null_mut() };
     }
-    if !object::is_kind(descriptor, c"MTLFunctionDescriptor") {
-        return fail_library(
-            error,
-            "newFunctionWithDescriptor:error: requires an MTLFunctionDescriptor",
-        );
-    }
-    // SAFETY: checked `MTLFunctionDescriptor` above.
-    let desc = unsafe { object::body_ref::<FunctionDescriptor>(descriptor) };
-    if desc.name.is_null() {
-        return fail_library(
-            error,
-            "newFunctionWithDescriptor:error: requires a function name",
-        );
-    }
-    // SAFETY: `desc.name` and `desc.constant_values` are guest ObjC objects or nil.
-    let (name, values) = unsafe { constant_inputs(desc.name, desc.constant_values) };
+    // SAFETY: caller's descriptor argument.
+    let (name, specialized_name, values) = match unsafe { descriptor_inputs(descriptor) } {
+        Ok(inputs) => inputs,
+        Err(msg) => return fail_library(error, msg),
+    };
     // SAFETY: `receiver` is a `RosemaryMTLLibrary` and `error` is writable or null.
     let function = unsafe { function_with_constants(receiver, &name, values, error) };
-    if !function.is_null() && !desc.specialized_name.is_null() {
-        // SAFETY: `desc.specialized_name` is a non-null `NSString`.
-        let specialized_name = unsafe { foundation::string::bytes(desc.specialized_name) };
-        if let Ok(specialized_name) = std::str::from_utf8(&specialized_name)
-            && !specialized_name.is_empty()
-        {
-            // SAFETY: freshly created `RosemaryMTLFunction`.
-            unsafe { object::body::<Function>(function) }.name = specialized_name.to_owned();
-        }
+    if !function.is_null()
+        && let Some(specialized_name) = specialized_name
+    {
+        // SAFETY: freshly created `RosemaryMTLFunction`.
+        unsafe { object::body::<Function>(function) }.name = specialized_name;
     }
     function
 }

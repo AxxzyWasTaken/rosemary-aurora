@@ -780,6 +780,18 @@ pub struct GlobalVar {
     pub section: Option<String>,
 }
 
+/// A Metal `[[function_constant(index)]]` global decoded from
+/// `@llvm.global.annotations`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PsbFunctionConstant {
+    pub global: GlobalId,
+    pub index: u32,
+    pub name: String,
+    pub value_ty: TypeId,
+    /// Best-effort Itanium type encoding for `MTLFunctionConstant` reflection.
+    pub encoding: String,
+}
+
 /// A complete decoded LLVM module ready for provenance analysis, call-site
 /// merging, and SPIR-V PhysicalStorageBuffer emission.
 #[derive(Clone, Debug)]
@@ -789,6 +801,7 @@ pub struct PsbModule {
     pub types: Vec<LlvmType>,
     pub globals: Vec<GlobalVar>,
     pub functions: Vec<PsbFunction>,
+    pub function_constants: Vec<PsbFunctionConstant>,
 }
 
 impl PsbModule {

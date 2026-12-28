@@ -343,14 +343,22 @@ fn add_extern_to_global_decls(source: &str) -> String {
         let leading_ws = &line[..line.len() - trimmed.len()];
 
         let already_extern = trimmed.starts_with("extern ");
-        let starts_const = trimmed.starts_with("const ") || trimmed.starts_with("constant ");
+        let (has_static, after_static) = match trimmed.strip_prefix("static ") {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, trimmed),
+        };
+        let starts_const =
+            after_static.starts_with("const ") || after_static.starts_with("constant ");
+        let code_part = after_static
+            .split_once("//")
+            .map_or(after_static, |(before, _)| before);
 
-        let needs_extern = if !already_extern && starts_const && !trimmed.contains('=') {
-            let trimmed_end = trimmed.trim_end();
+        let needs_extern = if !already_extern && starts_const && !code_part.contains('=') {
+            let trimmed_end = code_part.trim_end();
             // Case 1: Single-line declaration ending with `;` containing a
             // function_constant or global Metal builtin attribute.
             if trimmed_end.ends_with(';') {
-                contains_fc_or_builtin_attr(trimmed)
+                contains_fc_or_builtin_attr(code_part)
             } else if trimmed_end.ends_with('\\') {
                 // Case 2: Macro continuation line whose next line carries
                 // `[[function_constant(...)]];` (e.g. Cycles's KERNEL_STRUCT_MEMBER).
@@ -367,7 +375,7 @@ fn add_extern_to_global_decls(source: &str) -> String {
         if needs_extern {
             out.push_str(leading_ws);
             out.push_str("extern ");
-            out.push_str(trimmed);
+            out.push_str(if has_static { after_static } else { trimmed });
         } else {
             out.push_str(line);
         }
@@ -463,13 +471,17 @@ fn rewrite_single_attribute(inner: &str) -> Option<String> {
         return Some(format!("[[clang::annotate(\"msl:buffer:{arg}\")]]"));
     }
     if let Some(arg) = strip_attr_call(inner, "function_constant") {
-        // If `arg` is a numeric literal, preserve the index in the annotation;
-        // if it is an identifier or macro token paste (`##`), use `"msl:fc"` so
-        // the C preprocessor doesn't choke on `##` inside a string literal.
-        if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(format!("[[clang::annotate(\"msl:fc:{arg}\")]]"));
-        }
-        return Some("[[clang::annotate(\"msl:fc\")]]".to_string());
+        // Emit a weak zero-initialized definition annotated with the exact
+        // evaluated constant index (`(unsigned)(arg)`). Weak linkage prevents
+        // Clang from constant-folding reads to 0 while ensuring Clang emits
+        // `@llvm.global.annotations` even for macro-expanded enum indices such
+        // as Cycles's `KernelData_##parent##_##name`.
+        return Some(format!(
+            "[[clang::annotate(\"msl:fc\", (unsigned)({arg}))]] __attribute__((weak)) = {{}}"
+        ));
+    }
+    if METAL_BUILTIN_ATTRS.contains(&inner) {
+        return Some(format!("[[clang::annotate(\"msl:builtin:{inner}\")]]"));
     }
     None
 }
@@ -650,8 +662,12 @@ const uint gid [[thread_position_in_grid]];
         assert_eq!(out.lines().count(), src.lines().count());
         assert!(out.contains(r#"[[clang::annotate("msl:buffer:0")]]"#));
         assert!(out.contains(r#"[[clang::annotate("msl:threadgroup:0")]]"#));
-        assert!(out.contains(r#"extern constant int fc [[clang::annotate("msl:fc:7")]];"#));
-        assert!(out.contains("extern const uint gid [[thread_position_in_grid]];"));
+        assert!(out.contains(
+            r#"extern constant int fc [[clang::annotate("msl:fc", (unsigned)(7))]] __attribute__((weak)) = {};"#
+        ));
+        assert!(out.contains(
+            r#"extern const uint gid [[clang::annotate("msl:builtin:thread_position_in_grid")]];"#
+        ));
     }
 
     #[test]

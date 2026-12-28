@@ -140,6 +140,34 @@ pub(super) unsafe extern "C" fn new_function_with_constants(
     };
 }
 
+/// `-[MTLLibrary newFunctionWithDescriptor:completionHandler:]`.
+pub(super) unsafe extern "C" fn new_function_with_descriptor(
+    receiver: Id,
+    _sel: Sel,
+    descriptor: Id,
+    handler: Id,
+) {
+    // SAFETY: guest `MTLFunctionDescriptor` or nil.
+    let inputs = unsafe { library::descriptor_inputs(descriptor) };
+    let library = Held::new(receiver);
+    // SAFETY: `void (^)(id<MTLFunction>, NSError *)`.
+    unsafe {
+        create(handler, false, move |error| match inputs {
+            Ok((name, specialized_name, values)) => {
+                // SAFETY: a library, held until the function is made.
+                let function = library::function_with_constants(library.get(), &name, values, error);
+                if !function.is_null()
+                    && let Some(specialized_name) = specialized_name
+                {
+                    object::body::<Function>(function).name = specialized_name;
+                }
+                function
+            }
+            Err(msg) => library::fail_library(error, msg),
+        })
+    };
+}
+
 /// `-[MTLDevice newRenderPipelineStateWithDescriptor:completionHandler:]`.
 pub(super) unsafe extern "C" fn new_render_pipeline(
     receiver: Id,
@@ -166,6 +194,30 @@ pub(super) unsafe extern "C" fn new_render_pipeline(
     };
 }
 
+/// `-[MTLDevice newComputePipelineStateWithDescriptor:completionHandler:]`.
+pub(super) unsafe extern "C" fn new_compute_pipeline_with_descriptor_no_options(
+    receiver: Id,
+    _sel: Sel,
+    descriptor: Id,
+    handler: Id,
+) {
+    let function = Held::new(pipeline::compute_descriptor_function(descriptor));
+    let linked = Held::new(pipeline::compute_descriptor_linked_functions(descriptor));
+    let device = Held::new(receiver);
+    // SAFETY: `void (^)(id<MTLComputePipelineState>, NSError *)`.
+    unsafe {
+        create(handler, false, move |error| {
+            let sel = objc::sel::get("newComputePipelineStateWithDescriptor:completionHandler:");
+            let state = device::new_compute_pipeline(device.get(), sel, function.get(), error);
+            if !state.is_null() && !linked.get().is_null() {
+                object::body_ref::<pipeline::ComputePipeline>(state)
+                    .seed_linked_functions(linked.get());
+            }
+            state
+        })
+    };
+}
+
 /// `-[MTLDevice newComputePipelineStateWithDescriptor:options:completionHandler:]`.
 pub(super) unsafe extern "C" fn new_compute_pipeline_with_descriptor(
     receiver: Id,
@@ -175,6 +227,7 @@ pub(super) unsafe extern "C" fn new_compute_pipeline_with_descriptor(
     handler: Id,
 ) {
     let function = Held::new(pipeline::compute_descriptor_function(descriptor));
+    let linked = Held::new(pipeline::compute_descriptor_linked_functions(descriptor));
     let device = Held::new(receiver);
     // SAFETY: `void (^)(id<MTLComputePipelineState>,
     // MTLComputePipelineReflection *, NSError *)`.
@@ -184,6 +237,50 @@ pub(super) unsafe extern "C" fn new_compute_pipeline_with_descriptor(
                 objc::sel::get("newComputePipelineStateWithDescriptor:options:reflection:error:");
             // SAFETY: the synchronous form with the descriptor's function as
             // it was when the call was made.
+            let state = device::new_compute_pipeline(device.get(), sel, function.get(), error);
+            if !state.is_null() && !linked.get().is_null() {
+                object::body_ref::<pipeline::ComputePipeline>(state)
+                    .seed_linked_functions(linked.get());
+            }
+            state
+        })
+    };
+}
+
+/// `-[MTLDevice newComputePipelineStateWithFunction:completionHandler:]`.
+pub(super) unsafe extern "C" fn new_compute_pipeline_with_function(
+    receiver: Id,
+    _sel: Sel,
+    function: Id,
+    handler: Id,
+) {
+    let function = Held::new(function);
+    let device = Held::new(receiver);
+    // SAFETY: `void (^)(id<MTLComputePipelineState>, NSError *)`.
+    unsafe {
+        create(handler, false, move |error| {
+            let sel = objc::sel::get("newComputePipelineStateWithFunction:error:");
+            device::new_compute_pipeline(device.get(), sel, function.get(), error)
+        })
+    };
+}
+
+/// `-[MTLDevice newComputePipelineStateWithFunction:options:completionHandler:]`.
+pub(super) unsafe extern "C" fn new_compute_pipeline_with_function_options(
+    receiver: Id,
+    _sel: Sel,
+    function: Id,
+    _options: u64,
+    handler: Id,
+) {
+    let function = Held::new(function);
+    let device = Held::new(receiver);
+    // SAFETY: `void (^)(id<MTLComputePipelineState>,
+    // MTLComputePipelineReflection *, NSError *)`.
+    unsafe {
+        create(handler, true, move |error| {
+            let sel =
+                objc::sel::get("newComputePipelineStateWithFunction:options:reflection:error:");
             device::new_compute_pipeline(device.get(), sel, function.get(), error)
         })
     };

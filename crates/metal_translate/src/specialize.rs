@@ -66,7 +66,7 @@ impl FunctionConstantValues {
         hasher.finish()
     }
 
-    fn get(&self, slot_index: u32, name: &str) -> Option<&ConstantValue> {
+    pub(crate) fn get(&self, slot_index: u32, name: &str) -> Option<&ConstantValue> {
         self.by_index
             .get(&slot_index)
             .or_else(|| self.by_name.get(name))
@@ -117,7 +117,7 @@ const SCALARS: [(u64, &str, usize); 11] = [
     (MTL_DATA_TYPE_ULONG, "m", 8),
 ];
 
-fn layout(data_type: u64) -> Option<(&'static str, usize, usize)> {
+pub(crate) fn layout(data_type: u64) -> Option<(&'static str, usize, usize)> {
     SCALARS.iter().find_map(|&(first, encoding, size)| {
         (first..first + 4)
             .contains(&data_type)

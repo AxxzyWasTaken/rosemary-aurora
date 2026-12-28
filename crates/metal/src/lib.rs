@@ -27,9 +27,8 @@ mod submission;
 mod swapchain;
 mod vulkan;
 
-use std::collections::BTreeSet;
-use std::sync::Mutex;
-use std::sync::OnceLock;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use corefoundation::base::CFTypeRef;
@@ -58,17 +57,30 @@ struct Device {
     should_maximize_concurrent_compilation: AtomicBool,
 }
 
+/// Lazily translated Metal 3 PhysicalStorageBuffer64 library backed by Clang
+/// SPIR-64 + `metal_translate::llvm_psb`.
+struct PsbLibraryState {
+    compiled: metal_translate::PsbCompiledLibrary,
+    /// Per-library in-memory cache of emitted SPIR-V artifacts keyed by
+    /// `(kernel_name, constants_fingerprint)`.
+    artifacts: Mutex<HashMap<(String, [u8; 32]), Arc<metal_translate::PsbKernelArtifact>>>,
+    /// Hash of the original MSL source for `ROSEMARY_METAL_PROFILE` labels.
+    source_hash: u64,
+}
+
 enum LibraryInput {
     Air {
         modules: Vec<Vec<u8>>,
         entry_modules: Vec<usize>,
     },
     Msl(metal_translate::MslSource),
+    Psb(PsbLibraryState),
 }
 
 struct Library {
     translated: metal_translate::TranslatedLibrary,
-    /// Retained only when function constants can require another translation.
+    /// Retained when function constants or lazy PSB emission can require
+    /// per-kernel translation.
     input: Option<LibraryInput>,
     /// The profile of the device which made the library.
     target: Option<&'static metal_translate::TargetProfile>,
@@ -80,6 +92,9 @@ struct Library {
 pub(crate) struct Function {
     library: Id,
     pub(crate) name: String,
+    /// Original kernel/entry symbol name in the library (preserved even when
+    /// `MTLFunctionDescriptor.specializedName` overrides `name`).
+    pub(crate) entry_name: String,
     label: Id,
     pub(crate) stage: metal_translate::ir::Stage,
     base_entry: Option<usize>,
@@ -88,9 +103,59 @@ pub(crate) struct Function {
     /// The entry point translated for the function constants this function
     /// was made with, in place of the library's own.
     specialized: Option<metal_translate::EntryArtifact>,
+    /// For PSB libraries: function constant values attached to this function.
+    /// SPIR-V is emitted lazily when a compute pipeline is created.
+    psb_constants: Option<metal_translate::FunctionConstantValues>,
 }
 
 impl Function {
+    pub(crate) fn is_psb(&self) -> bool {
+        self.psb_constants.is_some()
+    }
+
+    /// Lazily emit (or fetch from per-library in-memory / on-disk cache) the
+    /// PSB SPIR-V artifact for this compute function.
+    ///
+    /// # Safety
+    ///
+    /// The function's library must be alive, which it is for as long as the
+    /// function holds it.
+    pub(crate) unsafe fn resolve_psb_artifact(
+        &self,
+    ) -> Result<(Arc<metal_translate::PsbKernelArtifact>, Option<Arc<str>>), String> {
+        let values = self
+            .psb_constants
+            .as_ref()
+            .ok_or_else(|| "function is not a PSB function".to_string())?;
+        // SAFETY: the function retains its library until `dealloc`.
+        let library = unsafe { object::body::<Library>(self.library) };
+        let Some(LibraryInput::Psb(psb)) = &library.input else {
+            return Err("PSB function has no backing PSB library state".to_string());
+        };
+        let label = crate::profile::enabled()
+            .then(|| Arc::<str>::from(format!("psb-{:016x}:{}", psb.source_hash, self.name)));
+        let key = (self.entry_name.clone(), values.fingerprint());
+        if let Some(cached) = psb
+            .artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok((cached, label));
+        }
+        // Emit (or load from disk cache) without holding the per-library lock
+        // so concurrent pipeline compilations from the same library scale.
+        let artifact = Arc::new(
+            psb.compiled
+                .translate_kernel_cached(&self.entry_name, values)
+                .map_err(|error| error.to_string())?,
+        );
+        let mut cache = psb.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = cache.entry(key).or_insert_with(|| Arc::clone(&artifact));
+        Ok((Arc::clone(stored), label))
+    }
+
     /// The translated entry point this function runs.
     ///
     /// # Safety
@@ -273,8 +338,14 @@ pub fn bootstrap() {
                 c"v40@0:8@16@24@?32";
             "newRenderPipelineStateWithDescriptor:completionHandler:" => compile::new_render_pipeline,
                 c"v32@0:8@16@?24";
+            "newComputePipelineStateWithDescriptor:completionHandler:"
+                => compile::new_compute_pipeline_with_descriptor_no_options, c"v32@0:8@16@?24";
             "newComputePipelineStateWithDescriptor:options:completionHandler:"
                 => compile::new_compute_pipeline_with_descriptor, c"v40@0:8@16Q24@?32";
+            "newComputePipelineStateWithFunction:completionHandler:"
+                => compile::new_compute_pipeline_with_function, c"v32@0:8@16@?24";
+            "newComputePipelineStateWithFunction:options:completionHandler:"
+                => compile::new_compute_pipeline_with_function_options, c"v40@0:8@16Q24@?32";
             "newComputePipelineStateWithDescriptor:options:reflection:error:"
                 => pipeline::new_compute_pipeline_with_descriptor, c"@48@0:8@16Q24^@32^@40";
             "newComputePipelineStateWithFunction:options:reflection:error:"
@@ -315,6 +386,8 @@ pub fn bootstrap() {
                 c"@40@0:8@16@24^@32";
             "newFunctionWithDescriptor:error:" => new_function_with_descriptor,
                 c"@32@0:8@16^@24";
+            "newFunctionWithDescriptor:completionHandler:"
+                => compile::new_function_with_descriptor, c"v32@0:8@16@?24";
             "newFunctionWithName:constantValues:completionHandler:"
                 => compile::new_function_with_constants, c"v40@0:8@16@24@?32";
             "functionNames" => library_function_names, c"@16@0:8";

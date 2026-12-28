@@ -131,6 +131,7 @@ pub fn extract_kernel_module(module: &PsbModule, kernel_id: FuncId) -> (PsbModul
         types: module.types.clone(),
         globals: module.globals.clone(),
         functions: new_funcs,
+        function_constants: module.function_constants.clone(),
     };
     (sub, new_kernel)
 }
