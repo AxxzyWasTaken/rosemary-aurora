@@ -11,6 +11,8 @@ rec {
       ../crates
       # Patched in through [patch.crates-io] in Cargo.toml.
       ../third_party/libmimalloc-sys
+      # Vendored clearstem crate for CoreText-style text rendering.
+      ../third_party/clearstem
     ];
   };
 
@@ -39,8 +41,9 @@ rec {
   dummySrc = craneLib.mkDummySrc {
     inherit src;
     extraDummyScript = ''
-      rm -rf $out/third_party/libmimalloc-sys
+      rm -rf $out/third_party/libmimalloc-sys $out/third_party/clearstem
       cp -r --no-preserve=mode ${src}/third_party/libmimalloc-sys $out/third_party/
+      cp -r --no-preserve=mode ${src}/third_party/clearstem $out/third_party/
     '';
   };
 
