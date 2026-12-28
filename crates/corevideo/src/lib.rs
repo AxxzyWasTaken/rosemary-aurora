@@ -386,23 +386,66 @@ pub unsafe extern "C" fn CVGetHostClockMinimumTimeDelta() -> u32 {
     1
 }
 
-/// `CVMetalTextureCache` clean stubs (no Metal-CoreVideo interop texture cache yet).
+/// `CVMetalTextureCache`: CoreFoundation-boxed cache object retaining the
+/// caller's Metal device so callers such as GPUI can create, retain, flush,
+/// and release a cache cleanly.
+struct MetalTextureCache {
+    device: *mut c_void,
+}
+
+impl Drop for MetalTextureCache {
+    fn drop(&mut self) {
+        if !self.device.is_null() {
+            objc::arc::release(self.device);
+        }
+    }
+}
+
+fn metal_texture_cache_class() -> &'static objc::class::Class {
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let addr = *CLASS.get_or_init(|| {
+        corefoundation::bootstrap();
+        let class = corefoundation::boxed::register::<MetalTextureCache>(
+            c"__NSCVMetalTextureCache",
+            None,
+            true,
+        );
+        objc::class::ptr(class) as usize
+    });
+    // SAFETY: the registered class lives for the process.
+    unsafe { &*(addr as *const objc::class::Class) }
+}
+
 pub unsafe extern "C" fn CVMetalTextureCacheGetTypeID() -> usize {
-    0x4356_4D43
+    corefoundation::base::type_id(metal_texture_cache_class())
 }
 
 pub unsafe extern "C" fn CVMetalTextureCacheCreate(
     _allocator: *const c_void,
     _cache_attributes: *const c_void,
-    _metal_device: *mut c_void,
+    metal_device: *mut c_void,
     _texture_attributes: *const c_void,
     cache_out: *mut *mut c_void,
 ) -> i32 {
-    if !cache_out.is_null() {
+    if cache_out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    if metal_device.is_null() {
         // SAFETY: caller-provided writable pointer.
         unsafe { *cache_out = std::ptr::null_mut() };
+        return INVALID_ARGUMENT;
     }
-    UNSUPPORTED
+    let device = objc::arc::retain(metal_device);
+    let cache =
+        corefoundation::boxed::make(metal_texture_cache_class(), MetalTextureCache { device });
+    if cache.is_null() {
+        // SAFETY: caller-provided writable pointer.
+        unsafe { *cache_out = std::ptr::null_mut() };
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: caller-provided writable pointer.
+    unsafe { *cache_out = cache as *mut c_void };
+    SUCCESS
 }
 
 pub unsafe extern "C" fn CVMetalTextureCacheCreateTextureFromImage(
@@ -670,5 +713,64 @@ mod tests {
                 INVALID_ARGUMENT
             );
         }
+    }
+
+    #[test]
+    fn metal_texture_cache_create_returns_a_cf_object_retaining_device() {
+        corefoundation::bootstrap();
+        let nsobject = objc::class::lookup(c"NSObject").expect("NSObject");
+        let device = objc::object::create_instance(nsobject, 0);
+        let initial_rc = objc::arc::retain_count(device);
+
+        let mut cache = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                CVMetalTextureCacheCreate(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut cache,
+                ),
+                INVALID_ARGUMENT
+            );
+            assert!(cache.is_null());
+
+            assert_eq!(
+                CVMetalTextureCacheCreate(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    device,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                ),
+                INVALID_ARGUMENT
+            );
+
+            assert_eq!(
+                CVMetalTextureCacheCreate(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    device,
+                    std::ptr::null(),
+                    &mut cache,
+                ),
+                SUCCESS
+            );
+            assert!(!cache.is_null());
+            assert_eq!(
+                corefoundation::api::CFGetTypeID(cache),
+                CVMetalTextureCacheGetTypeID()
+            );
+            assert_eq!(objc::arc::retain_count(device), initial_rc + 1);
+
+            CVMetalTextureCacheFlush(cache, 0);
+            let retained = corefoundation::api::CFRetain(cache);
+            corefoundation::api::CFRelease(cache);
+            assert_eq!(objc::arc::retain_count(device), initial_rc + 1);
+            corefoundation::api::CFRelease(retained);
+            assert_eq!(objc::arc::retain_count(device), initial_rc);
+        }
+        objc::arc::release(device);
     }
 }

@@ -25,20 +25,22 @@ fn semctl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) 
     };
 
     // SAFETY: the fourth parameter is an `int` or a pointer into the guest,
-    // which is identity-mapped and so is a pointer here; the commands that read
-    // it are exactly the ones listed below. Whether the semaphore set exists is
-    // the kernel's judgement, reported through the return value.
+    // which is identity-mapped and so is a pointer here; `darwin::sem::semctl`
+    // translates Darwin command constants and `struct semid_ds` on non-macOS.
+    #[cfg(not(target_os = "macos"))]
+    let rc = unsafe { darwin::sem::semctl(semid, semnum, cmd, arg as usize) };
+    #[cfg(target_os = "macos")]
     let rc = unsafe { libc::semctl(semid, semnum, cmd, arg as usize) };
     set_int_return(ctx, rc);
     Ok(())
 }
 
-/// The `semctl` command names the `libc` crate declares on Linux and not on
-/// FreeBSD. These are FreeBSD's own numbers, which are 4.4BSD's and so Darwin's
-/// as well - they are *not* Linux's.
-#[cfg(target_os = "freebsd")]
+/// Darwin `semctl` command numbers (4.4BSD / XNU `<sys/sem.h>`).
 #[allow(dead_code)]
 mod sem {
+    pub const IPC_RMID: i32 = 0;
+    pub const IPC_SET: i32 = 1;
+    pub const IPC_STAT: i32 = 2;
     pub const GETNCNT: i32 = 3;
     pub const GETPID: i32 = 4;
     pub const GETVAL: i32 = 5;
@@ -47,14 +49,12 @@ mod sem {
     pub const SETVAL: i32 = 8;
     pub const SETALL: i32 = 9;
 }
-#[cfg(not(target_os = "freebsd"))]
-use libc as sem;
 
 /// Whether `cmd` reads a fourth argument.
 fn takes_fourth_argument(cmd: i32) -> bool {
     matches!(
         cmd,
-        libc::IPC_STAT | libc::IPC_SET | sem::GETALL | sem::SETALL | sem::SETVAL
+        sem::IPC_STAT | sem::IPC_SET | sem::GETALL | sem::SETALL | sem::SETVAL
     )
 }
 
@@ -84,8 +84,8 @@ mod tests {
     #[test]
     fn only_the_commands_with_a_union_argument_pass_a_register_on() {
         for cmd in [
-            libc::IPC_STAT,
-            libc::IPC_SET,
+            sem::IPC_STAT,
+            sem::IPC_SET,
             sem::GETALL,
             sem::SETALL,
             sem::SETVAL,
@@ -93,7 +93,7 @@ mod tests {
             assert!(takes_fourth_argument(cmd), "{cmd}");
         }
         for cmd in [
-            libc::IPC_RMID,
+            sem::IPC_RMID,
             sem::GETNCNT,
             sem::GETPID,
             sem::GETVAL,
@@ -115,7 +115,11 @@ mod tests {
             return;
         }
         // Some sandboxes allow creating a set but refuse every semctl operation.
-        if unsafe { libc::semctl(id, 0, sem::SETVAL, 7) } < 0 {
+        #[cfg(target_os = "linux")]
+        let host_setval = libc::SETVAL;
+        #[cfg(not(target_os = "linux"))]
+        let host_setval = sem::SETVAL;
+        if unsafe { libc::semctl(id, 0, host_setval, 7) } < 0 {
             let error = std::io::Error::last_os_error().raw_os_error();
             if matches!(error, Some(libc::EPERM | libc::EACCES)) {
                 return;
@@ -138,7 +142,7 @@ mod tests {
         semctl("semctl", &mut ctx, &mut mem).unwrap();
         assert_eq!(ctx.rax as i32, 7);
 
-        ctx.rdx = libc::IPC_RMID as u64;
+        ctx.rdx = sem::IPC_RMID as u64;
         semctl("semctl", &mut ctx, &mut mem).unwrap();
         assert_eq!(ctx.rax as i32, 0);
     }

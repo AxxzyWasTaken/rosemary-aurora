@@ -821,7 +821,7 @@ impl Class {
                 .unwrap_or_else(|e| e.into_inner())
                 .protocols
                 .iter()
-                .any(|p| std::ptr::eq(*p, protocol) || p.conforms_to(protocol))
+                .any(|p| p.conforms_by_name(protocol))
         })
     }
 }

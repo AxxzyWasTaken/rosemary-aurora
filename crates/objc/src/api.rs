@@ -1808,6 +1808,114 @@ mod introspection {
             assert!(!protocol_isEqual(derived_ptr, base_ptr));
         }
     }
+
+    #[test]
+    fn standard_apple_protocols_are_registered_and_adoptable() {
+        let required = [
+            c"NSObject",
+            c"NSCopying",
+            c"NSMutableCopying",
+            c"NSCoding",
+            c"NSSecureCoding",
+            c"NSApplicationDelegate",
+            c"NSWindowDelegate",
+            c"NSDraggingSource",
+            c"NSDraggingDestination",
+            c"NSTextInputClient",
+            c"CALayerDelegate",
+            c"CAMetalDrawable",
+            c"MTLDrawable",
+            c"MTLDevice",
+            c"MTLCommandQueue",
+            c"MTLCommandBuffer",
+            c"MTLTexture",
+            c"MTLBuffer",
+            c"NSServicesMenuRequestor",
+            c"NSUserInterfaceValidations",
+            c"NSValidatedUserInterfaceItem",
+            c"NSMenuDelegate",
+            c"NSMenuItemValidation",
+            c"NSOpenSavePanelDelegate",
+            c"NSSplitViewDelegate",
+            c"NSTableViewDataSource",
+            c"NSTableViewDelegate",
+            c"NSOutlineViewDataSource",
+            c"NSOutlineViewDelegate",
+            c"NSCollectionViewDataSource",
+            c"NSCollectionViewDelegate",
+            c"NSControlTextEditingDelegate",
+            c"NSTextFieldDelegate",
+            c"NSTextViewDelegate",
+            c"NSFileManagerDelegate",
+            c"NSURLSessionDelegate",
+            c"NSAccessibility",
+            c"NSAccessibilityElement",
+            c"NSAnimatablePropertyContainer",
+            c"NSAppearanceCustomization",
+            c"NSChangeSpelling",
+            c"NSIgnoreMisspelledWords",
+            c"NSStandardKeyBindingResponding",
+            c"NSTouchBarProvider",
+            c"NSUserInterfaceItemIdentification",
+            c"NSWindowRestoration",
+            c"NSColorPickingDefault",
+        ];
+        unsafe {
+            for name in required {
+                let proto = objc_getProtocol(name.as_ptr());
+                assert!(
+                    !proto.is_null(),
+                    "standard protocol {} must be registered",
+                    name.to_string_lossy()
+                );
+                assert_eq!(CStr::from_ptr(protocol_getName(proto)), name);
+            }
+
+            let dragging = objc_getProtocol(c"NSDraggingSource".as_ptr());
+            let text_input = objc_getProtocol(c"NSTextInputClient".as_ptr());
+            let layer_del = objc_getProtocol(c"CALayerDelegate".as_ptr());
+            let nsobject_proto = objc_getProtocol(c"NSObject".as_ptr());
+            let cametal_drawable = objc_getProtocol(c"CAMetalDrawable".as_ptr());
+            let mtl_drawable = objc_getProtocol(c"MTLDrawable".as_ptr());
+            let secure_coding = objc_getProtocol(c"NSSecureCoding".as_ptr());
+            let coding = objc_getProtocol(c"NSCoding".as_ptr());
+
+            assert!(protocol_conformsToProtocol(dragging, nsobject_proto));
+            assert!(protocol_conformsToProtocol(cametal_drawable, mtl_drawable));
+            assert!(protocol_conformsToProtocol(secure_coding, coding));
+
+            let nsobject_cls = objc_getClass(c"NSObject".as_ptr());
+            assert!(class_conformsToProtocol(nsobject_cls, nsobject_proto));
+
+            let cls = objc_allocateClassPair(nsobject_cls, c"RosemaryGpuiWindowProtoTest".as_ptr(), 0);
+            assert!(!cls.is_null());
+            assert!(class_addProtocol(cls, dragging));
+            assert!(class_addProtocol(cls, text_input));
+            assert!(class_addProtocol(cls, layer_del));
+            assert!(!class_addProtocol(cls, dragging));
+            objc_registerClassPair(cls);
+
+            assert!(class_conformsToProtocol(cls, dragging));
+            assert!(class_conformsToProtocol(cls, text_input));
+            assert!(class_conformsToProtocol(cls, layer_del));
+            assert!(class_conformsToProtocol(cls, nsobject_proto));
+            assert!(!class_conformsToProtocol(cls, cametal_drawable));
+        }
+    }
+
+    #[test]
+    fn ivar_get_type_encoding_handles_pointer_and_null() {
+        let class = class_named(c"RosemaryIvarEncodingTest");
+        assert!(class.add_ivar(c"platform", size_of::<*mut c_void>(), 3, c"^v"));
+        crate::class::register_pair(class);
+        let cls = crate::class::ptr(class) as *const c_void;
+        unsafe {
+            assert!(ivar_getTypeEncoding(std::ptr::null()).is_null());
+            let ivar = class_getInstanceVariable(cls, c"platform".as_ptr());
+            assert!(!ivar.is_null());
+            assert_eq!(CStr::from_ptr(ivar_getTypeEncoding(ivar)), c"^v");
+        }
+    }
 }
 
 #[cfg(test)]

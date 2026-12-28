@@ -2076,7 +2076,7 @@ pub(crate) fn announce_resign(object: Id) {
     forget(&RESIGNED_MAIN, object);
 }
 
-fn resign_key(object: Id) {
+pub(crate) fn resign_key(object: Id) {
     if !object.is_null() && forget(&ANNOUNCED, object) {
         post_for(object, window::DID_RESIGN_KEY);
     }

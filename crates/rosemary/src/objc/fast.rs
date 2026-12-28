@@ -73,6 +73,7 @@ static NEVER_DISPATCHES: &[&str] = &[
     "class_isMetaClass",
     "ivar_getName",
     "ivar_getOffset",
+    "ivar_getTypeEncoding",
     "objc_allocateClassPair",
     "objc_autoreleasePoolPush",
     "objc_copyStruct",

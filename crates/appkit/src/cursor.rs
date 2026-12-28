@@ -800,6 +800,8 @@ static SHAPES: &[&str] = &[
     "contextualMenuCursor",
     "columnResizeCursor",
     "rowResizeCursor",
+    "_windowResizeNorthWestSouthEastCursor",
+    "_windowResizeNorthEastSouthWestCursor",
 ];
 
 fn cursor_for(shape: usize) -> Id {
@@ -923,6 +925,8 @@ fn system_cursor(name: &str) -> Option<std::ffi::c_int> {
         "resizeUpCursor" => N_RESIZE,
         "resizeDownCursor" => S_RESIZE,
         "resizeUpDownCursor" | "rowResizeCursor" => NS_RESIZE,
+        "_windowResizeNorthWestSouthEastCursor" => NWSE_RESIZE,
+        "_windowResizeNorthEastSouthWestCursor" => NESW_RESIZE,
         "operationNotAllowedCursor" => NOT_ALLOWED,
         _ => return None,
     })
@@ -1581,5 +1585,34 @@ mod tests {
         let beam = unsafe { named_cursor(class, objc::sel::get("IBeamCursor")) };
         assert_eq!(arrow, again);
         assert_ne!(arrow, beam);
+    }
+
+    #[test]
+    fn diagonal_window_resize_cursors_map_to_sdl_resize_shapes() {
+        crate::bootstrap();
+        let class = objc::class::ptr(objc::class::lookup(c"NSCursor").expect("NSCursor")) as Id;
+        let nwse = unsafe {
+            named_cursor(
+                class,
+                objc::sel::get("_windowResizeNorthWestSouthEastCursor"),
+            )
+        };
+        let nesw = unsafe {
+            named_cursor(
+                class,
+                objc::sel::get("_windowResizeNorthEastSouthWestCursor"),
+            )
+        };
+        assert!(!nwse.is_null());
+        assert!(!nesw.is_null());
+        assert_ne!(nwse, nesw);
+        assert_eq!(
+            system_cursor("_windowResizeNorthWestSouthEastCursor"),
+            Some(sdl3::video::system_cursor::NWSE_RESIZE)
+        );
+        assert_eq!(
+            system_cursor("_windowResizeNorthEastSouthWestCursor"),
+            Some(sdl3::video::system_cursor::NESW_RESIZE)
+        );
     }
 }

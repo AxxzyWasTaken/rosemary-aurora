@@ -200,6 +200,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // makes that answer usable from guest code, and it returns a `ptrdiff_t`.
     rt!("ivar_getName", P, P),
     rt!("ivar_getOffset", I64, P),
+    rt!("ivar_getTypeEncoding", P, P),
     // Both implementations are already the runtime's, so nothing crosses.
     rt!("method_exchangeImplementations", V, P, P),
     rt!("method_getImplementation", P, P),
@@ -399,6 +400,16 @@ pub(super) static RUNTIME: &[Runtime] = &[
         protocols: &[0],
         struct_return: None,
     },
+    Runtime {
+        name: "protocol_copyProtocolList",
+        types: &[P, P, P],
+        classes: &[],
+        class_return: false,
+        callbacks: &[],
+        blocks: &[],
+        protocols: &[0],
+        struct_return: None,
+    },
     //
     // `struct objc_method_description protocol_getMethodDescription(Protocol *,
     // SEL, BOOL isRequiredMethod, BOOL isInstanceMethod)` - two pointers, `{SEL
@@ -434,6 +445,16 @@ pub(super) static RUNTIME: &[Runtime] = &[
         callbacks: &[],
         blocks: &[],
         protocols: &[0],
+        struct_return: None,
+    },
+    Runtime {
+        name: "protocol_isEqual",
+        types: &[U8, P, P],
+        classes: &[],
+        class_return: false,
+        callbacks: &[],
+        blocks: &[],
+        protocols: &[0, 1],
         struct_return: None,
     },
     rt!("sel_getName", P, P),
@@ -2474,6 +2495,29 @@ mod tests {
             let method = host::class_getInstanceMethod(cls, sel);
             host::method_setImplementation(method, replacement as *const std::ffi::c_void);
             assert_ne!(before, host::class_getMethodImplementation(cls, sel));
+        }
+    }
+
+    #[test]
+    fn provider_publishes_ivar_and_protocol_runtime_symbols() {
+        let mut resolved = std::collections::HashMap::new();
+        machish::resolve::SymbolProvider::enumerate(&provider(), &mut |name, sym| {
+            resolved.insert(name.to_string(), sym);
+        });
+        for name in [
+            "ivar_getTypeEncoding",
+            "objc_getProtocol",
+            "protocol_copyProtocolList",
+            "protocol_isEqual",
+        ] {
+            let symbol = format!("_{name}");
+            let entry = resolved
+                .get(&symbol)
+                .unwrap_or_else(|| panic!("{symbol} missing from objc provider"));
+            let host = host_symbol(name)
+                .unwrap_or_else(|| panic!("{name} missing from objc host backend"));
+            assert_ne!(entry.addr, 0, "{symbol} resolved to null");
+            assert_eq!(entry.addr, host, "{symbol} address mismatch");
         }
     }
 }

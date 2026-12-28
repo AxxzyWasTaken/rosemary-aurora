@@ -185,9 +185,121 @@ impl Protocol {
 static PROTOCOLS: LazyLock<RwLock<HashMap<String, &'static Protocol>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// A protocol by name, or `None`.
-pub fn lookup(name: &CStr) -> Option<&'static Protocol> {
-    let name = name.to_str().ok()?;
+/// Standard macOS Foundation / AppKit / QuartzCore / Metal / Cocoa protocols
+/// pre-registered at runtime bootstrap so `objc_getProtocol` never returns
+/// NULL for standard Apple protocols.
+///
+/// Each entry is `(name, adopted_parents)` in topological order (parents before
+/// children).
+const STANDARD_PROTOCOLS: &[(&str, &[&str])] = &[
+    // Foundation / runtime roots
+    ("NSObject", &[]),
+    ("NSCopying", &[]),
+    ("NSMutableCopying", &[]),
+    ("NSCoding", &[]),
+    ("NSSecureCoding", &["NSCoding"]),
+    ("NSFastEnumeration", &[]),
+    ("NSLocking", &[]),
+    ("NSFileManagerDelegate", &["NSObject"]),
+    ("NSKeyedArchiverDelegate", &["NSObject"]),
+    ("NSKeyedUnarchiverDelegate", &["NSObject"]),
+    ("NSStreamDelegate", &["NSObject"]),
+    ("NSURLSessionDelegate", &["NSObject"]),
+    ("NSURLSessionTaskDelegate", &["NSURLSessionDelegate"]),
+    ("NSURLSessionDataDelegate", &["NSURLSessionTaskDelegate"]),
+    ("NSURLSessionDownloadDelegate", &["NSURLSessionTaskDelegate"]),
+    ("NSUserNotificationCenterDelegate", &["NSObject"]),
+    ("UNUserNotificationCenterDelegate", &["NSObject"]),
+    // QuartzCore / CoreAnimation
+    ("CAAction", &[]),
+    ("CAMediaTiming", &[]),
+    ("CALayerDelegate", &["NSObject"]),
+    // Metal
+    ("MTLDrawable", &["NSObject"]),
+    ("CAMetalDrawable", &["MTLDrawable"]),
+    ("MTLDevice", &["NSObject"]),
+    ("MTLCommandQueue", &["NSObject"]),
+    ("MTLCommandBuffer", &["NSObject"]),
+    ("MTLCommandEncoder", &["NSObject"]),
+    ("MTLRenderCommandEncoder", &["MTLCommandEncoder"]),
+    ("MTLComputeCommandEncoder", &["MTLCommandEncoder"]),
+    ("MTLBlitCommandEncoder", &["MTLCommandEncoder"]),
+    ("MTLResource", &["NSObject"]),
+    ("MTLTexture", &["MTLResource"]),
+    ("MTLBuffer", &["MTLResource"]),
+    ("MTLLibrary", &["NSObject"]),
+    ("MTLFunction", &["NSObject"]),
+    ("MTLRenderPipelineState", &["NSObject"]),
+    ("MTLComputePipelineState", &["NSObject"]),
+    ("MTLDepthStencilState", &["NSObject"]),
+    ("MTLSamplerState", &["NSObject"]),
+    ("MTLHeap", &["NSObject"]),
+    ("MTLFence", &["NSObject"]),
+    ("MTLEvent", &["NSObject"]),
+    ("MTLSharedEvent", &["MTLEvent"]),
+    // AppKit / Cocoa
+    ("NSApplicationDelegate", &["NSObject"]),
+    ("NSWindowDelegate", &["NSObject"]),
+    ("NSWindowRestoration", &["NSObject"]),
+    ("NSDraggingSource", &["NSObject"]),
+    ("NSDraggingDestination", &["NSObject"]),
+    ("NSDraggingInfo", &["NSObject"]),
+    ("NSPasteboardWriting", &["NSObject"]),
+    ("NSPasteboardReading", &["NSObject"]),
+    ("NSFilePromiseProviderDelegate", &["NSObject"]),
+    ("NSTextInput", &[]),
+    ("NSTextInputClient", &[]),
+    ("NSServicesMenuRequestor", &["NSObject"]),
+    ("NSUserInterfaceValidations", &[]),
+    ("NSValidatedUserInterfaceItem", &[]),
+    ("NSUserInterfaceItemIdentification", &[]),
+    ("NSUserInterfaceItemSearching", &["NSObject"]),
+    ("NSMenuDelegate", &["NSObject"]),
+    ("NSMenuItemValidation", &["NSObject"]),
+    ("NSOpenSavePanelDelegate", &["NSObject"]),
+    ("NSSplitViewDelegate", &["NSObject"]),
+    ("NSControlTextEditingDelegate", &["NSObject"]),
+    ("NSTableViewDataSource", &["NSObject"]),
+    ("NSTableViewDelegate", &["NSControlTextEditingDelegate"]),
+    ("NSOutlineViewDataSource", &["NSObject"]),
+    ("NSOutlineViewDelegate", &["NSControlTextEditingDelegate"]),
+    ("NSCollectionViewDataSource", &["NSObject"]),
+    ("NSCollectionViewDelegate", &["NSObject"]),
+    ("NSTextFieldDelegate", &["NSControlTextEditingDelegate"]),
+    ("NSTextDelegate", &["NSObject"]),
+    ("NSTextViewDelegate", &["NSTextDelegate"]),
+    ("NSAnimatablePropertyContainer", &[]),
+    ("NSAppearanceCustomization", &["NSObject"]),
+    ("NSChangeSpelling", &[]),
+    ("NSIgnoreMisspelledWords", &[]),
+    ("NSStandardKeyBindingResponding", &["NSObject"]),
+    ("NSTouchBarProvider", &["NSObject"]),
+    ("NSColorPickingDefault", &[]),
+    ("NSColorPickingCustom", &["NSColorPickingDefault"]),
+    // Accessibility
+    ("NSAccessibility", &["NSObject"]),
+    ("NSAccessibilityElement", &["NSObject"]),
+    ("NSAccessibilityGroup", &["NSAccessibilityElement"]),
+    ("NSAccessibilityStaticText", &["NSAccessibilityElement"]),
+    (
+        "NSAccessibilityNavigableStaticText",
+        &["NSAccessibilityStaticText"],
+    ),
+    ("NSAccessibilityButton", &["NSAccessibilityElement"]),
+    ("NSAccessibilityCheckBox", &["NSAccessibilityButton"]),
+    ("NSAccessibilityLayoutArea", &["NSAccessibilityGroup"]),
+    ("NSAccessibilityLayoutItem", &["NSAccessibilityGroup"]),
+    ("NSAccessibilityTable", &["NSAccessibilityGroup"]),
+    ("NSAccessibilityOutline", &["NSAccessibilityTable"]),
+    ("NSAccessibilityRow", &["NSAccessibilityGroup"]),
+    ("NSAccessibilityList", &["NSAccessibilityTable"]),
+    // QuickLook
+    ("QLPreviewItem", &["NSObject"]),
+    ("QLPreviewPanelDataSource", &[]),
+    ("QLPreviewPanelDelegate", &["NSWindowDelegate"]),
+];
+
+fn lookup_raw(name: &str) -> Option<&'static Protocol> {
     PROTOCOLS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -195,21 +307,7 @@ pub fn lookup(name: &CStr) -> Option<&'static Protocol> {
         .copied()
 }
 
-/// Every registered protocol, in no particular order.
-pub fn registered() -> Vec<&'static Protocol> {
-    PROTOCOLS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .copied()
-        .collect()
-}
-
-/// Allocate an unregistered protocol, or `None` if the name is taken.
-pub fn allocate(name: &CStr) -> Option<&'static Protocol> {
-    if lookup(name).is_some() {
-        return None;
-    }
+fn allocate_raw(name: &CStr) -> &'static Protocol {
     let isa = crate::class::lookup(c"Protocol").map_or(std::ptr::null(), |class| {
         crate::class::ptr(class).cast_const()
     });
@@ -224,7 +322,58 @@ pub fn allocate(name: &CStr) -> Option<&'static Protocol> {
     if !isa.is_null() {
         crate::arc::make_immortal(protocol as *const Protocol as crate::object::Id);
     }
-    Some(protocol)
+    protocol
+}
+
+/// Pre-register standard Apple protocols and attach `NSObject` protocol to the
+/// root classes. Called once from [`crate::bootstrap`] after `Protocol` exists.
+pub(crate) fn install_standard() {
+    for &(name, parents) in STANDARD_PROTOCOLS {
+        if lookup_raw(name).is_some() {
+            continue;
+        }
+        let c_name = CString::new(name).expect("standard protocol name has no NUL");
+        let proto = allocate_raw(&c_name);
+        for &parent in parents {
+            if let Some(parent_proto) = lookup_raw(parent) {
+                proto.add_protocol(parent_proto);
+            }
+        }
+        register(proto);
+    }
+    if let Some(nsobject_proto) = lookup_raw("NSObject") {
+        for root in [c"NSObject", c"NSProxy"] {
+            if let Some(cls) = crate::class::lookup(root) {
+                cls.add_protocol(nsobject_proto);
+            }
+        }
+    }
+}
+
+/// A protocol by name, or `None`.
+pub fn lookup(name: &CStr) -> Option<&'static Protocol> {
+    crate::bootstrap();
+    let name = name.to_str().ok()?;
+    lookup_raw(name)
+}
+
+/// Every registered protocol, in no particular order.
+pub fn registered() -> Vec<&'static Protocol> {
+    crate::bootstrap();
+    PROTOCOLS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .copied()
+        .collect()
+}
+
+/// Allocate an unregistered protocol, or `None` if the name is taken.
+pub fn allocate(name: &CStr) -> Option<&'static Protocol> {
+    if lookup(name).is_some() {
+        return None;
+    }
+    Some(allocate_raw(name))
 }
 
 /// Make `protocol` findable by name.

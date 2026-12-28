@@ -38,6 +38,7 @@ pub fn bootstrap() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         nsobject::install();
+        protocol::install_standard();
         block::install();
     });
 }
