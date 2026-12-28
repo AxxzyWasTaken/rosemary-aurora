@@ -19,7 +19,7 @@ pub use ir::{
 };
 pub use merge_calls::{
     MergeConfig, MergeReport, estimate_inlined_instructions, extract_kernel_module,
-    merge_call_sites, unique_reachable_instructions,
+    merge_call_sites, reroll_same_block_calls, unique_reachable_instructions,
 };
 pub use provenance::{
     AllocaClass, FuncContext, FuncProvenance, Provenance, ProvenanceConflict, ProvenanceResult,
@@ -2324,5 +2324,979 @@ kernel void test_aligned_mem(constant Transform48 *src [[buffer(0)]],
             dis.contains("NonWritable"),
             "expected constant PSB memcpy source to use NonWritable loads:\n{dis}"
         );
+    }
+
+    #[test]
+    fn large_switch_trampoline_dedup_and_binary_tree_dispatch() {
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void test_big_switch(device const int *ops [[buffer(0)]],
+                            device const float *in_buf [[buffer(1)]],
+                            device float *out_buf [[buffer(2)]],
+                            uint gid [[thread_position_in_grid]]) {
+    float x = in_buf[gid];
+    float acc = x;
+    for (int step = 0; step < 4; step++) {
+        int op = ops[gid * 4u + uint(step)];
+        switch (op) {
+            case 0: return;
+            case 1: acc = acc * 1.1f + 0.1f; break;
+            case 2: acc = acc * 1.2f + 0.2f; break;
+            case 3: acc = acc * 1.3f + 0.3f; break;
+            case 4: acc = acc * 1.4f + 0.4f; break;
+            case 5: acc = acc * 1.5f + 0.5f; break;
+            case 6: acc = acc * 1.6f + 0.6f; break;
+            case 7: acc = acc * 1.7f + 0.7f; break;
+            case 8: acc = acc * 1.8f + 0.8f; break;
+            case 9: acc = acc * 1.9f + 0.9f; break;
+            case 10: acc = acc * 2.1f + 1.1f; break;
+            case 11: acc = acc * 2.2f + 1.2f; break;
+            case 12: acc = acc * 2.3f + 1.3f; break;
+            // 12 identical no-op cases sharing the same merge target
+            case 13: case 14: case 15: case 16:
+            case 17: case 18: case 19: case 20:
+            case 21: case 22: case 23: case 24:
+                break;
+            default:
+                return;
+        }
+    }
+    out_buf[gid] = acc;
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src, &[]).expect("clang compile big switch");
+        let mut module = decode_bitcode(&bc).expect("decode big switch");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink big switch");
+        let art =
+            translate_llvm_psb_kernel(&module, "test_big_switch").expect("translate big switch");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val big switch");
+        let dis = disassemble_spirv(&art.words).expect("disassemble big switch");
+
+        // Every remaining OpSwitch must have <= 8 explicit cases (12-case switch
+        // lowered into binary range-search tree with <= 6-case leaves, and the 12
+        // identical no-op cases collapsed into the default).
+        let mut max_switch_cases = 0usize;
+        for line in dis.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("OpSwitch ") {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                // Format: OpSwitch <sel> <default> <lit0> <lbl0> <lit1> <lbl1> ...
+                let ncases = toks.len().saturating_sub(2) / 2;
+                max_switch_cases = max_switch_cases.max(ncases);
+            }
+        }
+        assert!(
+            max_switch_cases <= 8,
+            "expected large OpSwitch to be deduped and lowered to <= 8-case leaves, got max_switch_cases={max_switch_cases}:\n{dis}"
+        );
+    }
+
+    #[test]
+    fn same_block_repeated_call_rerolling_positive_and_negative() {
+        // Positive: 3 independent calls to a `noinline` >= 80-inst leaf helper in
+        // one basic block (modeling R/G/B `fresnel_iridescence_channel` triples)
+        // must reroll into 1 call inside a 3-iteration `DontUnroll` loop.
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct ThinFilm {
+    float ior;
+    float thickness;
+};
+
+__attribute__((noinline))
+static float heavy_channel(constant float *lut, thread const ThinFilm *tf, int ch, float eta, float cos_i) {
+    float x = cos_i * tf->ior + float(ch) * 0.125f + eta;
+    float y = tf->thickness * 0.01f + lut[ch & 3];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 6; i++) {
+        float s = metal::sin(x + float(i) * 0.3f);
+        float c = metal::cos(y + float(i) * 0.5f);
+        float t = metal::sqrt(metal::fabs(s * s + c * c + x * 0.25f) + 1e-4f);
+        x = x * 0.75f + t + s * 0.5f;
+        y = y * 0.85f + c * t + 0.1f;
+        float q = x * y + s - c;
+        x = x + metal::fabs(q) * 0.05f;
+        y = y + metal::sqrt(metal::fabs(q) + 1.0f) * 0.02f;
+    }
+    return x + y + lut[(ch + 1) & 3];
+}
+
+__attribute__((noinline))
+static float heavy_read_ptr(device float *buf, int ch, float scale) {
+    float x = buf[0] * scale + float(ch);
+    float y = buf[1] + 1.0f;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 6; i++) {
+        float s = metal::sin(x + float(i));
+        float c = metal::cos(y + float(i));
+        float t = metal::sqrt(metal::fabs(s * c) + 1.0f);
+        x = x * 0.8f + t;
+        y = y * 0.9f + s + c;
+    }
+    return x + y;
+}
+
+kernel void test_reroll_pos(constant float *lut [[buffer(0)]],
+                            device const float *in_eta [[buffer(1)]],
+                            device float4 *out [[buffer(2)]],
+                            uint gid [[thread_position_in_grid]]) {
+    ThinFilm tf;
+    tf.ior = 1.5f;
+    tf.thickness = 400.0f;
+    float cos_i = in_eta[gid];
+    float r = heavy_channel(lut, &tf, 0, in_eta[gid + 1u], cos_i);
+    float g = heavy_channel(lut, &tf, 1, in_eta[gid + 2u], cos_i);
+    float b = heavy_channel(lut, &tf, 2, in_eta[gid + 3u], cos_i);
+    out[gid] = float4(r, g, b, 1.0f);
+}
+
+// Negative 1: Call 2 depends on Call 1's result -> MUST NOT reroll.
+kernel void test_reroll_neg_dep(constant float *lut [[buffer(0)]],
+                                device const float *in_eta [[buffer(1)]],
+                                device float *out [[buffer(2)]],
+                                uint gid [[thread_position_in_grid]]) {
+    ThinFilm tf;
+    tf.ior = 1.5f;
+    tf.thickness = 400.0f;
+    float cos_i = in_eta[gid];
+    float r = heavy_channel(lut, &tf, 0, cos_i, cos_i);
+    float g = heavy_channel(lut, &tf, 1, r, cos_i);
+    float b = heavy_channel(lut, &tf, 2, g, cos_i);
+    out[gid] = r + g + b;
+}
+
+// Negative 2: Intervening store to device memory read by callee -> MUST NOT reroll.
+kernel void test_reroll_neg_store(device float *buf [[buffer(0)]],
+                                  device float *out [[buffer(1)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    float r = heavy_read_ptr(buf, 0, 1.0f);
+    buf[0] = r;
+    float g = heavy_read_ptr(buf, 1, 2.0f);
+    buf[1] = g;
+    float b = heavy_read_ptr(buf, 2, 3.0f);
+    out[gid] = r + g + b;
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src, &[]).expect("clang compile reroll");
+        let mut module = decode_bitcode(&bc).expect("decode reroll");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink reroll");
+
+        // Positive check: rerolled_groups >= 1 and direct calls to `heavy_channel` drop 3 -> 1.
+        let pos_id = module
+            .find_function("test_reroll_pos")
+            .expect("test_reroll_pos");
+        let (mut sub_pos, sub_pos_k) = extract_kernel_module(&module, pos_id);
+        let heavy_id = sub_pos
+            .functions
+            .iter()
+            .find(|f| f.name.contains("heavy_channel"))
+            .expect("heavy_channel should exist")
+            .id;
+        assert!(
+            sub_pos.func(heavy_id).is_noinline,
+            "expected noinline attribute to be decoded on heavy_channel"
+        );
+        let calls_before: usize = sub_pos
+            .func(sub_pos_k)
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .filter(|i| {
+                matches!(
+                    i.kind,
+                    InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        ..
+                    } if cid == heavy_id
+                )
+            })
+            .count();
+        assert_eq!(calls_before, 3, "expected 3 direct calls before rerolling");
+        let rerolled =
+            reroll_same_block_calls(&mut sub_pos, sub_pos_k).expect("reroll_same_block_calls pos");
+        assert!(
+            rerolled >= 1,
+            "expected >= 1 rerolled call group in test_reroll_pos, got {rerolled}"
+        );
+        let calls_after: usize = sub_pos
+            .func(sub_pos_k)
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .filter(|i| {
+                matches!(
+                    i.kind,
+                    InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        ..
+                    } if cid == heavy_id
+                )
+            })
+            .count();
+        assert_eq!(
+            calls_after, 1,
+            "expected 3 same-block calls to reroll into 1 loop call, got {calls_after}"
+        );
+
+        let art_pos =
+            translate_llvm_psb_kernel(&module, "test_reroll_pos").expect("translate reroll pos");
+        validate_spirv_vulkan13(&art_pos.name, &art_pos.words).expect("spirv-val reroll pos");
+        let dis_pos = disassemble_spirv(&art_pos.words).expect("disassemble reroll pos");
+        assert!(
+            dis_pos.contains("DontUnroll"),
+            "expected rerolled call loop to carry LoopControl DontUnroll:\n{dis_pos}"
+        );
+
+        // Negative checks: neither dependent calls nor store-separated calls may reroll.
+        for neg_name in ["test_reroll_neg_dep", "test_reroll_neg_store"] {
+            let nid = module.find_function(neg_name).expect(neg_name);
+            let (mut sub_neg, sub_neg_k) = extract_kernel_module(&module, nid);
+            let nr = reroll_same_block_calls(&mut sub_neg, sub_neg_k).expect("reroll neg");
+            assert_eq!(
+                nr, 0,
+                "negative case {neg_name} must NOT reroll calls, got {nr}"
+            );
+            let art_neg =
+                translate_llvm_psb_kernel(&module, neg_name).expect("translate reroll neg");
+            validate_spirv_vulkan13(&art_neg.name, &art_neg.words).expect("spirv-val reroll neg");
+        }
+    }
+
+    /// Build a minimal synthetic module with a `noinline` >= 80-instruction callee
+    /// `foo(ptr %byval, i32 %ch) -> float` and a caller kernel exercising
+    /// `byval` setup stores, external declarations, and volatile memory intrinsics.
+    fn build_synthetic_reroll_module(
+        with_partial_gep_store: bool,
+        extra_callee_decl: Option<(&str, bool, Option<bool>)>,
+        extra_intervening_decl: Option<&str>,
+    ) -> (PsbModule, FuncId) {
+        let mut m = PsbModule {
+            triple: "air64-apple-macosx14.0.0".to_string(),
+            datalayout: String::new(),
+            types: Vec::new(),
+            globals: Vec::new(),
+            functions: Vec::new(),
+            function_constants: Vec::new(),
+        };
+        let void_ty = m.get_or_intern_type(LlvmType::Void);
+        let i1_ty = m.get_or_intern_type(LlvmType::Integer(1));
+        let i8_ty = m.get_or_intern_type(LlvmType::Integer(8));
+        let i32_ty = m.get_or_intern_type(LlvmType::Integer(32));
+        let i64_ty = m.get_or_intern_type(LlvmType::Integer(64));
+        let f32_ty = m.get_or_intern_type(LlvmType::Float);
+        let ptr_ty = m.get_or_intern_type(LlvmType::Pointer { addrspace: 0 });
+        let struct_ty = m.get_or_intern_type(LlvmType::Struct {
+            name: Some("S".to_string()),
+            fields: vec![f32_ty, f32_ty],
+            packed: false,
+        });
+        let foo_fn_ty = m.get_or_intern_type(LlvmType::Function {
+            ret: f32_ty,
+            params: vec![ptr_ty, i32_ty],
+            vararg: false,
+        });
+        let kernel_fn_ty = m.get_or_intern_type(LlvmType::Function {
+            ret: void_ty,
+            params: vec![ptr_ty, struct_ty, struct_ty],
+            vararg: false,
+        });
+
+        let add_decl = |m: &mut PsbModule, name: &str, ret: TypeId, params: Vec<TypeId>| -> FuncId {
+            let fn_ty = m.get_or_intern_type(LlvmType::Function {
+                ret,
+                params: params.clone(),
+                vararg: false,
+            });
+            let id = FuncId(m.functions.len() as u32);
+            let mut pvec = Vec::with_capacity(params.len());
+            let mut vals = Vec::with_capacity(params.len());
+            for (pi, pty) in params.into_iter().enumerate() {
+                let vid = ValueId(pi as u32);
+                vals.push(pty);
+                pvec.push(Param {
+                    value: vid,
+                    ty: pty,
+                    attrs: ir::ParamAttrs::default(),
+                });
+            }
+            m.functions.push(PsbFunction {
+                id,
+                name: name.to_string(),
+                fn_ty,
+                ret_ty: ret,
+                params: pvec,
+                is_declaration: true,
+                is_kernel: false,
+                is_noinline: false,
+                values: vals,
+                blocks: Vec::new(),
+            });
+            id
+        };
+
+        // Optional external declaration called inside `foo`.
+        let callee_ext = extra_callee_decl.map(|(decl_name, is_mem_intrinsic, vol_flag)| {
+            if is_mem_intrinsic {
+                let cid = if decl_name.starts_with("llvm.memset.") {
+                    add_decl(&mut m, decl_name, void_ty, vec![ptr_ty, i8_ty, i64_ty, i1_ty])
+                } else {
+                    add_decl(&mut m, decl_name, void_ty, vec![ptr_ty, ptr_ty, i64_ty, i1_ty])
+                };
+                (cid, true, vol_flag)
+            } else {
+                let is_void = decl_name.ends_with("Ev");
+                let (ret, params) = if is_void {
+                    (void_ty, vec![])
+                } else {
+                    (f32_ty, vec![f32_ty])
+                };
+                let cid = add_decl(&mut m, decl_name, ret, params);
+                (cid, false, None)
+            }
+        });
+
+        // Optional external declaration called between call_0 and call_1 in the caller.
+        let between_ext = extra_intervening_decl.map(|decl_name| {
+            let is_void = decl_name.ends_with("Ev");
+            let (ret, params) = if is_void {
+                (void_ty, vec![])
+            } else {
+                (f32_ty, vec![f32_ty])
+            };
+            let cid = add_decl(&mut m, decl_name, ret, params);
+            (cid, is_void)
+        });
+
+        // Build `foo(ptr %byval, i32 %ch) -> float` with >= 80 instructions (`is_noinline = true`).
+        let foo_id = FuncId(m.functions.len() as u32);
+        let mut foo = PsbFunction {
+            id: foo_id,
+            name: "foo".to_string(),
+            fn_ty: foo_fn_ty,
+            ret_ty: f32_ty,
+            params: vec![
+                Param {
+                    value: ValueId(0),
+                    ty: ptr_ty,
+                    attrs: ir::ParamAttrs::default(),
+                },
+                Param {
+                    value: ValueId(1),
+                    ty: i32_ty,
+                    attrs: ir::ParamAttrs::default(),
+                },
+            ],
+            is_declaration: false,
+            is_kernel: false,
+            is_noinline: true,
+            values: vec![ptr_ty, i32_ty],
+            blocks: Vec::new(),
+        };
+        let mut foo_insts = Vec::new();
+        let f0_ptr = foo.alloc_value(ptr_ty);
+        foo_insts.push(Inst {
+            result: Some(f0_ptr),
+            kind: InstKind::Gep {
+                inbounds: true,
+                elem_ty: struct_ty,
+                ptr: Operand::Value(ValueId(0)),
+                indices: vec![
+                    Operand::Const(Constant::Int {
+                        ty: i32_ty,
+                        value: 0,
+                    }),
+                    Operand::Const(Constant::Int {
+                        ty: i32_ty,
+                        value: 0,
+                    }),
+                ],
+            },
+        });
+        let f1_ptr = foo.alloc_value(ptr_ty);
+        foo_insts.push(Inst {
+            result: Some(f1_ptr),
+            kind: InstKind::Gep {
+                inbounds: true,
+                elem_ty: struct_ty,
+                ptr: Operand::Value(ValueId(0)),
+                indices: vec![
+                    Operand::Const(Constant::Int {
+                        ty: i32_ty,
+                        value: 0,
+                    }),
+                    Operand::Const(Constant::Int {
+                        ty: i32_ty,
+                        value: 1,
+                    }),
+                ],
+            },
+        });
+        let v0 = foo.alloc_value(f32_ty);
+        foo_insts.push(Inst {
+            result: Some(v0),
+            kind: InstKind::Load {
+                ty: f32_ty,
+                ptr: Operand::Value(f0_ptr),
+                align: 4,
+                volatile: false,
+                atomic_ordering: None,
+            },
+        });
+        let v1 = foo.alloc_value(f32_ty);
+        foo_insts.push(Inst {
+            result: Some(v1),
+            kind: InstKind::Load {
+                ty: f32_ty,
+                ptr: Operand::Value(f1_ptr),
+                align: 4,
+                volatile: false,
+                atomic_ordering: None,
+            },
+        });
+        let mut acc = foo.alloc_value(f32_ty);
+        foo_insts.push(Inst {
+            result: Some(acc),
+            kind: InstKind::BinOp {
+                op: BinOp::FAdd,
+                ty: f32_ty,
+                lhs: Operand::Value(v0),
+                rhs: Operand::Value(v1),
+                flags: 0,
+            },
+        });
+        if let Some((cid, is_mem, vol_flag)) = callee_ext {
+            let ext_fn_ty = m.func(cid).fn_ty;
+            let ext_ret_ty = m.func(cid).ret_ty;
+            let ext_name = m.func(cid).name.clone();
+            if is_mem {
+                let tmp = foo.alloc_value(ptr_ty);
+                foo_insts.push(Inst {
+                    result: Some(tmp),
+                    kind: InstKind::Alloca {
+                        elem_ty: struct_ty,
+                        count: Operand::Const(Constant::Int {
+                    ty: i32_ty,
+                    value: 1,
+                }),
+                        align: 4,
+                        addrspace: 0,
+                    },
+                });
+                let vol_op = match vol_flag {
+                    Some(b) => Operand::Const(Constant::Int {
+                        ty: i1_ty,
+                        value: u128::from(b),
+                    }),
+                    None => {
+                        let cmp = foo.alloc_value(i1_ty);
+                        foo_insts.push(Inst {
+                            result: Some(cmp),
+                            kind: InstKind::ICmp {
+                                pred: ICmpPred::Ne,
+                                ty: i1_ty,
+                                lhs: Operand::Value(ValueId(1)),
+                                rhs: Operand::Const(Constant::Int {
+                                    ty: i32_ty,
+                                    value: 0,
+                                }),
+                            },
+                        });
+                        Operand::Value(cmp)
+                    }
+                };
+                let args = if ext_name.starts_with("llvm.memset.") {
+                    vec![
+                        Operand::Value(tmp),
+                        Operand::Const(Constant::Int {
+                            ty: i8_ty,
+                            value: 0,
+                        }),
+                        Operand::Const(Constant::Int {
+                            ty: i64_ty,
+                            value: 8,
+                        }),
+                        vol_op,
+                    ]
+                } else {
+                    vec![
+                        Operand::Value(tmp),
+                        Operand::Value(ValueId(0)),
+                        Operand::Const(Constant::Int {
+                            ty: i64_ty,
+                            value: 8,
+                        }),
+                        vol_op,
+                    ]
+                };
+                foo_insts.push(Inst {
+                    result: None,
+                    kind: InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        fn_ty: ext_fn_ty,
+                        ret_ty: ext_ret_ty,
+                        args,
+                        arg_aligns: [4, 4],
+                        is_tail: false,
+                    },
+                });
+            } else if ext_ret_ty == void_ty {
+                foo_insts.push(Inst {
+                    result: None,
+                    kind: InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        fn_ty: ext_fn_ty,
+                        ret_ty: void_ty,
+                        args: vec![],
+                        arg_aligns: [0, 0],
+                        is_tail: false,
+                    },
+                });
+            } else {
+                let ext_res = foo.alloc_value(f32_ty);
+                foo_insts.push(Inst {
+                    result: Some(ext_res),
+                    kind: InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        fn_ty: ext_fn_ty,
+                        ret_ty: f32_ty,
+                        args: vec![Operand::Value(acc)],
+                        arg_aligns: [0, 0],
+                        is_tail: false,
+                    },
+                });
+                acc = ext_res;
+            }
+        }
+        for _ in 0..85 {
+            let next = foo.alloc_value(f32_ty);
+            foo_insts.push(Inst {
+                result: Some(next),
+                kind: InstKind::BinOp {
+                    op: BinOp::FMul,
+                    ty: f32_ty,
+                    lhs: Operand::Value(acc),
+                    rhs: Operand::Const(Constant::Float {
+                        ty: f32_ty,
+                        bits: 1.01f32.to_bits() as u64,
+                    }),
+                    flags: 0,
+                },
+            });
+            acc = next;
+        }
+        foo.blocks.push(BasicBlock {
+            id: BlockId(0),
+            insts: foo_insts,
+            term: Terminator::Ret(Some(Operand::Value(acc))),
+        });
+        m.functions.push(foo);
+
+        // Build kernel `caller(ptr %out, %S %s0, %S %s1)`.
+        let kernel_id = FuncId(m.functions.len() as u32);
+        let mut caller = PsbFunction {
+            id: kernel_id,
+            name: "caller".to_string(),
+            fn_ty: kernel_fn_ty,
+            ret_ty: void_ty,
+            params: vec![
+                Param {
+                    value: ValueId(0),
+                    ty: ptr_ty,
+                    attrs: ir::ParamAttrs::default(),
+                },
+                Param {
+                    value: ValueId(1),
+                    ty: struct_ty,
+                    attrs: ir::ParamAttrs::default(),
+                },
+                Param {
+                    value: ValueId(2),
+                    ty: struct_ty,
+                    attrs: ir::ParamAttrs::default(),
+                },
+            ],
+            is_declaration: false,
+            is_kernel: true,
+            is_noinline: false,
+            values: vec![ptr_ty, struct_ty, struct_ty],
+            blocks: Vec::new(),
+        };
+        let mut cinsts = Vec::new();
+        let byval = caller.alloc_value(ptr_ty);
+        cinsts.push(Inst {
+            result: Some(byval),
+            kind: InstKind::Alloca {
+                elem_ty: struct_ty,
+                count: Operand::Const(Constant::Int {
+                    ty: i32_ty,
+                    value: 1,
+                }),
+                align: 4,
+                addrspace: 0,
+            },
+        });
+        cinsts.push(Inst {
+            result: None,
+            kind: InstKind::Store {
+                ty: struct_ty,
+                ptr: Operand::Value(byval),
+                val: Operand::Value(ValueId(1)),
+                align: 4,
+                volatile: false,
+                atomic_ordering: None,
+            },
+        });
+        if with_partial_gep_store {
+            let f1 = caller.alloc_value(ptr_ty);
+            cinsts.push(Inst {
+                result: Some(f1),
+                kind: InstKind::Gep {
+                    inbounds: true,
+                    elem_ty: struct_ty,
+                    ptr: Operand::Value(byval),
+                    indices: vec![
+                        Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: 0,
+                        }),
+                        Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: 1,
+                        }),
+                    ],
+                },
+            });
+            cinsts.push(Inst {
+                result: None,
+                kind: InstKind::Store {
+                    ty: f32_ty,
+                    ptr: Operand::Value(f1),
+                    val: Operand::Const(Constant::Float {
+                        ty: f32_ty,
+                        bits: 99.0f32.to_bits() as u64,
+                    }),
+                    align: 4,
+                    volatile: false,
+                    atomic_ordering: None,
+                },
+            });
+        }
+        let r0 = caller.alloc_value(f32_ty);
+        cinsts.push(Inst {
+            result: Some(r0),
+            kind: InstKind::Call {
+                callee: Callee::Direct(foo_id),
+                fn_ty: foo_fn_ty,
+                ret_ty: f32_ty,
+                args: vec![
+                    Operand::Value(byval),
+                    Operand::Const(Constant::Int {
+                        ty: i32_ty,
+                        value: 0,
+                    }),
+                ],
+                arg_aligns: [4, 0],
+                is_tail: false,
+            },
+        });
+        if let Some((cid, is_void)) = between_ext {
+            let ext_fn_ty = m.func(cid).fn_ty;
+            let ext_ret_ty = m.func(cid).ret_ty;
+            if is_void {
+                cinsts.push(Inst {
+                    result: None,
+                    kind: InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        fn_ty: ext_fn_ty,
+                        ret_ty: void_ty,
+                        args: vec![],
+                        arg_aligns: [0, 0],
+                        is_tail: false,
+                    },
+                });
+            } else {
+                let tmp = caller.alloc_value(f32_ty);
+                cinsts.push(Inst {
+                    result: Some(tmp),
+                    kind: InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        fn_ty: ext_fn_ty,
+                        ret_ty: ext_ret_ty,
+                        args: vec![Operand::Const(Constant::Float {
+                            ty: f32_ty,
+                            bits: 2.0f32.to_bits() as u64,
+                        })],
+                        arg_aligns: [0, 0],
+                        is_tail: false,
+                    },
+                });
+            }
+        }
+        cinsts.push(Inst {
+            result: None,
+            kind: InstKind::Store {
+                ty: struct_ty,
+                ptr: Operand::Value(byval),
+                val: Operand::Value(ValueId(2)),
+                align: 4,
+                volatile: false,
+                atomic_ordering: None,
+            },
+        });
+        let r1 = caller.alloc_value(f32_ty);
+        cinsts.push(Inst {
+            result: Some(r1),
+            kind: InstKind::Call {
+                callee: Callee::Direct(foo_id),
+                fn_ty: foo_fn_ty,
+                ret_ty: f32_ty,
+                args: vec![
+                    Operand::Value(byval),
+                    Operand::Const(Constant::Int {
+                        ty: i32_ty,
+                        value: 1,
+                    }),
+                ],
+                arg_aligns: [4, 0],
+                is_tail: false,
+            },
+        });
+        let sum = caller.alloc_value(f32_ty);
+        cinsts.push(Inst {
+            result: Some(sum),
+            kind: InstKind::BinOp {
+                op: BinOp::FAdd,
+                ty: f32_ty,
+                lhs: Operand::Value(r0),
+                rhs: Operand::Value(r1),
+                flags: 0,
+            },
+        });
+        cinsts.push(Inst {
+            result: None,
+            kind: InstKind::Store {
+                ty: f32_ty,
+                ptr: Operand::Value(ValueId(0)),
+                val: Operand::Value(sum),
+                align: 4,
+                volatile: false,
+                atomic_ordering: None,
+            },
+        });
+        caller.blocks.push(BasicBlock {
+            id: BlockId(0),
+            insts: cinsts,
+            term: Terminator::Ret(None),
+        });
+        m.functions.push(caller);
+        (m, kernel_id)
+    }
+
+    #[test]
+    fn reroll_rejects_partial_gep_byval_store_before_call0() {
+        // Baseline without the intervening partial GEP store must reroll.
+        let (mut m_ok, k_ok) = build_synthetic_reroll_module(false, None, None);
+        assert_eq!(
+            reroll_same_block_calls(&mut m_ok, k_ok).expect("reroll clean byval"),
+            1,
+            "clean full-struct byval setup stores should reroll"
+        );
+
+        // With `store %S %s0, ptr %byval; %f1 = gep %byval, 0, 1; store float 99.0, ptr %f1;
+        // call @foo(%byval, 0); store %S %s1, ptr %byval; call @foo(%byval, 1)`, moving the
+        // pre-store into the loop would clobber the partial store -> MUST NOT reroll.
+        let (mut m_bad, k_bad) = build_synthetic_reroll_module(true, None, None);
+        assert_eq!(
+            reroll_same_block_calls(&mut m_bad, k_bad).expect("reroll partial gep byval"),
+            0,
+            "intervening partial GEP store to byval root must block rerolling"
+        );
+    }
+
+    #[test]
+    fn reroll_rejects_unknown_metal_stdlib_decl_allowlist() {
+        // Known pure math decl (`metal::fast::sqrt`) inside callee or between calls is allowed.
+        let (mut m_pure_in, k_pure_in) =
+            build_synthetic_reroll_module(false, Some(("_ZN5metal4fast4sqrtEf", false, None)), None);
+        assert_eq!(
+            reroll_same_block_calls(&mut m_pure_in, k_pure_in).expect("reroll pure callee"),
+            1,
+            "allowlisted metal::fast::sqrt inside callee should reroll"
+        );
+        let (mut m_pure_mid, k_pure_mid) =
+            build_synthetic_reroll_module(false, None, Some("_ZN5metal4fast4sqrtEf"));
+        assert_eq!(
+            reroll_same_block_calls(&mut m_pure_mid, k_pure_mid).expect("reroll pure between"),
+            1,
+            "allowlisted metal::fast::sqrt between calls should reroll"
+        );
+
+        // Unknown / side-effectful / quad-dependent `_ZN5metal*` and `llvm.experimental.*`
+        // decls must be rejected both inside the callee and between calls.
+        for bad_decl in [
+            "_ZN5metal16discard_fragmentEv",
+            "_ZN5metal4dfdxEf",
+            "llvm.experimental.guard",
+            "llvm.experimental.convergence.entry",
+        ] {
+            let (mut m_in, k_in) =
+                build_synthetic_reroll_module(false, Some((bad_decl, false, None)), None);
+            assert_eq!(
+                reroll_same_block_calls(&mut m_in, k_in).expect("reroll bad callee"),
+                0,
+                "unknown/impure {bad_decl} inside callee must NOT reroll"
+            );
+            let (mut m_mid, k_mid) = build_synthetic_reroll_module(false, None, Some(bad_decl));
+            assert_eq!(
+                reroll_same_block_calls(&mut m_mid, k_mid).expect("reroll bad between"),
+                0,
+                "unknown/impure {bad_decl} between calls must NOT reroll"
+            );
+        }
+    }
+
+    #[test]
+    fn reroll_rejects_volatile_mem_intrinsics_in_callee() {
+        // Non-volatile (`i1 0`) memcpy and memset inside callee are allowed.
+        for name in ["llvm.memcpy.p0.p0.i64", "llvm.memset.p0.i64"] {
+            let (mut m_ok, k_ok) =
+                build_synthetic_reroll_module(false, Some((name, true, Some(false))), None);
+            assert_eq!(
+                reroll_same_block_calls(&mut m_ok, k_ok).expect("reroll non-volatile mem"),
+                1,
+                "non-volatile {name} inside callee should reroll"
+            );
+
+            // Volatile (`i1 1`) must be rejected.
+            let (mut m_vol, k_vol) =
+                build_synthetic_reroll_module(false, Some((name, true, Some(true))), None);
+            assert_eq!(
+                reroll_same_block_calls(&mut m_vol, k_vol).expect("reroll volatile mem"),
+                0,
+                "volatile {name} inside callee must NOT reroll"
+            );
+
+            // Non-constant volatile flag must also be rejected.
+            let (mut m_dyn, k_dyn) =
+                build_synthetic_reroll_module(false, Some((name, true, None)), None);
+            assert_eq!(
+                reroll_same_block_calls(&mut m_dyn, k_dyn).expect("reroll dyn-volatile mem"),
+                0,
+                "non-constant volatile flag on {name} must NOT reroll"
+            );
+        }
+    }
+
+    #[test]
+    fn reroll_two_consecutive_groups_in_same_block_refreshes_alloca_info() {
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct ThinFilm {
+    float ior;
+    float thickness;
+};
+
+__attribute__((noinline))
+static float heavy_ch_a(constant float *lut, thread const ThinFilm *tf, int ch, float eta, float cos_i) {
+    float x = cos_i * tf->ior + float(ch) * 0.125f + eta;
+    float y = tf->thickness * 0.01f + lut[ch & 3];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 6; i++) {
+        float s = metal::sin(x + float(i) * 0.3f);
+        float c = metal::cos(y + float(i) * 0.5f);
+        float t = metal::sqrt(metal::fabs(s * s + c * c + x * 0.25f) + 1e-4f);
+        x = x * 0.75f + t + s * 0.5f;
+        y = y * 0.85f + c * t + 0.1f;
+        float q = x * y + s - c;
+        x = x + metal::fabs(q) * 0.05f;
+        y = y + metal::sqrt(metal::fabs(q) + 1.0f) * 0.02f;
+    }
+    return x + y + lut[(ch + 1) & 3];
+}
+
+__attribute__((noinline))
+static float heavy_ch_b(constant float *lut, thread const ThinFilm *tf, int ch, float eta, float cos_i) {
+    float x = cos_i * tf->thickness * 0.005f + float(ch) * 0.25f + eta;
+    float y = tf->ior * 0.5f + lut[(ch + 2) & 3];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 6; i++) {
+        float s = metal::cos(x + float(i) * 0.2f);
+        float c = metal::sin(y + float(i) * 0.4f);
+        float t = metal::sqrt(metal::fabs(s * s + c * c + y * 0.25f) + 1e-4f);
+        x = x * 0.80f + t + c * 0.5f;
+        y = y * 0.70f + s * t + 0.2f;
+        float q = x * y - s + c;
+        x = x + metal::fabs(q) * 0.04f;
+        y = y + metal::sqrt(metal::fabs(q) + 1.0f) * 0.03f;
+    }
+    return x - y + lut[(ch + 3) & 3];
+}
+
+kernel void test_reroll_two_groups(constant float *lut [[buffer(0)]],
+                                   device const float *in_eta [[buffer(1)]],
+                                   device float4 *out [[buffer(2)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    ThinFilm tf1;
+    tf1.ior = 1.5f;
+    tf1.thickness = 400.0f;
+    float cos_i = in_eta[gid];
+    float r1 = heavy_ch_a(lut, &tf1, 0, in_eta[gid + 1u], cos_i);
+    float g1 = heavy_ch_a(lut, &tf1, 1, in_eta[gid + 2u], cos_i);
+    float b1 = heavy_ch_a(lut, &tf1, 2, in_eta[gid + 3u], cos_i);
+
+    ThinFilm tf2;
+    tf2.ior = 1.33f;
+    tf2.thickness = 250.0f;
+    float r2 = heavy_ch_b(lut, &tf2, 0, r1, cos_i);
+    float g2 = heavy_ch_b(lut, &tf2, 1, g1, cos_i);
+    float b2 = heavy_ch_b(lut, &tf2, 2, b1, cos_i);
+
+    out[gid] = float4(r1 + r2, g1 + g2, b1 + b2, 1.0f);
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src, &[]).expect("clang compile two groups");
+        let mut module = decode_bitcode(&bc).expect("decode two groups");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink two groups");
+
+        let kid = module
+            .find_function("test_reroll_two_groups")
+            .expect("test_reroll_two_groups");
+        let (mut sub, sub_k) = extract_kernel_module(&module, kid);
+        let rerolled =
+            reroll_same_block_calls(&mut sub, sub_k).expect("reroll_same_block_calls two groups");
+        assert!(
+            rerolled >= 2,
+            "expected >= 2 rerolled call groups across consecutive same-block groups, got {rerolled}"
+        );
+        let remaining_heavy_calls: usize = sub
+            .func(sub_k)
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .filter(|i| match &i.kind {
+                InstKind::Call {
+                    callee: Callee::Direct(cid),
+                    ..
+                } => {
+                    let n = &sub.func(*cid).name;
+                    n.contains("heavy_ch_a") || n.contains("heavy_ch_b")
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            remaining_heavy_calls, 2,
+            "expected 6 calls (3+3) to reroll into 2 loop calls (1+1), got {remaining_heavy_calls}"
+        );
+
+        let art = translate_llvm_psb_kernel(&module, "test_reroll_two_groups")
+            .expect("translate two groups");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val two groups");
     }
 }

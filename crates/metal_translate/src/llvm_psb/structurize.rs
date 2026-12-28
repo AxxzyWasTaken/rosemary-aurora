@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ir::{
-    BasicBlock, BlockId, Constant, ICmpPred, Inst, InstKind, LlvmType, Operand, PsbFunction,
-    PsbModule, Terminator, TypeId, ValueId, compute_idom, compute_reachable, verify_function,
+    BasicBlock, BinOp, BlockId, Callee, Constant, ICmpPred, Inst, InstKind, LlvmType, Operand,
+    PsbFunction, PsbModule, Terminator, TypeId, ValueId, compute_idom, compute_reachable,
+    verify_function,
 };
 use crate::{Diagnostic, Phase, TranslateError};
 
@@ -58,6 +59,11 @@ pub fn structurize_function(
 
     // 2. Ensure at most one `Ret` block so post-dominance is well-defined.
     single_exit(func);
+
+    // 2b. Collapse redundant per-case empty trampoline blocks on switches and
+    //     promote the most frequent case target to `default_bb` (with a compact
+    //     range guard when needed) before structurization.
+    simplify_switch_trampolines_and_defaults(module, func, i1_ty);
 
     // Save clean baseline before native structurization in case a tangled CFG
     // needs the zero-cloning topological linearizer fallback.
@@ -174,6 +180,12 @@ fn try_native_structurize(
         validate_structured_merges(func, &merges)?;
         validate_switch_constructs(func, &merges)?;
         verify_function(func)?;
+        let mut merges = merges;
+        if lower_large_switches_to_binary_tree(module, func, &mut merges, i32_ty, i1_ty) {
+            validate_structured_merges(func, &merges)?;
+            validate_switch_constructs(func, &merges)?;
+            verify_function(func)?;
+        }
         let order = compute_rpo_order(func, &merges);
         validate_rpo_backedges(func, &merges, &order)?;
         return Ok(StructurizedCfg { merges, order });
@@ -517,6 +529,1105 @@ fn sanitize_phis(func: &mut PsbFunction) {
             }
         }
     }
+}
+
+/// Returns `true` if `inst` is a side-effect-free void intrinsic marker that
+/// emits zero SPIR-V instructions and produces no SSA result.
+fn is_noop_trampoline_inst(module: &PsbModule, inst: &Inst) -> bool {
+    if inst.result.is_some() {
+        return false;
+    }
+    matches!(
+        &inst.kind,
+        InstKind::Call {
+            callee: Callee::Direct(cid),
+            ..
+        } if {
+            let name = module.func(*cid).name.as_str();
+            name.starts_with("llvm.lifetime.")
+                || name.starts_with("llvm.dbg.")
+                || name.starts_with("llvm.experimental.noalias.scope.decl")
+                || name.starts_with("llvm.assume")
+        }
+    )
+}
+
+/// Step A for `OpSwitch` shrinking:
+/// 1. Collapse redundant per-case empty trampoline blocks (e.g., 82 dead-folded
+///    `Br(%merge)` blocks in Cycles's `svm_eval_nodes`) while preserving exact
+///    `OpPhi` incoming values and predecessor edges.
+/// 2. Promote the most frequent switch case target (`freq >= 2`) to `default_bb`
+///    (directly when `default_bb` is an empty `Unreachable` block, or via one
+///    unsigned range check `(sel - lo) <= (hi - lo)` when the case range is
+///    compact and saves explicit cases).
+fn simplify_switch_trampolines_and_defaults(
+    module: &PsbModule,
+    func: &mut PsbFunction,
+    i1_ty: TypeId,
+) {
+    // Pass A1: Collapse empty trampoline blocks targeted by `Switch`.
+    let mut changed_a1 = false;
+    {
+        let cfg = CfgInfo::build(func);
+        let n = func.blocks.len();
+        for sw in 0..n {
+            if !cfg.reachable[sw] {
+                continue;
+            }
+            let Terminator::Switch {
+                default_bb, cases, ..
+            } = &func.blocks[sw].term
+            else {
+                continue;
+            };
+            let sw_id = BlockId(sw as u32);
+            let mut unique_targets: Vec<BlockId> = vec![*default_bb];
+            for &(_, t) in cases {
+                if !unique_targets.contains(&t) {
+                    unique_targets.push(t);
+                }
+            }
+
+            // Collect collapsible empty trampolines `e -> t` whose sole pred is `sw`.
+            // Group them by `(t, phi_vals(e, t))`.
+            let mut groups: Vec<(usize, Vec<Operand>, Vec<BlockId>)> = Vec::new();
+            for e_id in unique_targets {
+                let e = e_id.0 as usize;
+                if e == sw || e >= n || cfg.preds[e].len() != 1 || cfg.preds[e][0] != sw {
+                    continue;
+                }
+                let Terminator::Br(t_id) = func.blocks[e].term else {
+                    continue;
+                };
+                let t = t_id.0 as usize;
+                if t == sw || t == e || t >= n || cfg.dom(t, sw) {
+                    continue;
+                }
+                if !func.blocks[e]
+                    .insts
+                    .iter()
+                    .all(|inst| is_noop_trampoline_inst(module, inst))
+                {
+                    continue;
+                }
+                // Extract exact Phi values delivered along `e -> t`.
+                let mut phi_vals: Vec<Operand> = Vec::new();
+                let mut valid = true;
+                for inst in &func.blocks[t].insts {
+                    let InstKind::Phi { incoming, .. } = &inst.kind else {
+                        break;
+                    };
+                    if let Some((op, _)) = incoming.iter().find(|(_, b)| *b == e_id) {
+                        phi_vals.push(op.clone());
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                if let Some(g) = groups
+                    .iter_mut()
+                    .find(|(gt, gvals, _)| *gt == t && *gvals == phi_vals)
+                {
+                    g.2.push(e_id);
+                } else {
+                    groups.push((t, phi_vals, vec![e_id]));
+                }
+            }
+
+            for (t, vals, tramps) in groups {
+                let t_id = BlockId(t as u32);
+                // Check whether `sw` already directly branches to `t` and, if so,
+                // whether its existing Phi values match `vals`.
+                let sw_direct_to_t = func.blocks[sw].term.successors().contains(&t_id);
+                let can_bypass_directly = if !sw_direct_to_t || vals.is_empty() {
+                    true
+                } else {
+                    let mut idx = 0usize;
+                    let mut matches_all = true;
+                    for inst in &func.blocks[t].insts {
+                        let InstKind::Phi { incoming, .. } = &inst.kind else {
+                            break;
+                        };
+                        if incoming
+                            .iter()
+                            .find(|(_, b)| *b == sw_id)
+                            .is_none_or(|(op, _)| *op != vals[idx])
+                        {
+                            matches_all = false;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    matches_all
+                };
+
+                if can_bypass_directly {
+                    // Only bypass when either multiple trampolines collapse OR
+                    // collapsing merges with an existing direct edge / reduces
+                    // trampoline indirection safely.
+                    let tramp_set: HashSet<BlockId> = tramps.iter().copied().collect();
+                    for &e_id in &tramps {
+                        redirect_terminator(&mut func.blocks[sw].term, e_id, t_id);
+                    }
+                    let mut phi_idx = 0usize;
+                    for inst in &mut func.blocks[t].insts {
+                        let InstKind::Phi { incoming, .. } = &mut inst.kind else {
+                            break;
+                        };
+                        incoming.retain(|(_, b)| !tramp_set.contains(b));
+                        if !incoming.iter().any(|(_, b)| *b == sw_id) {
+                            incoming.push((vals[phi_idx].clone(), sw_id));
+                        }
+                        phi_idx += 1;
+                    }
+                    changed_a1 = true;
+                } else if tramps.len() >= 2 {
+                    // `sw` already branches directly to `t` with different Phi values:
+                    // collapse all trampolines in this group into a single canonical `tramps[0]`.
+                    let canon = tramps[0];
+                    let drop_set: HashSet<BlockId> = tramps[1..].iter().copied().collect();
+                    for &e_id in &tramps[1..] {
+                        redirect_terminator(&mut func.blocks[sw].term, e_id, canon);
+                    }
+                    for inst in &mut func.blocks[t].insts {
+                        let InstKind::Phi { incoming, .. } = &mut inst.kind else {
+                            break;
+                        };
+                        incoming.retain(|(_, b)| !drop_set.contains(b));
+                    }
+                    changed_a1 = true;
+                }
+            }
+        }
+    }
+    if changed_a1 {
+        prune_and_simplify(module, func);
+    }
+
+    // Pass A2: Promote the most frequent target in a `Switch` to `default_bb`
+    // when it materially shrinks the case table.
+    let mut changed_a2 = false;
+    let orig_n = func.blocks.len();
+    for sw in 0..orig_n {
+        let (cond, orig_default, cases) = match &func.blocks[sw].term {
+            Terminator::Switch {
+                cond,
+                default_bb,
+                cases,
+            } if cases.len() >= 2 => (cond.clone(), *default_bb, cases.clone()),
+            _ => continue,
+        };
+        let Some(cond_ty) = cond.ty(func) else {
+            continue;
+        };
+        let LlvmType::Integer(bits) = *module.ty(cond_ty) else {
+            continue;
+        };
+        if !(2..=64).contains(&bits) {
+            continue;
+        }
+        let mask: u64 = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+
+        // Count case frequency per target (`!= orig_default`).
+        let mut freq: BTreeMap<BlockId, usize> = BTreeMap::new();
+        for &(_, t) in &cases {
+            if t != orig_default {
+                *freq.entry(t).or_insert(0) += 1;
+            }
+        }
+        let Some((best_target, best_freq)) = freq
+            .into_iter()
+            .max_by(|(t1, f1), (t2, f2)| f1.cmp(f2).then_with(|| t2.cmp(t1)))
+        else {
+            continue;
+        };
+        if best_freq < 2 {
+            continue;
+        }
+
+        // Case 1: `orig_default` is an empty `Unreachable` block -> drop all
+        // `best_target` cases for free!
+        let def_bi = orig_default.0 as usize;
+        if def_bi < func.blocks.len()
+            && func.blocks[def_bi].insts.is_empty()
+            && matches!(func.blocks[def_bi].term, Terminator::Unreachable)
+        {
+            let new_cases: Vec<(u128, BlockId)> = cases
+                .into_iter()
+                .filter(|&(_, t)| t != best_target)
+                .collect();
+            func.blocks[sw].term = if new_cases.is_empty() {
+                Terminator::Br(best_target)
+            } else {
+                Terminator::Switch {
+                    cond,
+                    default_bb: best_target,
+                    cases: new_cases,
+                }
+            };
+            changed_a2 = true;
+            continue;
+        }
+
+        // Case 2: Range guard `(sel - lo) <= (hi - lo)` when the explicit case
+        // values sit inside a compact unsigned interval `[lo, hi]`.
+        let mut masked_cases: Vec<(u64, BlockId)> = cases
+            .iter()
+            .map(|&(v, t)| ((v as u64) & mask, t))
+            .collect();
+        masked_cases.sort_by_key(|&(v, _)| v);
+        masked_cases.dedup_by_key(|p| p.0);
+        if masked_cases.len() < 2 {
+            continue;
+        }
+        let lo = masked_cases[0].0;
+        let hi = masked_cases.last().unwrap().0;
+        let span = (hi as u128) - (lo as u128) + 1;
+        if span > 1024 {
+            continue;
+        }
+        let val_set: HashSet<u64> = masked_cases.iter().map(|&(v, _)| v).collect();
+        let gaps: Vec<u64> = (lo..=hi).filter(|v| !val_set.contains(v)).collect();
+
+        let all_same_target = best_freq == masked_cases.len();
+        let profitable = (all_same_target && gaps.is_empty())
+            || (best_freq >= gaps.len() + 3)
+            || (best_freq >= 4 && best_freq >= gaps.len() + 2);
+        if !profitable {
+            continue;
+        }
+
+        let sw_id = BlockId(sw as u32);
+        let shifted = if lo == 0 {
+            cond.clone()
+        } else {
+            let sub_v = func.alloc_value(cond_ty);
+            func.blocks[sw].insts.push(Inst {
+                result: Some(sub_v),
+                kind: InstKind::BinOp {
+                    op: BinOp::Sub,
+                    ty: cond_ty,
+                    lhs: cond.clone(),
+                    rhs: Operand::Const(Constant::Int {
+                        ty: cond_ty,
+                        value: u128::from(lo),
+                    }),
+                    flags: 0,
+                },
+            });
+            Operand::Value(sub_v)
+        };
+        let in_range_v = func.alloc_value(i1_ty);
+        func.blocks[sw].insts.push(Inst {
+            result: Some(in_range_v),
+            kind: InstKind::ICmp {
+                pred: ICmpPred::Ule,
+                ty: i1_ty,
+                lhs: shifted,
+                rhs: Operand::Const(Constant::Int {
+                    ty: cond_ty,
+                    value: u128::from(hi - lo),
+                }),
+            },
+        });
+
+        let mut new_cases: Vec<(u128, BlockId)> = masked_cases
+            .into_iter()
+            .filter(|&(_, t)| t != best_target)
+            .map(|(v, t)| (u128::from(v), t))
+            .collect();
+        for g in &gaps {
+            new_cases.push((u128::from(*g), orig_default));
+        }
+
+        if new_cases.is_empty() {
+            // Entire switch collapses to a single unsigned range check!
+            func.blocks[sw].term = Terminator::CondBr {
+                cond: Operand::Value(in_range_v),
+                true_bb: best_target,
+                false_bb: orig_default,
+            };
+        } else {
+            let inner_id = BlockId(func.blocks.len() as u32);
+            let mut inner_targets: HashSet<BlockId> = HashSet::new();
+            inner_targets.insert(best_target);
+            for &(_, t) in &new_cases {
+                inner_targets.insert(t);
+            }
+            func.blocks[sw].term = Terminator::CondBr {
+                cond: Operand::Value(in_range_v),
+                true_bb: inner_id,
+                false_bb: orig_default,
+            };
+            func.blocks.push(BasicBlock {
+                id: inner_id,
+                insts: Vec::new(),
+                term: Terminator::Switch {
+                    cond,
+                    default_bb: best_target,
+                    cases: new_cases,
+                },
+            });
+            // Update Phis in every target moved behind `inner_id`.
+            for t_id in inner_targets {
+                let ti = t_id.0 as usize;
+                for inst in &mut func.blocks[ti].insts {
+                    let InstKind::Phi { incoming, .. } = &mut inst.kind else {
+                        break;
+                    };
+                    if t_id == orig_default {
+                        // `orig_default` is now reached from both `sw_id`
+                        // (out-of-range) and `inner_id` (gap cases).
+                        if let Some((op, _)) = incoming.iter().find(|(_, b)| *b == sw_id).cloned()
+                            && !incoming.iter().any(|(_, b)| *b == inner_id)
+                        {
+                            incoming.push((op, inner_id));
+                        }
+                    } else {
+                        for (_, inc_bb) in incoming.iter_mut() {
+                            if *inc_bb == sw_id {
+                                *inc_bb = inner_id;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed_a2 = true;
+    }
+
+    if changed_a2 {
+        prune_and_simplify(module, func);
+    }
+}
+
+/// Step B for `OpSwitch` optimization:
+/// Lower any structurized `Switch` with `> LARGE_SWITCH_THRESHOLD` (8) explicit
+/// non-default cases into a balanced binary range-search tree using structured
+/// `OpSelectionMerge` + `OpBranchConditional` (`ICmpPred::Ult` on midpoint)
+/// down to small `<= LEAF_MAX` (6) leaf switches/branches.
+///
+/// Preserves exact SPIR-V structured CFG dominance and `OpPhi` predecessor edges
+/// with zero block cloning and zero synthetic loops.
+fn lower_large_switches_to_binary_tree(
+    module: &PsbModule,
+    func: &mut PsbFunction,
+    merges: &mut HashMap<BlockId, StructuredMerge>,
+    i32_ty: TypeId,
+    i1_ty: TypeId,
+) -> bool {
+    const LARGE_SWITCH_THRESHOLD: usize = 8;
+    const LEAF_MAX: usize = 6;
+    const MAX_DEFERRED_TARGETS: usize = 7;
+
+    let orig_n = func.blocks.len();
+    let candidate_switches: Vec<usize> = (0..orig_n)
+        .filter(|&b| {
+            matches!(
+                &func.blocks[b].term,
+                Terminator::Switch { cases, .. } if cases.len() > LARGE_SWITCH_THRESHOLD
+            )
+        })
+        .collect();
+    if candidate_switches.is_empty() {
+        return false;
+    }
+
+    let mut any_lowered = false;
+    for sw in candidate_switches {
+        let sw_id = BlockId(sw as u32);
+        let (cond, default_bb, cases) = match &func.blocks[sw].term {
+            Terminator::Switch {
+                cond,
+                default_bb,
+                cases,
+            } if cases.len() > LARGE_SWITCH_THRESHOLD => (cond.clone(), *default_bb, cases.clone()),
+            _ => continue,
+        };
+        let Some(StructuredMerge::Selection { merge: sw_merge }) = merges.get(&sw_id).copied()
+        else {
+            continue;
+        };
+        let Some(cond_ty) = cond.ty(func) else {
+            continue;
+        };
+        let LlvmType::Integer(bits) = *module.ty(cond_ty) else {
+            continue;
+        };
+        if !(2..=64).contains(&bits) {
+            continue;
+        }
+        let mask: u64 = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+
+        let cfg = CfgInfo::build(func);
+        if !cfg.reachable[sw] {
+            continue;
+        }
+        let sw_merge_idx = sw_merge.0 as usize;
+
+        // Collect enclosing loop boundaries.
+        let mut enclosing_loop_exits: HashSet<usize> = HashSet::new();
+        for (&header, &merge) in merges.iter() {
+            if let StructuredMerge::Loop {
+                merge: lm,
+                continue_target: lc,
+            } = merge
+            {
+                let lh = header.0 as usize;
+                let lm_i = lm.0 as usize;
+                let lc_i = lc.0 as usize;
+                if cfg.dom(lh, sw) && !cfg.dom(lm_i, sw) {
+                    enclosing_loop_exits.insert(lh);
+                    enclosing_loop_exits.insert(lm_i);
+                    enclosing_loop_exits.insert(lc_i);
+                }
+            }
+        }
+
+        // Collect all unique direct targets != `sw_merge`.
+        let mut all_targets: Vec<usize> = Vec::new();
+        let mut target_set: HashSet<usize> = HashSet::new();
+        let mut push_t = |b: BlockId| {
+            let bi = b.0 as usize;
+            if bi != sw_merge_idx && bi < cfg.n && target_set.insert(bi) {
+                all_targets.push(bi);
+            }
+        };
+        push_t(default_bb);
+        for &(_, t) in &cases {
+            push_t(t);
+        }
+
+        // Compute `case_blocks` for each unique target and verify zero
+        // case-to-case fallthrough and no inner construct merging at `sw_merge`.
+        let mut case_blocks: HashMap<BlockId, HashSet<usize>> = HashMap::new();
+        let mut can_lower = true;
+        for &t in &all_targets {
+            let mut set: HashSet<usize> = HashSet::new();
+            let mut stack = vec![t];
+            while let Some(u) = stack.pop() {
+                if u == sw_merge_idx
+                    || u == sw
+                    || !cfg.dom(t, u)
+                    || enclosing_loop_exits.contains(&u)
+                {
+                    continue;
+                }
+                if u != t && target_set.contains(&u) {
+                    continue;
+                }
+                if !set.insert(u) {
+                    continue;
+                }
+                for &s in &cfg.succs[u] {
+                    stack.push(s);
+                }
+            }
+            for &u in &set {
+                // Reject if any block falls through into another direct case target.
+                if cfg.succs[u].iter().any(|&s| s != t && target_set.contains(&s)) {
+                    can_lower = false;
+                    break;
+                }
+                // Defensively reject if any inner header merges at `sw_merge`.
+                if let Some(&m) = merges.get(&BlockId(u as u32)) {
+                    let m_blk = match m {
+                        StructuredMerge::Selection { merge } => merge,
+                        StructuredMerge::Loop { merge, .. } => merge,
+                    };
+                    if m_blk == sw_merge {
+                        can_lower = false;
+                        break;
+                    }
+                }
+            }
+            if !can_lower {
+                break;
+            }
+            case_blocks.insert(BlockId(t as u32), set);
+        }
+        if !can_lower {
+            continue;
+        }
+
+        // Sort cases by masked unsigned value.
+        let mut sorted: Vec<(u64, BlockId)> = cases
+            .iter()
+            .map(|&(v, t)| ((v as u64) & mask, t))
+            .collect();
+        sorted.sort_by_key(|&(v, _)| v);
+        sorted.dedup_by_key(|p| p.0);
+        if sorted.len() <= LARGE_SWITCH_THRESHOLD {
+            continue;
+        }
+
+        // Identify deferred targets: `default_bb` (when != `sw_merge`) plus any
+        // non-contiguous straddling case target whose `[first_idx..=last_idx]`
+        // span exceeds `LEAF_MAX`.
+        let default_is_merge = default_bb == sw_merge;
+        let mut deferred: Vec<BlockId> = Vec::new();
+        let mut deferred_code: HashMap<BlockId, u32> = HashMap::new();
+        if !default_is_merge {
+            deferred.push(default_bb);
+            deferred_code.insert(default_bb, 1);
+        }
+
+        let mut target_span: BTreeMap<BlockId, (usize, usize, usize)> = BTreeMap::new();
+        for (idx, &(_, t)) in sorted.iter().enumerate() {
+            if t == sw_merge || t == default_bb {
+                continue;
+            }
+            target_span
+                .entry(t)
+                .and_modify(|(first, last, cnt)| {
+                    *first = (*first).min(idx);
+                    *last = (*last).max(idx);
+                    *cnt += 1;
+                })
+                .or_insert((idx, idx, 1));
+        }
+        // Sort straddling targets by largest span first so we defer the most
+        // restrictive ones first within `MAX_DEFERRED_TARGETS`.
+        let mut straddlers: Vec<(usize, BlockId)> = target_span
+            .into_iter()
+            .filter_map(|(t, (first, last, cnt))| {
+                let span = last - first + 1;
+                (cnt >= 2 && span > LEAF_MAX).then_some((span, t))
+            })
+            .collect();
+        straddlers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, t) in straddlers {
+            if deferred.len() >= MAX_DEFERRED_TARGETS {
+                break;
+            }
+            if !deferred_code.contains_key(&t) {
+                let code = (deferred.len() + 1) as u32;
+                deferred.push(t);
+                deferred_code.insert(t, code);
+            }
+        }
+
+        // Verify that a clean split actually exists at the root before mutating.
+        if find_disjoint_split(&sorted, sw_merge, &deferred_code).is_none() {
+            continue;
+        }
+
+        // Snapshot `sw_merge`'s Phis before mutation.
+        let mut sw_merge_phis: Vec<(usize, TypeId, HashMap<BlockId, Operand>)> = Vec::new();
+        let mut sw_direct_phi_vals: Vec<Option<Operand>> = Vec::new();
+        for (ii, inst) in func.blocks[sw_merge_idx].insts.iter().enumerate() {
+            let InstKind::Phi { ty, incoming } = &inst.kind else {
+                break;
+            };
+            let mut map = HashMap::with_capacity(incoming.len());
+            for (op, pred) in incoming {
+                map.insert(*pred, op.clone());
+            }
+            sw_direct_phi_vals.push(map.get(&sw_id).cloned());
+            sw_merge_phis.push((ii, *ty, map));
+        }
+
+        // Allocate root merge (`sw_merge` directly if no deferred targets, else
+        // a dedicated `m_tree` block that dispatches `post_target` before `sw_merge`).
+        let m_tree_opt = if deferred.is_empty() {
+            None
+        } else {
+            let id = BlockId(func.blocks.len() as u32);
+            func.blocks.push(BasicBlock {
+                id,
+                insts: Vec::new(),
+                term: Terminator::Unreachable,
+            });
+            Some(id)
+        };
+        let m_root = m_tree_opt.unwrap_or(sw_merge);
+
+        struct TreeBuilder<'a> {
+            func: &'a mut PsbFunction,
+            merges: &'a mut HashMap<BlockId, StructuredMerge>,
+            sw_id: BlockId,
+            sw_merge: BlockId,
+            cond: Operand,
+            cond_ty: TypeId,
+            i32_ty: TypeId,
+            i1_ty: TypeId,
+            default_is_merge: bool,
+            has_post_target: bool,
+            deferred_code: HashMap<BlockId, u32>,
+            case_blocks: HashMap<BlockId, HashSet<usize>>,
+            sw_merge_phis: Vec<(usize, TypeId, HashMap<BlockId, Operand>)>,
+            sw_direct_phi_vals: Vec<Option<Operand>>,
+            moved_merge_preds: HashSet<BlockId>,
+        }
+
+        struct NodeExitVals {
+            post_target: Option<Operand>,
+            phi_vals: Vec<Operand>,
+        }
+
+        impl<'a> TreeBuilder<'a> {
+            fn alloc_block(&mut self) -> BlockId {
+                let id = BlockId(self.func.blocks.len() as u32);
+                self.func.blocks.push(BasicBlock {
+                    id,
+                    insts: Vec::new(),
+                    term: Terminator::Unreachable,
+                });
+                id
+            }
+
+            fn populate_merge_phis(
+                &mut self,
+                merge_bb: BlockId,
+                edges: Vec<(BlockId, Option<Operand>, Vec<Operand>)>,
+            ) -> NodeExitVals {
+                let post_target = if self.has_post_target {
+                    let pv = self.func.alloc_value(self.i32_ty);
+                    let incoming: Vec<(Operand, BlockId)> = edges
+                        .iter()
+                        .map(|(pred, pt, _)| {
+                            (
+                                pt.clone().unwrap_or(Operand::Const(Constant::Int {
+                                    ty: self.i32_ty,
+                                    value: 0,
+                                })),
+                                *pred,
+                            )
+                        })
+                        .collect();
+                    self.func.blocks[merge_bb.0 as usize].insts.push(Inst {
+                        result: Some(pv),
+                        kind: InstKind::Phi {
+                            ty: self.i32_ty,
+                            incoming,
+                        },
+                    });
+                    Some(Operand::Value(pv))
+                } else {
+                    None
+                };
+
+                let mut phi_vals = Vec::with_capacity(self.sw_merge_phis.len());
+                for (pi, &(_, phi_ty, _)) in self.sw_merge_phis.iter().enumerate() {
+                    let v = self.func.alloc_value(phi_ty);
+                    let incoming: Vec<(Operand, BlockId)> = edges
+                        .iter()
+                        .map(|(pred, _, vals)| (vals[pi].clone(), *pred))
+                        .collect();
+                    self.func.blocks[merge_bb.0 as usize].insts.push(Inst {
+                        result: Some(v),
+                        kind: InstKind::Phi {
+                            ty: phi_ty,
+                            incoming,
+                        },
+                    });
+                    phi_vals.push(Operand::Value(v));
+                }
+
+                NodeExitVals {
+                    post_target,
+                    phi_vals,
+                }
+            }
+
+            fn build(
+                &mut self,
+                node_bb: BlockId,
+                slice: &[(u64, BlockId)],
+                merge_bb: BlockId,
+                populate_merge: bool,
+            ) -> Option<(NodeExitVals, Option<(BlockId, NodeExitVals, BlockId, NodeExitVals)>)> {
+                const LEAF_MAX: usize = 6;
+
+                let split_idx = if slice.len() > LEAF_MAX {
+                    find_disjoint_split(slice, self.sw_merge, &self.deferred_code)
+                } else {
+                    None
+                };
+
+                if let Some(m) = split_idx {
+                    let pivot = slice[m].0;
+                    let left_bb = self.alloc_block();
+                    let right_bb = self.alloc_block();
+                    let left_merge = self.alloc_block();
+                    let right_merge = self.alloc_block();
+
+                    let cmp_v = self.func.alloc_value(self.i1_ty);
+                    self.func.blocks[node_bb.0 as usize].insts.push(Inst {
+                        result: Some(cmp_v),
+                        kind: InstKind::ICmp {
+                            pred: ICmpPred::Ult,
+                            ty: self.i1_ty,
+                            lhs: self.cond.clone(),
+                            rhs: Operand::Const(Constant::Int {
+                                ty: self.cond_ty,
+                                value: u128::from(pivot),
+                            }),
+                        },
+                    });
+                    self.func.blocks[node_bb.0 as usize].term = Terminator::CondBr {
+                        cond: Operand::Value(cmp_v),
+                        true_bb: left_bb,
+                        false_bb: right_bb,
+                    };
+                    self.merges
+                        .insert(node_bb, StructuredMerge::Selection { merge: merge_bb });
+
+                    let left_exit = self
+                        .build(left_bb, &slice[..m], left_merge, true)
+                        .expect("non-root child populates its merge")
+                        .0;
+                    let right_exit = self
+                        .build(right_bb, &slice[m..], right_merge, true)
+                        .expect("non-root child populates its merge")
+                        .0;
+
+                    self.func.blocks[left_merge.0 as usize].term = Terminator::Br(merge_bb);
+                    self.func.blocks[right_merge.0 as usize].term = Terminator::Br(merge_bb);
+
+                    if populate_merge {
+                        let exit = self.populate_merge_phis(
+                            merge_bb,
+                            vec![
+                                (left_merge, left_exit.post_target, left_exit.phi_vals),
+                                (right_merge, right_exit.post_target, right_exit.phi_vals),
+                            ],
+                        );
+                        Some((exit, None))
+                    } else {
+                        // Root directly merging at `sw_merge`: return the two
+                        // child merge exits for direct splicing into `sw_merge`.
+                        let dummy = NodeExitVals {
+                            post_target: None,
+                            phi_vals: Vec::new(),
+                        };
+                        Some((dummy, Some((left_merge, left_exit, right_merge, right_exit))))
+                    }
+                } else {
+                    // Leaf node: emit a small `Switch` (<= 6 cases) or single `CondBr`.
+                    let mut leaf_cases: Vec<(u128, BlockId)> = Vec::with_capacity(slice.len());
+                    let mut edges: Vec<(BlockId, Option<Operand>, Vec<Operand>)> = Vec::new();
+                    let mut tramp_for_code: HashMap<u32, BlockId> = HashMap::new();
+                    let mut rewritten_targets: HashSet<BlockId> = HashSet::new();
+
+                    let poison_phis = |phis: &[(usize, TypeId, HashMap<BlockId, Operand>)]| -> Vec<Operand> {
+                        phis.iter()
+                            .map(|&(_, ty, _)| Operand::Const(Constant::Poison(ty)))
+                            .collect()
+                    };
+                    let sw_direct_phis = |phis: &[(usize, TypeId, HashMap<BlockId, Operand>)],
+                                          direct: &[Option<Operand>]|
+                     -> Vec<Operand> {
+                        phis.iter()
+                            .enumerate()
+                            .map(|(pi, &(_, ty, _))| {
+                                direct[pi]
+                                    .clone()
+                                    .unwrap_or(Operand::Const(Constant::Poison(ty)))
+                            })
+                            .collect()
+                    };
+
+                    // Default edge `node_bb -> merge_bb`.
+                    if self.default_is_merge {
+                        edges.push((
+                            node_bb,
+                            self.has_post_target.then_some(Operand::Const(Constant::Int {
+                                ty: self.i32_ty,
+                                value: 0,
+                            })),
+                            sw_direct_phis(&self.sw_merge_phis, &self.sw_direct_phi_vals),
+                        ));
+                    } else {
+                        edges.push((
+                            node_bb,
+                            Some(Operand::Const(Constant::Int {
+                                ty: self.i32_ty,
+                                value: 1,
+                            })),
+                            poison_phis(&self.sw_merge_phis),
+                        ));
+                    }
+
+                    for &(val, target) in slice {
+                        if target == self.sw_merge {
+                            if self.default_is_merge {
+                                continue;
+                            }
+                            let tramp = *tramp_for_code.entry(0).or_insert_with(|| {
+                                let tb = self.alloc_block();
+                                self.func.blocks[tb.0 as usize].term = Terminator::Br(merge_bb);
+                                edges.push((
+                                    tb,
+                                    Some(Operand::Const(Constant::Int {
+                                        ty: self.i32_ty,
+                                        value: 0,
+                                    })),
+                                    sw_direct_phis(&self.sw_merge_phis, &self.sw_direct_phi_vals),
+                                ));
+                                tb
+                            });
+                            leaf_cases.push((u128::from(val), tramp));
+                        } else if let Some(&code) = self.deferred_code.get(&target) {
+                            let tramp = *tramp_for_code.entry(code).or_insert_with(|| {
+                                let tb = self.alloc_block();
+                                self.func.blocks[tb.0 as usize].term = Terminator::Br(merge_bb);
+                                edges.push((
+                                    tb,
+                                    Some(Operand::Const(Constant::Int {
+                                        ty: self.i32_ty,
+                                        value: u128::from(code),
+                                    })),
+                                    poison_phis(&self.sw_merge_phis),
+                                ));
+                                tb
+                            });
+                            leaf_cases.push((u128::from(val), tramp));
+                        } else {
+                            leaf_cases.push((u128::from(val), target));
+                            if rewritten_targets.insert(target) {
+                                // Update `target`'s Phis: `sw_id` -> `node_bb`.
+                                for inst in &mut self.func.blocks[target.0 as usize].insts {
+                                    let InstKind::Phi { incoming, .. } = &mut inst.kind else {
+                                        break;
+                                    };
+                                    for (_, inc_bb) in incoming.iter_mut() {
+                                        if *inc_bb == self.sw_id {
+                                            *inc_bb = node_bb;
+                                        }
+                                    }
+                                }
+                                // Redirect all exits `u -> sw_merge` inside `case_blocks[target]`
+                                // to `merge_bb` and collect their `sw_merge` Phi operands.
+                                if let Some(cblocks) = self.case_blocks.get(&target).cloned() {
+                                    let mut sorted_cb: Vec<usize> = cblocks.into_iter().collect();
+                                    sorted_cb.sort_unstable();
+                                    for u in sorted_cb {
+                                        if self.func.blocks[u]
+                                            .term
+                                            .successors()
+                                            .contains(&self.sw_merge)
+                                        {
+                                            redirect_terminator(
+                                                &mut self.func.blocks[u].term,
+                                                self.sw_merge,
+                                                merge_bb,
+                                            );
+                                            let u_id = BlockId(u as u32);
+                                            self.moved_merge_preds.insert(u_id);
+                                            let vals: Vec<Operand> = self
+                                                .sw_merge_phis
+                                                .iter()
+                                                .map(|&(_, ty, ref map)| {
+                                                    map.get(&u_id).cloned().unwrap_or(
+                                                        Operand::Const(Constant::Poison(ty)),
+                                                    )
+                                                })
+                                                .collect();
+                                            edges.push((
+                                                u_id,
+                                                self.has_post_target.then_some(Operand::Const(
+                                                    Constant::Int {
+                                                        ty: self.i32_ty,
+                                                        value: 0,
+                                                    },
+                                                )),
+                                                vals,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if leaf_cases.is_empty() {
+                        self.func.blocks[node_bb.0 as usize].term = Terminator::Br(merge_bb);
+                        self.merges.remove(&node_bb);
+                    } else if leaf_cases.len() == 1 {
+                        let (lit, tgt) = leaf_cases[0];
+                        let eq_v = self.func.alloc_value(self.i1_ty);
+                        self.func.blocks[node_bb.0 as usize].insts.push(Inst {
+                            result: Some(eq_v),
+                            kind: InstKind::ICmp {
+                                pred: ICmpPred::Eq,
+                                ty: self.i1_ty,
+                                lhs: self.cond.clone(),
+                                rhs: Operand::Const(Constant::Int {
+                                    ty: self.cond_ty,
+                                    value: lit,
+                                }),
+                            },
+                        });
+                        self.func.blocks[node_bb.0 as usize].term = Terminator::CondBr {
+                            cond: Operand::Value(eq_v),
+                            true_bb: tgt,
+                            false_bb: merge_bb,
+                        };
+                        self.merges
+                            .insert(node_bb, StructuredMerge::Selection { merge: merge_bb });
+                    } else {
+                        self.func.blocks[node_bb.0 as usize].term = Terminator::Switch {
+                            cond: self.cond.clone(),
+                            default_bb: merge_bb,
+                            cases: leaf_cases,
+                        };
+                        self.merges
+                            .insert(node_bb, StructuredMerge::Selection { merge: merge_bb });
+                    }
+
+                    let exit = self.populate_merge_phis(merge_bb, edges);
+                    Some((exit, None))
+                }
+            }
+        }
+
+        let mut builder = TreeBuilder {
+            func,
+            merges,
+            sw_id,
+            sw_merge,
+            cond,
+            cond_ty,
+            i32_ty,
+            i1_ty,
+            default_is_merge,
+            has_post_target: m_tree_opt.is_some(),
+            deferred_code,
+            case_blocks,
+            sw_merge_phis,
+            sw_direct_phi_vals,
+            moved_merge_preds: HashSet::new(),
+        };
+
+        let (root_exit, direct_children) = builder
+            .build(sw_id, &sorted, m_root, m_tree_opt.is_some())
+            .expect("root split verified above");
+
+        let moved_preds = builder.moved_merge_preds;
+        let phi_count = builder.sw_merge_phis.len();
+
+        if let Some(m_tree) = m_tree_opt {
+            // Wire `m_tree` to dispatch deferred targets (`1..=deferred.len()`)
+            // and fall through (`0`) to `sw_merge`.
+            for &dt in &deferred {
+                for inst in &mut func.blocks[dt.0 as usize].insts {
+                    let InstKind::Phi { incoming, .. } = &mut inst.kind else {
+                        break;
+                    };
+                    for (_, inc_bb) in incoming.iter_mut() {
+                        if *inc_bb == sw_id {
+                            *inc_bb = m_tree;
+                        }
+                    }
+                }
+            }
+            let post_op = root_exit.post_target.expect("m_tree has post_target");
+            if deferred.len() == 1 {
+                let cmp_v = func.alloc_value(i1_ty);
+                func.blocks[m_tree.0 as usize].insts.push(Inst {
+                    result: Some(cmp_v),
+                    kind: InstKind::ICmp {
+                        pred: ICmpPred::Ne,
+                        ty: i1_ty,
+                        lhs: post_op,
+                        rhs: Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: 0,
+                        }),
+                    },
+                });
+                func.blocks[m_tree.0 as usize].term = Terminator::CondBr {
+                    cond: Operand::Value(cmp_v),
+                    true_bb: deferred[0],
+                    false_bb: sw_merge,
+                };
+            } else {
+                let post_cases: Vec<(u128, BlockId)> = deferred
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &dt)| ((i + 1) as u128, dt))
+                    .collect();
+                func.blocks[m_tree.0 as usize].term = Terminator::Switch {
+                    cond: post_op,
+                    default_bb: sw_merge,
+                    cases: post_cases,
+                };
+            }
+            merges.insert(m_tree, StructuredMerge::Selection { merge: sw_merge });
+
+            // Update `sw_merge`'s Phis: replace `sw_id` + `moved_preds` with `m_tree`.
+            for pi in 0..phi_count {
+                if let InstKind::Phi { incoming, .. } = &mut func.blocks[sw_merge_idx].insts[pi].kind
+                {
+                    incoming.retain(|(_, b)| *b != sw_id && !moved_preds.contains(b));
+                    incoming.push((root_exit.phi_vals[pi].clone(), m_tree));
+                }
+            }
+        } else if let Some((left_merge, left_exit, right_merge, right_exit)) = direct_children {
+            // Root merged directly at `sw_merge`: replace `sw_id` + `moved_preds`
+            // with `(left_merge, right_merge)`.
+            for pi in 0..phi_count {
+                if let InstKind::Phi { incoming, .. } = &mut func.blocks[sw_merge_idx].insts[pi].kind
+                {
+                    incoming.retain(|(_, b)| *b != sw_id && !moved_preds.contains(b));
+                    incoming.push((left_exit.phi_vals[pi].clone(), left_merge));
+                    incoming.push((right_exit.phi_vals[pi].clone(), right_merge));
+                }
+            }
+        }
+
+        any_lowered = true;
+    }
+
+    any_lowered
+}
+
+/// Find a balanced split index `m` in `1..slice.len()` (closest to `slice.len() / 2`)
+/// such that no non-deferred target `t != sw_merge` appears on both sides of `m`.
+fn find_disjoint_split(
+    slice: &[(u64, BlockId)],
+    sw_merge: BlockId,
+    deferred_code: &HashMap<BlockId, u32>,
+) -> Option<usize> {
+    let n = slice.len();
+    if n < 2 {
+        return None;
+    }
+    let mut last_occ: HashMap<BlockId, usize> = HashMap::new();
+    for (i, &(_, t)) in slice.iter().enumerate() {
+        if t != sw_merge && !deferred_code.contains_key(&t) {
+            last_occ.insert(t, i);
+        }
+    }
+    let mut max_end = 0usize;
+    let mid = n / 2;
+    let mut best: Option<(usize, usize)> = None;
+    for i in 0..(n - 1) {
+        let (_, t) = slice[i];
+        if t != sw_merge && !deferred_code.contains_key(&t) {
+            max_end = max_end.max(last_occ[&t]);
+        }
+        if max_end <= i {
+            let split = i + 1;
+            let dist = split.abs_diff(mid);
+            if best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, split));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
 }
 
 /// Route multiple `Ret` blocks through a single shared exit block.
@@ -4602,6 +5713,7 @@ fn linearize_reducible_cfg(
         blocks: Vec::with_capacity(orig.blocks.len() * 3),
         values: orig.values.clone(),
         is_kernel: orig.is_kernel,
+        is_noinline: orig.is_noinline,
         is_declaration: orig.is_declaration,
     };
 
@@ -5298,6 +6410,7 @@ mod tests {
             ],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i1_ty, i32_ty],
             blocks: Vec::new(),
         };
@@ -5503,6 +6616,7 @@ mod tests {
             }],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i32_ty],
             blocks: Vec::new(),
         };
@@ -5654,6 +6768,7 @@ mod tests {
             }],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i32_ty],
             blocks: Vec::new(),
         };
@@ -5800,6 +6915,7 @@ mod tests {
             }],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i32_ty],
             blocks: Vec::new(),
         };
@@ -5958,6 +7074,7 @@ mod tests {
             }],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i32_ty],
             blocks: Vec::new(),
         };
@@ -6118,6 +7235,7 @@ mod tests {
             }],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i32_ty],
             blocks: Vec::new(),
         };
@@ -6245,6 +7363,7 @@ mod tests {
             }],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i32_ty],
             blocks: Vec::new(),
         };
@@ -6407,6 +7526,7 @@ mod tests {
             }],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i32_ty],
             blocks: Vec::new(),
         };
@@ -6523,6 +7643,7 @@ mod tests {
             ],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i1_ty, i1_ty, i32_ty],
             blocks: Vec::new(),
         };
@@ -6658,6 +7779,7 @@ mod tests {
             ],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![i1_ty, i1_ty, i32_ty],
             blocks: vec![
                 BasicBlock {
@@ -6734,6 +7856,7 @@ mod tests {
             params: Vec::new(),
             is_declaration: true,
             is_kernel: false,
+            is_noinline: false,
             values: Vec::new(),
             blocks: Vec::new(),
         });
@@ -6755,6 +7878,7 @@ mod tests {
             ],
             is_declaration: false,
             is_kernel: false,
+            is_noinline: false,
             values: vec![ptr_ty, ptr_ty, i1_ty],
             blocks: vec![
                 BasicBlock {

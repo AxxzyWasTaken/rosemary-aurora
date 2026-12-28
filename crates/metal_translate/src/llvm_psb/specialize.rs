@@ -1122,6 +1122,7 @@ mod tests {
             ],
             is_declaration: false,
             is_kernel: true,
+            is_noinline: false,
         };
         specialize_function(&m, &[], &mut func, &HashMap::new(), &HashSet::new(), i1_ty);
         // Dead block %2 must be pruned and entry must branch unconditionally to %1.

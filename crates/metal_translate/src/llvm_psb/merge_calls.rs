@@ -21,9 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ir::{
-    BasicBlock, BlockId, Callee, Constant, FuncId, Inst, InstKind, LlvmType, Operand, PsbFunction,
-    PsbModule, Terminator, TypeId, ValueId, compute_idom, compute_reachable, dominates,
-    verify_function,
+    BasicBlock, BinOp, BlockId, Callee, CastOp, Constant, FuncId, ICmpPred, Inst, InstKind,
+    LlvmType, Operand, PsbFunction, PsbModule, Terminator, TypeId, ValueId, compute_idom,
+    compute_reachable, dominates, verify_function,
 };
 use crate::{Diagnostic, Phase, TranslateError};
 
@@ -67,6 +67,7 @@ pub struct MergeReport {
     pub unique_insts: usize,
     pub merged_callees: Vec<(String, usize)>,
     pub inlined_wrappers: usize,
+    pub rerolled_groups: usize,
 }
 
 /// Extract the minimal standalone [`PsbModule`] containing `kernel_id` and all
@@ -384,6 +385,7 @@ pub fn merge_call_sites(
     let kernel_name = module.func(kernel_id).name.clone();
     let before_inlined_insts = estimate_inlined_instructions(module, kernel_id);
     let unique_insts = unique_reachable_instructions(module, kernel_id);
+    let rerolled_groups = reroll_same_block_calls(module, kernel_id)?;
     let mut merged_callees: Vec<(String, usize)> = Vec::new();
     let mut inlined_wrappers = 0usize;
 
@@ -643,7 +645,1799 @@ pub fn merge_call_sites(
         unique_insts,
         merged_callees,
         inlined_wrappers,
+        rerolled_groups,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Same-block repeated-call rerolling
+// ---------------------------------------------------------------------------
+
+const REROLL_MIN_GROUP: usize = 2;
+const REROLL_MAX_GROUP: usize = 16;
+const REROLL_MIN_CALLEE_INSTS: usize = 150;
+const REROLL_MIN_NOINLINE_INSTS: usize = 80;
+const REROLL_MAX_IN_LOOP_STORES: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CalleeEffect {
+    /// Writes at most to local allocas and pointer parameters in `written_params`,
+    /// never captures any pointer parameter, and has no volatile/atomic/sync side effects.
+    WritesOnlyParams { written_params: u64 },
+    /// Arbitrary memory writes, unknown external side effects, or parameter capture.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PtrOrig {
+    Bot,
+    LocalAlloca,
+    Params(u64),
+    Other,
+}
+
+impl PtrOrig {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Bot, x) | (x, Self::Bot) => x,
+            (Self::Other, _) | (_, Self::Other) => Self::Other,
+            (Self::LocalAlloca, Self::LocalAlloca) => Self::LocalAlloca,
+            (Self::Params(a), Self::Params(b)) => Self::Params(a | b),
+            (Self::LocalAlloca, Self::Params(_)) | (Self::Params(_), Self::LocalAlloca) => {
+                Self::Other
+            }
+        }
+    }
+
+    fn param_mask(self) -> u64 {
+        match self {
+            Self::Params(m) => m,
+            _ => 0,
+        }
+    }
+}
+
+fn is_rerollable_val_ty(module: &PsbModule, ty: TypeId) -> bool {
+    fn check(module: &PsbModule, ty: TypeId, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match module.ty(ty) {
+            LlvmType::Integer(_)
+            | LlvmType::Half
+            | LlvmType::Float
+            | LlvmType::Double => true,
+            LlvmType::Vector { elem, .. } => matches!(
+                module.ty(*elem),
+                LlvmType::Integer(_) | LlvmType::Half | LlvmType::Float | LlvmType::Double
+            ),
+            LlvmType::Array { elem, .. } => {
+                module.type_size_align(ty).0 <= 64 && check(module, *elem, depth + 1)
+            }
+            LlvmType::Struct { fields, .. } => {
+                module.type_size_align(ty).0 <= 64
+                    && fields.iter().all(|&f| check(module, f, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    check(module, ty, 0)
+}
+
+fn is_null_const(op: &Operand) -> bool {
+    matches!(op, Operand::Const(Constant::Null(_)))
+}
+
+fn is_pure_math_or_noop_decl(module: &PsbModule, fid: FuncId) -> bool {
+    let f = module.func(fid);
+    if !f.is_declaration {
+        return false;
+    }
+    let name = f.name.as_str();
+    if name.starts_with("llvm.lifetime.")
+        || name.starts_with("llvm.dbg.")
+        || name == "llvm.assume"
+        || name.starts_with("llvm.experimental.noalias.")
+        || name.starts_with("llvm.invariant.")
+        || name.starts_with("llvm.prefetch")
+        || name.starts_with("llvm.var.annotation.")
+    {
+        return true;
+    }
+    let has_ptr_param = f
+        .params
+        .iter()
+        .any(|p| module.ty(p.ty).is_pointer());
+    if has_ptr_param || module.ty(f.ret_ty).is_pointer() {
+        return false;
+    }
+    if name.starts_with("llvm.fabs.")
+        || name.starts_with("llvm.fma.")
+        || name.starts_with("llvm.fmuladd.")
+        || name.starts_with("llvm.sqrt.")
+        || name.starts_with("llvm.sin.")
+        || name.starts_with("llvm.cos.")
+        || name.starts_with("llvm.exp.")
+        || name.starts_with("llvm.exp2.")
+        || name.starts_with("llvm.exp10.")
+        || name.starts_with("llvm.log.")
+        || name.starts_with("llvm.log2.")
+        || name.starts_with("llvm.log10.")
+        || name.starts_with("llvm.pow.")
+        || name.starts_with("llvm.powi.")
+        || name.starts_with("llvm.floor.")
+        || name.starts_with("llvm.ceil.")
+        || name.starts_with("llvm.trunc.")
+        || name.starts_with("llvm.round.")
+        || name.starts_with("llvm.roundeven.")
+        || name.starts_with("llvm.rint.")
+        || name.starts_with("llvm.nearbyint.")
+        || name.starts_with("llvm.minnum.")
+        || name.starts_with("llvm.maxnum.")
+        || name.starts_with("llvm.minimum.")
+        || name.starts_with("llvm.maximum.")
+        || name.starts_with("llvm.copysign.")
+        || name.starts_with("llvm.abs.")
+        || name.starts_with("llvm.smin.")
+        || name.starts_with("llvm.smax.")
+        || name.starts_with("llvm.umin.")
+        || name.starts_with("llvm.umax.")
+        || name.starts_with("llvm.fshl.")
+        || name.starts_with("llvm.fshr.")
+        || name.starts_with("llvm.ctpop.")
+        || name.starts_with("llvm.ctlz.")
+        || name.starts_with("llvm.cttz.")
+        || name.starts_with("llvm.bitreverse.")
+        || name.starts_with("llvm.bswap.")
+        || name.starts_with("llvm.is.fpclass.")
+        || name.starts_with("llvm.vector.reduce.")
+    {
+        return true;
+    }
+    if is_pure_metal_stdlib_decl(name) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` only for known pure, side-effect-free, barrier-free,
+/// lane-independent Metal stdlib math/bit/relational/geometric/conversion
+/// declarations (`_ZN5metal...`, `_ZN5metal4fast...`, `_ZN5metal7precise...`).
+///
+/// Unknown `_ZN5metal*` declarations (such as `discard_fragment`, `dfdx`,
+/// `dfdy`, `fwidth`, barriers, subgroup/quad ops, texture/raytracing ops,
+/// mesh/object emitters, or logging) are rejected by default.
+fn is_pure_metal_stdlib_decl(mangled: &str) -> bool {
+    let Some(mut rest) = mangled.strip_prefix("_ZN5metal") else {
+        return false;
+    };
+    if let Some(after_fast) = rest.strip_prefix("4fast") {
+        rest = after_fast;
+    } else if let Some(after_precise) = rest.strip_prefix("7precise") {
+        rest = after_precise;
+    }
+    let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_end == 0 {
+        return false;
+    }
+    let Ok(len) = rest[..digits_end].parse::<usize>() else {
+        return false;
+    };
+    let after_len = &rest[digits_end..];
+    if !after_len.is_ascii() || after_len.len() < len {
+        return false;
+    }
+    let fn_name = &after_len[..len];
+    let suffix = &after_len[len..];
+    let valid_end = suffix.starts_with('E') || (fn_name == "as_type" && suffix.starts_with('I'));
+    if !valid_end {
+        return false;
+    }
+    matches!(
+        fn_name,
+        // Trig and inverse trig
+        "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "sinpi"
+            | "cospi"
+            | "tanpi"
+            | "asinpi"
+            | "acospi"
+            | "atanpi"
+            | "atan2pi"
+            // Hyperbolic
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "asinh"
+            | "acosh"
+            | "atanh"
+            // Exponential, logarithmic, power, roots
+            | "exp"
+            | "exp2"
+            | "exp10"
+            | "expm1"
+            | "log"
+            | "log2"
+            | "log10"
+            | "log1p"
+            | "pow"
+            | "powr"
+            | "pown"
+            | "sqrt"
+            | "rsqrt"
+            | "cbrt"
+            | "hypot"
+            | "ldexp"
+            | "ilogb"
+            | "divide"
+            // Rounding, remainder, FP manipulation
+            | "floor"
+            | "ceil"
+            | "round"
+            | "rint"
+            | "trunc"
+            | "fract"
+            | "fmod"
+            | "remainder"
+            | "copysign"
+            | "fma"
+            | "fdim"
+            | "nextafter"
+            // Abs, sign, clamp, mix, step, min, max, select
+            | "abs"
+            | "fabs"
+            | "absdiff"
+            | "sign"
+            | "min"
+            | "max"
+            | "fmin"
+            | "fmax"
+            | "min3"
+            | "max3"
+            | "median3"
+            | "clamp"
+            | "saturate"
+            | "mix"
+            | "step"
+            | "smoothstep"
+            | "select"
+            // Geometric / vector pure math
+            | "dot"
+            | "cross"
+            | "length"
+            | "length_squared"
+            | "distance"
+            | "distance_squared"
+            | "normalize"
+            | "faceforward"
+            | "reflect"
+            | "refract"
+            // Relational / FP classification
+            | "isfinite"
+            | "isinf"
+            | "isnan"
+            | "isnormal"
+            | "signbit"
+            | "all"
+            | "any"
+            | "isequal"
+            | "isnotequal"
+            | "isgreater"
+            | "isgreaterequal"
+            | "isless"
+            | "islessequal"
+            | "islessgreater"
+            | "isordered"
+            | "isunordered"
+            // Integer / bit manipulation / conversion
+            | "popcount"
+            | "clz"
+            | "ctz"
+            | "reverse_bits"
+            | "rotate"
+            | "extract_bits"
+            | "insert_bits"
+            | "mulhi"
+            | "mad24"
+            | "mul24"
+            | "addsat"
+            | "subsat"
+            | "as_type"
+    )
+}
+
+/// Returns `true` iff this is a standard non-atomic 4-arg `llvm.memcpy`/
+/// `llvm.memmove`/`llvm.memset` whose `isvolatile` flag (`args[3]`) is a
+/// constant zero (`false`).
+fn is_non_volatile_mem_intrinsic(name: &str, args: &[Operand]) -> bool {
+    if name.contains("atomic") || args.len() != 4 {
+        return false;
+    }
+    args[3]
+        .as_const()
+        .and_then(Constant::as_u128)
+        == Some(0)
+}
+
+fn is_pure_value_math_decl(module: &PsbModule, fid: FuncId) -> bool {
+    let f = module.func(fid);
+    if !f.is_declaration {
+        return false;
+    }
+    let name = f.name.as_str();
+    if name.starts_with("llvm.lifetime.")
+        || name.starts_with("llvm.dbg.")
+        || name == "llvm.assume"
+        || name.starts_with("llvm.experimental.noalias.")
+        || name.starts_with("llvm.invariant.")
+        || name.starts_with("llvm.prefetch")
+        || name.starts_with("llvm.var.annotation.")
+    {
+        return false;
+    }
+    is_pure_math_or_noop_decl(module, fid)
+}
+
+fn find_recursive_functions(
+    metrics: &CallGraphMetrics,
+) -> HashSet<FuncId> {
+    let mut rec = HashSet::new();
+    for &start in &metrics.reachable {
+        let mut seen = HashSet::new();
+        let mut stack: Vec<FuncId> = metrics
+            .direct_calls
+            .get(&start)
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default();
+        while let Some(u) = stack.pop() {
+            if u == start {
+                rec.insert(start);
+                break;
+            }
+            if !seen.insert(u) {
+                continue;
+            }
+            if let Some(callees) = metrics.direct_calls.get(&u) {
+                for &c in callees.keys() {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    rec
+}
+
+fn analyze_callee_effects(
+    module: &PsbModule,
+    metrics: &CallGraphMetrics,
+    recursive: &HashSet<FuncId>,
+) -> HashMap<FuncId, CalleeEffect> {
+    let mut effects: HashMap<FuncId, CalleeEffect> = HashMap::with_capacity(metrics.reachable.len());
+    for &fid in &metrics.reachable {
+        if recursive.contains(&fid) {
+            effects.insert(fid, CalleeEffect::Unknown);
+            continue;
+        }
+        let eff = summarize_single_callee(module, fid, &effects);
+        effects.insert(fid, eff);
+    }
+    effects
+}
+
+fn summarize_single_callee(
+    module: &PsbModule,
+    fid: FuncId,
+    callee_effects: &HashMap<FuncId, CalleeEffect>,
+) -> CalleeEffect {
+    let f = module.func(fid);
+    if f.is_declaration || f.blocks.is_empty() {
+        return CalleeEffect::Unknown;
+    }
+
+    // Track pointer provenance within `f`: LocalAlloca vs Params(mask) vs Other.
+    let mut orig: HashMap<ValueId, PtrOrig> = HashMap::new();
+    for (pi, p) in f.params.iter().enumerate() {
+        if module.ty(p.ty).is_pointer() {
+            let po = if pi < 64 {
+                PtrOrig::Params(1u64 << pi)
+            } else {
+                PtrOrig::Other
+            };
+            orig.insert(p.value, po);
+        }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let (Some(res), InstKind::Alloca { addrspace, .. }) = (inst.result, &inst.kind) {
+                orig.insert(
+                    res,
+                    if *addrspace == 3 {
+                        PtrOrig::Other
+                    } else {
+                        PtrOrig::LocalAlloca
+                    },
+                );
+            }
+        }
+    }
+
+    let lookup = |op: &Operand, map: &HashMap<ValueId, PtrOrig>| -> PtrOrig {
+        match op {
+            Operand::Value(v) => map.get(v).copied().unwrap_or(PtrOrig::Other),
+            Operand::Const(Constant::Null(_) | Constant::Undef(_) | Constant::Poison(_)) => {
+                PtrOrig::Bot
+            }
+            _ => PtrOrig::Other,
+        }
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                let Some(res) = inst.result else { continue };
+                if !module.ty(f.value_ty(res)).is_pointer() {
+                    continue;
+                }
+                let next = match &inst.kind {
+                    InstKind::Alloca { .. } => continue,
+                    InstKind::Gep { ptr, .. } | InstKind::Freeze { val: ptr, .. } => {
+                        lookup(ptr, &orig)
+                    }
+                    InstKind::Cast {
+                        op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                        val,
+                        ..
+                    } => lookup(val, &orig),
+                    InstKind::Phi { incoming, .. } => {
+                        let mut acc = PtrOrig::Bot;
+                        for (op, _) in incoming {
+                            acc = acc.join(lookup(op, &orig));
+                        }
+                        acc
+                    }
+                    InstKind::Select {
+                        true_val,
+                        false_val,
+                        ..
+                    } => lookup(true_val, &orig).join(lookup(false_val, &orig)),
+                    _ => PtrOrig::Other,
+                };
+                if orig.get(&res).copied() != Some(next) {
+                    orig.insert(res, next);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut written_params: u64 = 0;
+
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match &inst.kind {
+                InstKind::Load {
+                    volatile,
+                    atomic_ordering,
+                    ..
+                } => {
+                    if *volatile || atomic_ordering.is_some() {
+                        return CalleeEffect::Unknown;
+                    }
+                }
+                InstKind::Store {
+                    ptr,
+                    val,
+                    volatile,
+                    atomic_ordering,
+                    ..
+                } => {
+                    if *volatile || atomic_ordering.is_some() {
+                        return CalleeEffect::Unknown;
+                    }
+                    if lookup(val, &orig).param_mask() != 0 {
+                        return CalleeEffect::Unknown;
+                    }
+                    match lookup(ptr, &orig) {
+                        PtrOrig::LocalAlloca | PtrOrig::Bot => {}
+                        PtrOrig::Params(m) => written_params |= m,
+                        PtrOrig::Other => return CalleeEffect::Unknown,
+                    }
+                }
+                InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } | InstKind::Fence { .. } => {
+                    return CalleeEffect::Unknown;
+                }
+                InstKind::Cast { op, val, .. } => {
+                    if !matches!(op, CastOp::BitCast | CastOp::AddrSpaceCast)
+                        && lookup(val, &orig).param_mask() != 0
+                    {
+                        return CalleeEffect::Unknown;
+                    }
+                }
+                InstKind::InsertValue { elem, .. } | InstKind::InsertElement { elem, .. } => {
+                    if lookup(elem, &orig).param_mask() != 0 {
+                        return CalleeEffect::Unknown;
+                    }
+                }
+                InstKind::Call { callee, args, .. } => match callee {
+                    Callee::Indirect(_) => return CalleeEffect::Unknown,
+                    Callee::Direct(cid) => {
+                        let target = module.func(*cid);
+                        if !target.is_declaration {
+                            let Some(CalleeEffect::WritesOnlyParams {
+                                written_params: cw,
+                            }) = callee_effects.get(cid).copied()
+                            else {
+                                return CalleeEffect::Unknown;
+                            };
+                            for (ai, arg) in args.iter().enumerate() {
+                                if ai < 64 && (cw & (1u64 << ai)) != 0 {
+                                    match lookup(arg, &orig) {
+                                        PtrOrig::LocalAlloca | PtrOrig::Bot => {}
+                                        PtrOrig::Params(m) => written_params |= m,
+                                        PtrOrig::Other => return CalleeEffect::Unknown,
+                                    }
+                                }
+                            }
+                        } else if is_pure_math_or_noop_decl(module, *cid) {
+                            // Pure math or lifetime/debug intrinsic: no memory write.
+                        } else if (target.name.starts_with("llvm.memcpy.")
+                            || target.name.starts_with("llvm.memmove."))
+                            && is_non_volatile_mem_intrinsic(&target.name, args)
+                        {
+                            match lookup(&args[0], &orig) {
+                                PtrOrig::LocalAlloca | PtrOrig::Bot => {}
+                                PtrOrig::Params(m) => written_params |= m,
+                                PtrOrig::Other => return CalleeEffect::Unknown,
+                            }
+                        } else if target.name.starts_with("llvm.memset.")
+                            && is_non_volatile_mem_intrinsic(&target.name, args)
+                        {
+                            match lookup(&args[0], &orig) {
+                                PtrOrig::LocalAlloca | PtrOrig::Bot => {}
+                                PtrOrig::Params(m) => written_params |= m,
+                                PtrOrig::Other => return CalleeEffect::Unknown,
+                            }
+                        } else {
+                            return CalleeEffect::Unknown;
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        if let Terminator::Ret(Some(op)) = &bb.term
+            && lookup(op, &orig).param_mask() != 0
+        {
+            return CalleeEffect::Unknown;
+        }
+    }
+
+    CalleeEffect::WritesOnlyParams { written_params }
+}
+
+struct CallerAllocaInfo {
+    /// Maps each pointer SSA value derived strictly from a single non-shared
+    /// `Alloca` (via `Gep`/`BitCast`/`AddrSpaceCast`/`Freeze`) to that `Alloca`.
+    alloca_root: HashMap<ValueId, ValueId>,
+    /// Local allocas whose address escapes or is used in complex ways.
+    escaped: HashSet<ValueId>,
+    /// Non-escaped, non-GEP'd local allocas that have exactly one non-volatile,
+    /// non-atomic direct `Store` in the entire function (e.g. Clang's
+    /// `llvm.var.annotation`-pinned kernel parameter allocas), mapped to
+    /// `(store_bi, store_ii, store_ty, stored_val)`.
+    single_store_val: HashMap<ValueId, (usize, usize, TypeId, Operand)>,
+}
+
+impl CallerAllocaInfo {
+    fn compute(
+        module: &PsbModule,
+        func: &PsbFunction,
+        effects: &HashMap<FuncId, CalleeEffect>,
+    ) -> Self {
+        let mut alloca_root: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut escaped: HashSet<ValueId> = HashSet::new();
+
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let (Some(res), InstKind::Alloca { addrspace, .. }) = (inst.result, &inst.kind)
+                    && *addrspace != 3
+                {
+                    alloca_root.insert(res, res);
+                }
+            }
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    let Some(res) = inst.result else { continue };
+                    if alloca_root.contains_key(&res) {
+                        continue;
+                    }
+                    let src = match &inst.kind {
+                        InstKind::Gep { ptr, .. } => ptr,
+                        InstKind::Freeze { val, .. } => val,
+                        InstKind::Cast {
+                            op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                            val,
+                            ..
+                        } => val,
+                        _ => continue,
+                    };
+                    if let Operand::Value(v) = src
+                        && let Some(&root) = alloca_root.get(v)
+                    {
+                        alloca_root.insert(res, root);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let mark_op = |op: &Operand,
+                       alloca_root: &HashMap<ValueId, ValueId>,
+                       escaped: &mut HashSet<ValueId>| {
+            if let Operand::Value(v) = op
+                && let Some(&root) = alloca_root.get(v)
+            {
+                escaped.insert(root);
+            }
+        };
+
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match &inst.kind {
+                    InstKind::Alloca { .. }
+                    | InstKind::Gep { .. }
+                    | InstKind::Freeze { .. } => {}
+                    InstKind::Cast { op, val, .. } => {
+                        if !matches!(op, CastOp::BitCast | CastOp::AddrSpaceCast) {
+                            mark_op(val, &alloca_root, &mut escaped);
+                        }
+                    }
+                    InstKind::Load {
+                        ptr,
+                        volatile,
+                        atomic_ordering,
+                        ..
+                    } => {
+                        if *volatile || atomic_ordering.is_some() {
+                            mark_op(ptr, &alloca_root, &mut escaped);
+                        }
+                    }
+                    InstKind::Store {
+                        ptr,
+                        val,
+                        volatile,
+                        atomic_ordering,
+                        ..
+                    } => {
+                        mark_op(val, &alloca_root, &mut escaped);
+                        if *volatile || atomic_ordering.is_some() {
+                            mark_op(ptr, &alloca_root, &mut escaped);
+                        }
+                    }
+                    InstKind::Phi { incoming, .. } => {
+                        for (op, _) in incoming {
+                            mark_op(op, &alloca_root, &mut escaped);
+                        }
+                    }
+                    InstKind::Select {
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        mark_op(true_val, &alloca_root, &mut escaped);
+                        mark_op(false_val, &alloca_root, &mut escaped);
+                    }
+                    InstKind::Call { callee, args, .. } => {
+                        let safe_call = match callee {
+                            Callee::Direct(cid) => {
+                                let t = module.func(*cid);
+                                if !t.is_declaration {
+                                    matches!(
+                                        effects.get(cid),
+                                        Some(CalleeEffect::WritesOnlyParams { .. })
+                                    )
+                                } else {
+                                    is_pure_math_or_noop_decl(module, *cid)
+                                        || ((t.name.starts_with("llvm.memcpy.")
+                                            || t.name.starts_with("llvm.memmove.")
+                                            || t.name.starts_with("llvm.memset."))
+                                            && is_non_volatile_mem_intrinsic(&t.name, args))
+                                }
+                            }
+                            Callee::Indirect(_) => false,
+                        };
+                        if !safe_call {
+                            for arg in args {
+                                mark_op(arg, &alloca_root, &mut escaped);
+                            }
+                        }
+                    }
+                    _ => {
+                        inst.kind.visit_operands(|op| {
+                            mark_op(op, &alloca_root, &mut escaped);
+                        });
+                    }
+                }
+            }
+            bb.term.visit_operands(|op| {
+                mark_op(op, &alloca_root, &mut escaped);
+            });
+        }
+
+        let mut disqual_single: HashSet<ValueId> = HashSet::new();
+        let mut single_store: HashMap<ValueId, (usize, usize, TypeId, Operand)> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                match &inst.kind {
+                    InstKind::Alloca { .. } => {}
+                    InstKind::Gep { ptr, .. } => {
+                        if let Operand::Value(v) = ptr
+                            && let Some(&root) = alloca_root.get(v)
+                        {
+                            disqual_single.insert(root);
+                        }
+                    }
+                    InstKind::Store {
+                        ty,
+                        ptr,
+                        val,
+                        volatile,
+                        atomic_ordering,
+                        ..
+                    } => {
+                        if let Operand::Value(v) = ptr
+                            && let Some(&root) = alloca_root.get(v)
+                        {
+                            if *v != root
+                                || *volatile
+                                || atomic_ordering.is_some()
+                                || single_store.contains_key(&root)
+                            {
+                                disqual_single.insert(root);
+                            } else {
+                                single_store.insert(root, (bi, ii, *ty, val.clone()));
+                            }
+                        }
+                    }
+                    InstKind::Call { callee, args, .. } => {
+                        let is_meta_noop = match callee {
+                            Callee::Direct(cid) => {
+                                let t = module.func(*cid);
+                                t.is_declaration
+                                    && (t.name.starts_with("llvm.var.annotation.")
+                                        || t.name.starts_with("llvm.lifetime.")
+                                        || t.name.starts_with("llvm.dbg.")
+                                        || t.name.starts_with("llvm.invariant."))
+                            }
+                            Callee::Indirect(_) => false,
+                        };
+                        if !is_meta_noop {
+                            for arg in args {
+                                if let Operand::Value(v) = arg
+                                    && let Some(&root) = alloca_root.get(v)
+                                {
+                                    disqual_single.insert(root);
+                                }
+                            }
+                        }
+                    }
+                    InstKind::Load { .. } | InstKind::Cast { .. } | InstKind::Freeze { .. } => {}
+                    _ => {
+                        inst.kind.visit_operands(|op| {
+                            if let Operand::Value(v) = op
+                                && let Some(&root) = alloca_root.get(v)
+                            {
+                                disqual_single.insert(root);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        single_store.retain(|root, _| !escaped.contains(root) && !disqual_single.contains(root));
+
+        Self {
+            alloca_root,
+            escaped,
+            single_store_val: single_store,
+        }
+    }
+
+    fn non_escaped_root(&self, op: &Operand) -> Option<ValueId> {
+        let Operand::Value(v) = op else {
+            return None;
+        };
+        let &root = self.alloca_root.get(v)?;
+        if self.escaped.contains(&root) {
+            None
+        } else {
+            Some(root)
+        }
+    }
+}
+
+struct InLoopStorePlan {
+    pre_store_idx: usize,
+    ptr: Operand,
+    ty: TypeId,
+    align: u32,
+    vals: Vec<Operand>,
+}
+
+struct RerollGroupPlan {
+    callee_id: FuncId,
+    call_indices: Vec<usize>,
+    pre_loop_indices: Vec<usize>,
+    post_loop_indices: Vec<usize>,
+    in_loop_stores: Vec<InLoopStorePlan>,
+    removed_pre_indices: HashSet<usize>,
+}
+
+/// Reroll repeated independent calls to the same eligible callee inside a
+/// single basic block (e.g. Cycles's 3-channel R/G/B `fresnel_iridescence_channel`
+/// triples and repeated noise/cell helpers) into a compact N-iteration SSA loop.
+///
+/// Unlike state-machine call-site merging, same-block rerolling introduces zero
+/// `PrivateScratch` allocas and emits a single canonical countable loop marked
+/// `LoopControl::DONT_UNROLL` during SPIR-V emission so Mesa NIR keeps one copy
+/// of the callee body.
+pub fn reroll_same_block_calls(
+    module: &mut PsbModule,
+    kernel_id: FuncId,
+) -> Result<usize, TranslateError> {
+    let metrics = compute_call_graph_metrics(module, kernel_id);
+    let recursive = find_recursive_functions(&metrics);
+    let effects = analyze_callee_effects(module, &metrics, &recursive);
+
+    let mut eligible: HashSet<FuncId> = HashSet::new();
+    for &fid in &metrics.reachable {
+        if recursive.contains(&fid) {
+            continue;
+        }
+        let f = module.func(fid);
+        if f.is_declaration || f.blocks.is_empty() {
+            continue;
+        }
+        if !matches!(
+            effects.get(&fid),
+            Some(CalleeEffect::WritesOnlyParams { .. })
+        ) {
+            continue;
+        }
+        let inl = metrics.inlined_size.get(&fid).copied().unwrap_or(0);
+        if !(inl >= REROLL_MIN_CALLEE_INSTS
+            || (f.is_noinline && inl >= REROLL_MIN_NOINLINE_INSTS))
+        {
+            continue;
+        }
+        let ret_ok = matches!(module.ty(f.ret_ty), LlvmType::Void)
+            || is_rerollable_val_ty(module, f.ret_ty);
+        if !ret_ok {
+            continue;
+        }
+        eligible.insert(fid);
+    }
+
+    if eligible.is_empty() {
+        return Ok(0);
+    }
+
+    let i32_ty = module.get_or_intern_type(LlvmType::Integer(32));
+    let i1_ty = module.get_or_intern_type(LlvmType::Integer(1));
+    let mut total_rerolled = 0usize;
+
+    for &caller_id in &metrics.reachable {
+        let has_candidate = module.func(caller_id).blocks.iter().any(|bb| {
+            let mut counts: HashMap<FuncId, usize> = HashMap::new();
+            for inst in &bb.insts {
+                if let InstKind::Call {
+                    callee: Callee::Direct(cid),
+                    ..
+                } = &inst.kind
+                    && eligible.contains(cid)
+                {
+                    let c = counts.entry(*cid).or_insert(0);
+                    *c += 1;
+                    if *c >= REROLL_MIN_GROUP {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        if !has_candidate {
+            continue;
+        }
+
+        let mut alloca_info = CallerAllocaInfo::compute(module, module.func(caller_id), &effects);
+        let mut func_changed = false;
+        let mut bi = 0usize;
+        while bi < module.func(caller_id).blocks.len() {
+            if let Some(plan) =
+                find_reroll_group_in_block(module, caller_id, bi, &eligible, &effects, &alloca_info)
+            {
+                apply_reroll_group(module, caller_id, bi, plan, i32_ty, i1_ty);
+                total_rerolled += 1;
+                func_changed = true;
+                alloca_info = CallerAllocaInfo::compute(module, module.func(caller_id), &effects);
+            } else {
+                bi += 1;
+            }
+        }
+
+        if func_changed {
+            verify_function(module.func(caller_id))?;
+        }
+    }
+
+    Ok(total_rerolled)
+}
+
+fn find_reroll_group_in_block(
+    module: &PsbModule,
+    caller_id: FuncId,
+    bi: usize,
+    eligible: &HashSet<FuncId>,
+    effects: &HashMap<FuncId, CalleeEffect>,
+    alloca_info: &CallerAllocaInfo,
+) -> Option<RerollGroupPlan> {
+    let func = module.func(caller_id);
+    let bb = &func.blocks[bi];
+
+    // Collect eligible calls grouped by callee in source order.
+    let mut by_callee: Vec<(FuncId, Vec<usize>)> = Vec::new();
+    let mut callee_pos: HashMap<FuncId, usize> = HashMap::new();
+    for (ii, inst) in bb.insts.iter().enumerate() {
+        if let InstKind::Call {
+            callee: Callee::Direct(cid),
+            ..
+        } = &inst.kind
+            && eligible.contains(cid)
+            && *cid != caller_id
+        {
+            if let Some(&pos) = callee_pos.get(cid) {
+                by_callee[pos].1.push(ii);
+            } else {
+                callee_pos.insert(*cid, by_callee.len());
+                by_callee.push((*cid, vec![ii]));
+            }
+        }
+    }
+
+    for (callee_id, all_indices) in by_callee {
+        if all_indices.len() < REROLL_MIN_GROUP {
+            continue;
+        }
+        // Try maximal contiguous runs of calls to `callee_id` that share
+        // identical pointer-typed arguments (bounded by `REROLL_MAX_GROUP`).
+        let mut start = 0usize;
+        while start + REROLL_MIN_GROUP <= all_indices.len() {
+            let mut end = start + 1;
+            while end < all_indices.len() && (end - start) < REROLL_MAX_GROUP {
+                if calls_have_same_ptr_args(
+                    module,
+                    func,
+                    alloca_info,
+                    &bb.insts[all_indices[start]],
+                    &bb.insts[all_indices[end]],
+                    callee_id,
+                ) {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            // Try the largest valid prefix of `all_indices[start..end]`.
+            for len in (REROLL_MIN_GROUP..=(end - start)).rev() {
+                let slice = &all_indices[start..start + len];
+                if let Some(plan) = try_plan_reroll_group(
+                    module,
+                    func,
+                    bb,
+                    callee_id,
+                    slice,
+                    effects,
+                    alloca_info,
+                ) {
+                    return Some(plan);
+                }
+            }
+            start = end;
+        }
+    }
+    None
+}
+
+fn strip_ptr_casts<'a>(
+    func: &'a PsbFunction,
+    alloca_info: &'a CallerAllocaInfo,
+    mut op: &'a Operand,
+) -> &'a Operand {
+    let mut depth = 0usize;
+    while depth < 8 {
+        let Operand::Value(v) = op else {
+            break;
+        };
+        let mut found = None;
+        'outer: for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if inst.result == Some(*v) {
+                    match &inst.kind {
+                        InstKind::Cast {
+                            op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                            val,
+                            ..
+                        }
+                        | InstKind::Freeze { val, .. } => {
+                            found = Some(val);
+                        }
+                        InstKind::Load {
+                            ty,
+                            ptr: Operand::Value(ap),
+                            volatile: false,
+                            atomic_ordering: None,
+                            ..
+                        } => {
+                            if let Some((sbi, sii, sty, sval)) = alloca_info.single_store_val.get(ap)
+                                && sty == ty
+                                && ((*sbi == 0 && bi != 0) || (*sbi == bi && *sii < ii))
+                            {
+                                found = Some(sval);
+                            }
+                        }
+                        _ => {}
+                    }
+                    break 'outer;
+                }
+            }
+        }
+        if let Some(next) = found {
+            op = next;
+            depth += 1;
+        } else {
+            break;
+        }
+    }
+    op
+}
+
+fn calls_have_same_ptr_args(
+    module: &PsbModule,
+    caller: &PsbFunction,
+    alloca_info: &CallerAllocaInfo,
+    inst_a: &Inst,
+    inst_b: &Inst,
+    callee_id: FuncId,
+) -> bool {
+    let (
+        InstKind::Call { args: args_a, .. },
+        InstKind::Call { args: args_b, .. },
+    ) = (&inst_a.kind, &inst_b.kind)
+    else {
+        return false;
+    };
+    if args_a.len() != args_b.len() {
+        return false;
+    }
+    let callee = module.func(callee_id);
+    if args_a.len() != callee.params.len() {
+        return false;
+    }
+    for (ai, p) in callee.params.iter().enumerate() {
+        if module.ty(p.ty).is_pointer()
+            && strip_ptr_casts(caller, alloca_info, &args_a[ai])
+                != strip_ptr_casts(caller, alloca_info, &args_b[ai])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn try_plan_reroll_group(
+    module: &PsbModule,
+    func: &PsbFunction,
+    bb: &BasicBlock,
+    callee_id: FuncId,
+    call_indices: &[usize],
+    effects: &HashMap<FuncId, CalleeEffect>,
+    alloca_info: &CallerAllocaInfo,
+) -> Option<RerollGroupPlan> {
+    let n = call_indices.len();
+    if !(REROLL_MIN_GROUP..=REROLL_MAX_GROUP).contains(&n) {
+        return None;
+    }
+    let Some(CalleeEffect::WritesOnlyParams { written_params }) = effects.get(&callee_id).copied()
+    else {
+        return None;
+    };
+    let callee = module.func(callee_id);
+
+    // Gather per-call args & check non-pointer varying arg types.
+    let mut call_args: Vec<&[Operand]> = Vec::with_capacity(n);
+    for &ci in call_indices {
+        let InstKind::Call { args, .. } = &bb.insts[ci].kind else {
+            return None;
+        };
+        if args.len() != callee.params.len() {
+            return None;
+        }
+        call_args.push(args.as_slice());
+    }
+
+    let mut callee_passed_allocas: HashSet<ValueId> = HashSet::new();
+    let mut callee_written_allocas: HashSet<ValueId> = HashSet::new();
+    let mut callee_writes_non_local = false;
+
+    for (ai, param) in callee.params.iter().enumerate() {
+        let pty = param.ty;
+        if module.ty(pty).is_pointer() {
+            let arg0 = &call_args[0][ai];
+            let canon0 = strip_ptr_casts(func, alloca_info, arg0);
+            if call_args[1..]
+                .iter()
+                .any(|a| strip_ptr_casts(func, alloca_info, &a[ai]) != canon0)
+            {
+                return None;
+            }
+            if let Some(root) = alloca_info.non_escaped_root(arg0) {
+                callee_passed_allocas.insert(root);
+                if ai < 64 && (written_params & (1u64 << ai)) != 0 {
+                    callee_written_allocas.insert(root);
+                }
+            } else if ai < 64 && (written_params & (1u64 << ai)) != 0 && !is_null_const(arg0) {
+                callee_writes_non_local = true;
+            }
+        } else {
+            let varies = call_args[1..].iter().any(|a| a[ai] != call_args[0][ai]);
+            if varies && !is_rerollable_val_ty(module, pty) {
+                return None;
+            }
+        }
+    }
+
+    // Match per-call `byval` setup stores to read-only passed non-escaped allocas.
+    // Pattern: before each call `k`, `store ty %val_k, ptr %byval_ptr` with identical
+    // `(ptr, ty, align)` where `ptr` is a read-only passed non-escaped local alloca.
+    let mut in_loop_stores: Vec<InLoopStorePlan> = Vec::new();
+    let mut matched_span_store_indices: HashSet<usize> = HashSet::new();
+    let mut removed_pre_indices: HashSet<usize> = HashSet::new();
+    let mut in_loop_store_allocas: HashSet<ValueId> = HashSet::new();
+
+    if !callee_passed_allocas.is_empty() {
+        // Scan interval (call_0..call_1) for candidate byval stores.
+        let mut candidates: Vec<(usize, ValueId, Operand, TypeId, u32, Operand)> = Vec::new();
+        for ii in (call_indices[0] + 1)..call_indices[1] {
+            if let InstKind::Store {
+                ty,
+                ptr,
+                val,
+                align,
+                volatile: false,
+                atomic_ordering: None,
+            } = &bb.insts[ii].kind
+                && let Some(root) = alloca_info.non_escaped_root(ptr)
+                && callee_passed_allocas.contains(&root)
+                && !callee_written_allocas.contains(&root)
+                && is_rerollable_val_ty(module, *ty)
+            {
+                candidates.push((ii, root, ptr.clone(), *ty, *align, val.clone()));
+            }
+        }
+
+        // Deduplicate keys; only keep keys that occur once per interval (1..n)
+        // and have a clean matching pre-store before `call_indices[0]`.
+        let mut seen_keys: Vec<(Operand, TypeId, u32)> = Vec::new();
+        for (idx1, root, ptr, ty, align, val1) in candidates {
+            if in_loop_stores.len() >= REROLL_MAX_IN_LOOP_STORES {
+                break;
+            }
+            let key = (ptr.clone(), ty, align);
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            seen_keys.push(key);
+
+            // Check interval 1 has only this one store to `root` (including any
+            // GEP/bitcast derived from `root`).
+            let count_in_1 = ((call_indices[0] + 1)..call_indices[1])
+                .filter(|&ii| {
+                    matches!(
+                        &bb.insts[ii].kind,
+                        InstKind::Store { ptr: p, .. }
+                            if alloca_info.non_escaped_root(p) == Some(root)
+                    )
+                })
+                .count();
+            if count_in_1 != 1 {
+                continue;
+            }
+
+            // Scan backward before `call_indices[0]` for matching `k == 0` store.
+            let mut pre_match: Option<(usize, Operand)> = None;
+            for ii in (0..call_indices[0]).rev() {
+                match &bb.insts[ii].kind {
+                    InstKind::Phi { .. }
+                    | InstKind::AtomicRmw { .. }
+                    | InstKind::CmpXchg { .. }
+                    | InstKind::Fence { .. } => break,
+                    InstKind::Call {
+                        callee: Callee::Direct(cid),
+                        ..
+                    } if is_pure_value_math_decl(module, *cid) => {}
+                    InstKind::Call { .. } => break,
+                    InstKind::Load { ptr: lp, .. } => {
+                        if alloca_info.non_escaped_root(lp) == Some(root) {
+                            break;
+                        }
+                    }
+                    InstKind::Store {
+                        ty: st,
+                        ptr: sp,
+                        val: sv,
+                        align: sa,
+                        volatile: false,
+                        atomic_ordering: None,
+                    } if sp == &ptr && *st == ty && *sa == align => {
+                        pre_match = Some((ii, sv.clone()));
+                        break;
+                    }
+                    InstKind::Store { ptr: sp, .. } => {
+                        if alloca_info.non_escaped_root(sp) == Some(root) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some((pre_idx, val0)) = pre_match else {
+                continue;
+            };
+
+            // Match intervals `k = 2..n`.
+            let mut vals = Vec::with_capacity(n);
+            vals.push(val0);
+            vals.push(val1);
+            let mut span_idxs = vec![idx1];
+            let mut all_matched = true;
+            for k in 2..n {
+                let mut found: Option<(usize, Operand)> = None;
+                let mut bad = false;
+                for ii in (call_indices[k - 1] + 1)..call_indices[k] {
+                    if let InstKind::Store {
+                        ty: st,
+                        ptr: sp,
+                        val: sv,
+                        align: sa,
+                        volatile,
+                        atomic_ordering,
+                    } = &bb.insts[ii].kind
+                        && alloca_info.non_escaped_root(sp) == Some(root)
+                    {
+                        if !*volatile
+                            && atomic_ordering.is_none()
+                            && sp == &ptr
+                            && *st == ty
+                            && *sa == align
+                            && found.is_none()
+                        {
+                            found = Some((ii, sv.clone()));
+                        } else {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    all_matched = false;
+                    break;
+                }
+                if let Some((ik, vk)) = found {
+                    span_idxs.push(ik);
+                    vals.push(vk);
+                } else {
+                    all_matched = false;
+                    break;
+                }
+            }
+
+            if all_matched {
+                removed_pre_indices.insert(pre_idx);
+                for si in span_idxs {
+                    matched_span_store_indices.insert(si);
+                }
+                in_loop_store_allocas.insert(root);
+                in_loop_stores.push(InLoopStorePlan {
+                    pre_store_idx: pre_idx,
+                    ptr,
+                    ty,
+                    align,
+                    vals,
+                });
+            }
+        }
+    }
+
+    // Partition all intervening instructions in `(call_0 + 1)..call_{n-1}` into
+    // `pre_loop` (independent of call results, hoisted before loop) and
+    // `post_loop` (dependent on call results or stores to isolated local allocas,
+    // sunk after loop).
+    let call_idx_set: HashSet<usize> = call_indices.iter().copied().collect();
+    let mut post_vals: HashSet<ValueId> = HashSet::new();
+    for &ci in call_indices {
+        if let Some(res) = bb.insts[ci].result {
+            post_vals.insert(res);
+        }
+    }
+
+    let mut pre_loop_indices: Vec<usize> = Vec::new();
+    let mut post_loop_indices: Vec<usize> = Vec::new();
+    let mut post_store_allocas: HashSet<ValueId> = HashSet::new();
+    let mut hoisted_load_allocas: Vec<Option<ValueId>> = Vec::new();
+
+    for ii in (call_indices[0] + 1)..call_indices[n - 1] {
+        if call_idx_set.contains(&ii) || matched_span_store_indices.contains(&ii) {
+            continue;
+        }
+        let inst = &bb.insts[ii];
+        let mut uses_post = false;
+        inst.kind.visit_operands(|op| {
+            if let Operand::Value(v) = op
+                && post_vals.contains(v)
+            {
+                uses_post = true;
+            }
+        });
+
+        match &inst.kind {
+            InstKind::BinOp { .. }
+            | InstKind::UnOp { .. }
+            | InstKind::Cast { .. }
+            | InstKind::ICmp { .. }
+            | InstKind::FCmp { .. }
+            | InstKind::Select { .. }
+            | InstKind::Gep { .. }
+            | InstKind::ExtractElement { .. }
+            | InstKind::InsertElement { .. }
+            | InstKind::ShuffleVector { .. }
+            | InstKind::ExtractValue { .. }
+            | InstKind::InsertValue { .. }
+            | InstKind::Freeze { .. } => {
+                if uses_post {
+                    post_loop_indices.push(ii);
+                    if let Some(r) = inst.result {
+                        post_vals.insert(r);
+                    }
+                } else {
+                    pre_loop_indices.push(ii);
+                }
+            }
+            InstKind::Call {
+                callee: Callee::Direct(cid),
+                ..
+            } if is_pure_value_math_decl(module, *cid) => {
+                if uses_post {
+                    post_loop_indices.push(ii);
+                    if let Some(r) = inst.result {
+                        post_vals.insert(r);
+                    }
+                } else {
+                    pre_loop_indices.push(ii);
+                }
+            }
+            InstKind::Load {
+                ptr,
+                volatile: false,
+                atomic_ordering: None,
+                ..
+            } => {
+                if uses_post {
+                    return None;
+                }
+                let load_root = alloca_info.non_escaped_root(ptr);
+                if let Some(root) = load_root {
+                    if callee_written_allocas.contains(&root)
+                        || in_loop_store_allocas.contains(&root)
+                        || post_store_allocas.contains(&root)
+                    {
+                        return None;
+                    }
+                } else if callee_writes_non_local {
+                    return None;
+                }
+                hoisted_load_allocas.push(load_root);
+                pre_loop_indices.push(ii);
+            }
+            InstKind::Store {
+                ptr,
+                volatile: false,
+                atomic_ordering: None,
+                ..
+            } => {
+                let root = alloca_info.non_escaped_root(ptr)?;
+                if callee_passed_allocas.contains(&root)
+                    || in_loop_store_allocas.contains(&root)
+                {
+                    return None;
+                }
+                post_store_allocas.insert(root);
+                post_loop_indices.push(ii);
+            }
+            _ => return None,
+        }
+    }
+
+    // Verify no hoisted load reads an alloca written by any sunk post-loop store.
+    for lr in hoisted_load_allocas {
+        if let Some(root) = lr
+            && post_store_allocas.contains(&root)
+        {
+            return None;
+        }
+    }
+
+    // Verify no call argument depends on any call result or post-loop instruction.
+    for args in &call_args {
+        for arg in *args {
+            if let Operand::Value(v) = arg
+                && post_vals.contains(v)
+            {
+                return None;
+            }
+        }
+    }
+
+    // Verify no `in_loop_store` ptr or value depends on any post-loop value.
+    for ils in &in_loop_stores {
+        if let Operand::Value(v) = &ils.ptr
+            && post_vals.contains(v)
+        {
+            return None;
+        }
+        for val in &ils.vals {
+            if let Operand::Value(v) = val
+                && post_vals.contains(v)
+            {
+                return None;
+            }
+        }
+        // Sanity check that `pre_store_idx` is still before `call_indices[0]`.
+        if ils.pre_store_idx >= call_indices[0] {
+            return None;
+        }
+    }
+
+    Some(RerollGroupPlan {
+        callee_id,
+        call_indices: call_indices.to_vec(),
+        pre_loop_indices,
+        post_loop_indices,
+        in_loop_stores,
+        removed_pre_indices,
+    })
+}
+
+fn apply_reroll_group(
+    module: &mut PsbModule,
+    caller_id: FuncId,
+    bi: usize,
+    plan: RerollGroupPlan,
+    i32_ty: TypeId,
+    i1_ty: TypeId,
+) {
+    let callee_fn_ty = module.func(plan.callee_id).fn_ty;
+    let callee_ret_ty = module.func(plan.callee_id).ret_ty;
+    let callee_param_tys: Vec<TypeId> = module
+        .func(plan.callee_id)
+        .params
+        .iter()
+        .map(|p| p.ty)
+        .collect();
+    let callee_param_is_ptr: Vec<bool> = callee_param_tys
+        .iter()
+        .map(|&pty| module.ty(pty).is_pointer())
+        .collect();
+    let ret_is_void = matches!(module.ty(callee_ret_ty), LlvmType::Void);
+
+    let caller = module.func_mut(caller_id);
+    let orig_bb_id = caller.blocks[bi].id;
+    let orig_insts = std::mem::take(&mut caller.blocks[bi].insts);
+    let orig_term = std::mem::replace(&mut caller.blocks[bi].term, Terminator::Unreachable);
+
+    let n = plan.call_indices.len();
+    let first_call = plan.call_indices[0];
+    let last_call = plan.call_indices[n - 1];
+
+    // Collect per-call args, results, and arg_aligns from `orig_insts`.
+    let mut call_args: Vec<Vec<Operand>> = Vec::with_capacity(n);
+    let mut call_results: Vec<Option<ValueId>> = Vec::with_capacity(n);
+    let mut merged_aligns = [u32::MAX; 2];
+    for &ci in &plan.call_indices {
+        let InstKind::Call {
+            args, arg_aligns, ..
+        } = &orig_insts[ci].kind
+        else {
+            unreachable!();
+        };
+        call_args.push(args.clone());
+        call_results.push(orig_insts[ci].result);
+        for k in 0..2 {
+            merged_aligns[k] = merged_aligns[k].min(arg_aligns[k]);
+        }
+    }
+    for a in &mut merged_aligns {
+        if *a == u32::MAX {
+            *a = 0;
+        }
+    }
+
+    // Build preheader instructions: `0..first_call` (minus matched `k == 0` byval stores)
+    // followed by `pre_loop_indices` in original order.
+    let mut pre_insts: Vec<Inst> =
+        Vec::with_capacity(first_call + plan.pre_loop_indices.len());
+    for (ii, inst) in orig_insts.iter().enumerate().take(first_call) {
+        if !plan.removed_pre_indices.contains(&ii) {
+            pre_insts.push(inst.clone());
+        }
+    }
+    for &ii in &plan.pre_loop_indices {
+        pre_insts.push(orig_insts[ii].clone());
+    }
+
+    // Build exit block instructions: `post_loop_indices` followed by `(last_call + 1)..`.
+    let mut exit_insts: Vec<Inst> =
+        Vec::with_capacity(plan.post_loop_indices.len() + orig_insts.len() - last_call);
+    for &ii in &plan.post_loop_indices {
+        exit_insts.push(orig_insts[ii].clone());
+    }
+    for inst in orig_insts.into_iter().skip(last_call + 1) {
+        exit_insts.push(inst);
+    }
+
+    let loop_hdr_id = BlockId(caller.blocks.len() as u32);
+    let exit_bb_id = BlockId((caller.blocks.len() + 1) as u32);
+
+    // Install `pre_insts` back into `caller.blocks[bi]` BEFORE updating Phi
+    // incoming edges so self-loop Phis in `orig_bb_id` also get `orig_bb_id -> exit_bb_id`.
+    caller.blocks[bi].insts = pre_insts;
+    caller.blocks[bi].term = Terminator::Br(loop_hdr_id);
+
+    // Update all existing Phi incoming references `orig_bb_id -> exit_bb_id`
+    // before pushing `loop_hdr` (whose Phis intentionally reference `orig_bb_id`).
+    for bb in &mut caller.blocks {
+        for inst in &mut bb.insts {
+            if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                for (_, inc_bb) in incoming.iter_mut() {
+                    if *inc_bb == orig_bb_id {
+                        *inc_bb = exit_bb_id;
+                    }
+                }
+            }
+        }
+    }
+
+    // Allocate loop SSA values.
+    let iter_phi = caller.alloc_value(i32_ty);
+    let next_iter = caller.alloc_value(i32_ty);
+
+    let mut loop_insts: Vec<Inst> = Vec::new();
+    // 1. Loop counter Phi.
+    loop_insts.push(Inst {
+        result: Some(iter_phi),
+        kind: InstKind::Phi {
+            ty: i32_ty,
+            incoming: vec![
+                (
+                    Operand::Const(Constant::Int {
+                        ty: i32_ty,
+                        value: 0,
+                    }),
+                    orig_bb_id,
+                ),
+                (Operand::Value(next_iter), loop_hdr_id),
+            ],
+        },
+    });
+
+    // 2. Result accumulator Phis for iterations `0..(n - 1)` whose results are used.
+    let mut acc_phis: Vec<Option<ValueId>> = vec![None; n.saturating_sub(1)];
+    if !ret_is_void {
+        for k in 0..(n - 1) {
+            if let Some(orig_res) = call_results[k] {
+                let acc = caller.alloc_value(callee_ret_ty);
+                acc_phis[k] = Some(acc);
+                loop_insts.push(Inst {
+                    result: Some(acc),
+                    kind: InstKind::Phi {
+                        ty: callee_ret_ty,
+                        incoming: vec![
+                            (Operand::Const(Constant::Undef(callee_ret_ty)), orig_bb_id),
+                            (Operand::Value(orig_res), loop_hdr_id),
+                        ],
+                    },
+                });
+            }
+        }
+    }
+
+    // 3. Emit `cmp_k = (iter == k)` once for each `k in 0..(n - 1)`.
+    let mut cmps: Vec<ValueId> = Vec::with_capacity(n.saturating_sub(1));
+    for k in 0..(n - 1) {
+        let cmp_v = caller.alloc_value(i1_ty);
+        loop_insts.push(Inst {
+            result: Some(cmp_v),
+            kind: InstKind::ICmp {
+                pred: ICmpPred::Eq,
+                ty: i1_ty,
+                lhs: Operand::Value(iter_phi),
+                rhs: Operand::Const(Constant::Int {
+                    ty: i32_ty,
+                    value: k as u128,
+                }),
+            },
+        });
+        cmps.push(cmp_v);
+    }
+
+    // Helper to build a Select chain over `vals[0..n]` using `cmps`.
+    let build_select_chain = |caller: &mut PsbFunction,
+                              loop_insts: &mut Vec<Inst>,
+                              ty: TypeId,
+                              vals: &[Operand],
+                              cmps: &[ValueId]|
+     -> Operand {
+        if vals.iter().all(|v| v == &vals[0]) {
+            return vals[0].clone();
+        }
+        // Shortcut: `i32` argument equal to `[0, 1, ..., n-1]` uses `iter_phi` directly.
+        if ty == i32_ty
+            && vals.iter().enumerate().all(|(k, op)| {
+                matches!(op, Operand::Const(Constant::Int { value, .. }) if *value == k as u128)
+            })
+        {
+            return Operand::Value(iter_phi);
+        }
+        let mut cur = vals[n - 1].clone();
+        for k in (0..(n - 1)).rev() {
+            if vals[k] == cur {
+                continue;
+            }
+            let sel = caller.alloc_value(ty);
+            loop_insts.push(Inst {
+                result: Some(sel),
+                kind: InstKind::Select {
+                    ty,
+                    cond: Operand::Value(cmps[k]),
+                    true_val: vals[k].clone(),
+                    false_val: cur,
+                },
+            });
+            cur = Operand::Value(sel);
+        }
+        cur
+    };
+
+    // 4. Select varying non-pointer call arguments (pointer arguments are
+    // canonicalized to `call_args[0][ai]`, which dominates the loop).
+    let mut loop_args: Vec<Operand> = Vec::with_capacity(callee_param_tys.len());
+    for (ai, &pty) in callee_param_tys.iter().enumerate() {
+        if callee_param_is_ptr[ai] {
+            loop_args.push(call_args[0][ai].clone());
+        } else {
+            let col: Vec<Operand> = call_args.iter().map(|a| a[ai].clone()).collect();
+            let arg_op = build_select_chain(caller, &mut loop_insts, pty, &col, &cmps);
+            loop_args.push(arg_op);
+        }
+    }
+
+    // 5. Emit matched `in_loop_stores` (`byval` copies) right before the Call.
+    for ils in &plan.in_loop_stores {
+        let val_op = build_select_chain(caller, &mut loop_insts, ils.ty, &ils.vals, &cmps);
+        loop_insts.push(Inst {
+            result: None,
+            kind: InstKind::Store {
+                ty: ils.ty,
+                ptr: ils.ptr.clone(),
+                val: val_op,
+                align: ils.align,
+                volatile: false,
+                atomic_ordering: None,
+            },
+        });
+    }
+
+    // 6. Emit the single shared Call.
+    let any_res_used = !ret_is_void && call_results.iter().any(Option::is_some);
+    let call_res_val = if any_res_used {
+        Some(call_results[n - 1].unwrap_or_else(|| caller.alloc_value(callee_ret_ty)))
+    } else {
+        None
+    };
+    loop_insts.push(Inst {
+        result: call_res_val,
+        kind: InstKind::Call {
+            callee: Callee::Direct(plan.callee_id),
+            fn_ty: callee_fn_ty,
+            ret_ty: callee_ret_ty,
+            args: loop_args,
+            arg_aligns: merged_aligns,
+            is_tail: false,
+        },
+    });
+
+    // 7. Capture iteration `0..(n - 1)` results into their original SSA ValueIds.
+    if let Some(crv) = call_res_val {
+        for k in 0..(n - 1) {
+            if let (Some(orig_res), Some(acc)) = (call_results[k], acc_phis[k]) {
+                loop_insts.push(Inst {
+                    result: Some(orig_res),
+                    kind: InstKind::Select {
+                        ty: callee_ret_ty,
+                        cond: Operand::Value(cmps[k]),
+                        true_val: Operand::Value(crv),
+                        false_val: Operand::Value(acc),
+                    },
+                });
+            }
+        }
+    }
+
+    // 8. Loop increment and exit condition.
+    loop_insts.push(Inst {
+        result: Some(next_iter),
+        kind: InstKind::BinOp {
+            op: BinOp::Add,
+            ty: i32_ty,
+            lhs: Operand::Value(iter_phi),
+            rhs: Operand::Const(Constant::Int {
+                ty: i32_ty,
+                value: 1,
+            }),
+            flags: 0,
+        },
+    });
+    let done_cmp = caller.alloc_value(i1_ty);
+    loop_insts.push(Inst {
+        result: Some(done_cmp),
+        kind: InstKind::ICmp {
+            pred: ICmpPred::Eq,
+            ty: i1_ty,
+            lhs: Operand::Value(next_iter),
+            rhs: Operand::Const(Constant::Int {
+                ty: i32_ty,
+                value: n as u128,
+            }),
+        },
+    });
+
+    // Append loop header and exit blocks (preheader was already installed above).
+    caller.blocks.push(BasicBlock {
+        id: loop_hdr_id,
+        insts: loop_insts,
+        term: Terminator::CondBr {
+            cond: Operand::Value(done_cmp),
+            true_bb: exit_bb_id,
+            false_bb: loop_hdr_id,
+        },
+    });
+    caller.blocks.push(BasicBlock {
+        id: exit_bb_id,
+        insts: exit_insts,
+        term: orig_term,
+    });
 }
 
 /// Inline a callee `callee_id` that is called at exactly one site in `caller_id`.

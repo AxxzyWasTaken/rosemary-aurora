@@ -1154,15 +1154,17 @@ impl MustCtxState {
         off: i64,
         next: RoState,
     ) -> bool {
-        if next == RoState::Bot || root_dirty.contains(&root) {
+        if root_dirty.contains(&root) {
             return false;
         }
-        if !map.contains_key(&(root, off))
-            && map.keys().filter(|&&(r, _)| r == root).count() >= MAX_TRACKED_OFFSETS_PER_ROOT
-        {
-            return root_dirty.insert(root);
+        if !map.contains_key(&(root, off)) {
+            if map.keys().filter(|&&(r, _)| r == root).count() >= MAX_TRACKED_OFFSETS_PER_ROOT {
+                return root_dirty.insert(root);
+            }
+            map.insert((root, off), next);
+            return true;
         }
-        let e = map.entry((root, off)).or_insert(RoState::Bot);
+        let e = map.get_mut(&(root, off)).unwrap();
         let j = e.join(next);
         if j != *e {
             *e = j;
@@ -1231,6 +1233,16 @@ impl MustCtxState {
         self.non_ptr_writes.get(&root).is_some_and(|rs| {
             rs.iter()
                 .any(|&(lo, hi)| lo < end && hi > off)
+        })
+    }
+
+    fn slot_overlaps_other_ptr_slot(&self, root: SlotRoot, off: i64) -> bool {
+        let end = off.saturating_add(8);
+        self.slot_ro.keys().any(|&(r, other_off)| {
+            r == root
+                && other_off != off
+                && other_off < end
+                && other_off.saturating_add(8) > off
         })
     }
 
@@ -1438,6 +1450,7 @@ fn run_must_readonly_phase(
                                             LocalOrigin::Root(sr, Some(off)) => {
                                                 if st.root_dirty.contains(&sr)
                                                     || st.slot_overlaps_non_ptr_write(sr, off)
+                                                    || st.slot_overlaps_other_ptr_slot(sr, off)
                                                 {
                                                     RoState::Writable
                                                 } else {
@@ -1546,7 +1559,7 @@ fn run_must_readonly_phase(
                                                             ));
                                                         }
                                                         for (&(r, off), &rstate) in &st.slot_ro {
-                                                            if r == *sr && rstate != RoState::Bot {
+                                                            if r == *sr {
                                                                 callee_slot_updates.push((
                                                                     child_ctx.clone(),
                                                                     SlotRoot::Param(ai),
@@ -1595,7 +1608,7 @@ fn run_must_readonly_phase(
                                                     let const_len = args[2]
                                                         .as_const()
                                                         .and_then(Constant::as_u128)
-                                                        .map(|v| v as i64);
+                                                        .and_then(|v| i64::try_from(v).ok());
                                                     match (op_orig(&args[0]), const_len) {
                                                         (
                                                             LocalOrigin::Root(dr, Some(doff)),
@@ -1773,7 +1786,7 @@ fn run_must_readonly_phase(
                     let slots = cst
                         .written_slot_ro
                         .iter()
-                        .filter(|&(&(r, _), &s)| r == pr && s != RoState::Bot)
+                        .filter(|&(&(r, _), _)| r == pr)
                         .map(|(&(_, off), &s)| (off, s))
                         .collect();
                     let nonptr = cst.written_non_ptr.get(&pr).cloned().unwrap_or_default();

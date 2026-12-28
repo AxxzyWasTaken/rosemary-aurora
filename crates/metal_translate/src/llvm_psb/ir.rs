@@ -756,6 +756,7 @@ pub struct PsbFunction {
     pub params: Vec<Param>,
     pub is_declaration: bool,
     pub is_kernel: bool,
+    pub is_noinline: bool,
     /// Type of each local [`ValueId`], indexed by `ValueId.0`.
     pub values: Vec<TypeId>,
     pub blocks: Vec<BasicBlock>,

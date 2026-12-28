@@ -29,6 +29,7 @@ const PARAMATTR_CODE_ENTRY: u64 = 2;
 const PARAMATTR_GRP_CODE_ENTRY: u64 = 3;
 const ATTR_KIND_ALIGNMENT: u64 = 1;
 const ATTR_KIND_NO_ALIAS: u64 = 9;
+const ATTR_KIND_NO_INLINE: u64 = 14;
 const ATTR_KIND_READ_NONE: u64 = 20;
 const ATTR_KIND_READ_ONLY: u64 = 21;
 
@@ -343,7 +344,7 @@ fn decode_parsed_bitcode(bitcode: &Bitcode) -> Result<PsbModule, TranslateError>
                     let vid = ValueId(pi as u32);
                     values.push(pty);
                     let attrs = fn_param_attrs
-                        .and_then(|m| m.get(&(pi as u32)).copied())
+                        .and_then(|a| a.params.get(&(pi as u32)).copied())
                         .unwrap_or_default();
                     params.push(Param {
                         value: vid,
@@ -360,6 +361,7 @@ fn decode_parsed_bitcode(bitcode: &Bitcode) -> Result<PsbModule, TranslateError>
                     params,
                     is_declaration: is_proto,
                     is_kernel: false,
+                    is_noinline: fn_param_attrs.is_some_and(|a| a.fn_noinline),
                     values,
                     blocks: Vec::new(),
                 });
@@ -1132,7 +1134,7 @@ fn decode_function_body(
     fid: FuncId,
     body: &BitcodeBlock,
     mod_values: &[ValueSlot],
-    param_attr_lists: &[HashMap<u32, ParamAttrs>],
+    param_attr_lists: &[DecodedAttrList],
     relative: bool,
 ) -> Result<(), TranslateError> {
     let mut values = mod_values.to_vec();
@@ -1677,10 +1679,10 @@ fn decode_function_body(
                     .and_then(|i| param_attr_lists.get(i));
                 let arg_aligns = [
                     call_param_attrs
-                        .and_then(|m| m.get(&0))
+                        .and_then(|a| a.params.get(&0))
                         .map_or(0, |a| a.align),
                     call_param_attrs
-                        .and_then(|m| m.get(&1))
+                        .and_then(|a| a.params.get(&1))
                         .map_or(0, |a| a.align),
                 ];
                 let cc_flags = fields[1];
@@ -2160,8 +2162,14 @@ fn record_to_string(rec: &Record) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn decode_param_attrs(module_block: &BitcodeBlock) -> Vec<HashMap<u32, ParamAttrs>> {
-    let mut groups: HashMap<u64, (u64, ParamAttrs)> = HashMap::new();
+#[derive(Clone, Debug, Default)]
+struct DecodedAttrList {
+    params: HashMap<u32, ParamAttrs>,
+    fn_noinline: bool,
+}
+
+fn decode_param_attrs(module_block: &BitcodeBlock) -> Vec<DecodedAttrList> {
+    let mut groups: HashMap<u64, (u64, ParamAttrs, bool)> = HashMap::new();
     for block in module_block
         .elements
         .iter()
@@ -2179,6 +2187,7 @@ fn decode_param_attrs(module_block: &BitcodeBlock) -> Vec<HashMap<u32, ParamAttr
             let grpid = fields[0];
             let slot_idx = fields[1];
             let mut attrs = ParamAttrs::default();
+            let mut noinline = false;
             let mut i = 2usize;
             while i < fields.len() {
                 match fields[i] {
@@ -2189,6 +2198,7 @@ fn decode_param_attrs(module_block: &BitcodeBlock) -> Vec<HashMap<u32, ParamAttr
                         }
                         match fields[i + 1] {
                             ATTR_KIND_NO_ALIAS => attrs.noalias = true,
+                            ATTR_KIND_NO_INLINE => noinline = true,
                             ATTR_KIND_READ_ONLY | ATTR_KIND_READ_NONE => attrs.readonly = true,
                             _ => {}
                         }
@@ -2257,11 +2267,11 @@ fn decode_param_attrs(module_block: &BitcodeBlock) -> Vec<HashMap<u32, ParamAttr
                     _ => break,
                 }
             }
-            groups.insert(grpid, (slot_idx, attrs));
+            groups.insert(grpid, (slot_idx, attrs, noinline));
         }
     }
 
-    let mut lists: Vec<HashMap<u32, ParamAttrs>> = Vec::new();
+    let mut lists: Vec<DecodedAttrList> = Vec::new();
     for block in module_block
         .elements
         .iter()
@@ -2272,22 +2282,23 @@ fn decode_param_attrs(module_block: &BitcodeBlock) -> Vec<HashMap<u32, ParamAttr
             match rec.id {
                 PARAMATTR_CODE_ENTRY => {
                     let fields = record_fields(rec);
-                    let mut per_param: HashMap<u32, ParamAttrs> = HashMap::new();
+                    let mut list = DecodedAttrList::default();
                     for grpid in fields {
-                        if let Some(&(slot_idx, attrs)) = groups.get(&grpid)
-                            && slot_idx >= 1
-                            && slot_idx != 0xffff_ffff
-                        {
-                            let entry = per_param.entry((slot_idx - 1) as u32).or_default();
-                            entry.noalias |= attrs.noalias;
-                            entry.readonly |= attrs.readonly;
-                            entry.align = entry.align.max(attrs.align);
+                        if let Some(&(slot_idx, attrs, noinline)) = groups.get(&grpid) {
+                            if slot_idx == 0xffff_ffff {
+                                list.fn_noinline |= noinline;
+                            } else if slot_idx >= 1 {
+                                let entry = list.params.entry((slot_idx - 1) as u32).or_default();
+                                entry.noalias |= attrs.noalias;
+                                entry.readonly |= attrs.readonly;
+                                entry.align = entry.align.max(attrs.align);
+                            }
                         }
                     }
-                    lists.push(per_param);
+                    lists.push(list);
                 }
                 PARAMATTR_CODE_ENTRY_OLD => {
-                    lists.push(HashMap::new());
+                    lists.push(DecodedAttrList::default());
                 }
                 _ => {}
             }
