@@ -419,7 +419,7 @@ fn dedup_address_space_overloads(source: &str) -> String {
 
 /// Prepend `extern ` to uninitialized file-scope declarations of Metal
 /// `[[function_constant(...)]]` variables and global Metal builtin variables.
-fn add_extern_to_global_decls(source: &str) -> String {
+pub(crate) fn add_extern_to_global_decls(source: &str) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let trailing_newline = source.ends_with('\n');
     let mut out = String::with_capacity(source.len() + 256);
@@ -1496,89 +1496,95 @@ fn append_metalrt_dispatch_eof(out: &mut String, handlers: &[IntersectionHandler
     }
     out.push_str("namespace __rosemary_rt {\n");
 
-    // --- Triangle candidate dispatcher ---
-    out.push_str(
-        "template<typename PayloadT>\n\
-         inline candidate_outcome dispatch_triangle(uint32_t rq, uint64_t ift_bda,\n\
-                                                    float3 origin, float3 direction,\n\
-                                                    float tmin, float tmax, float time,\n\
-                                                    PayloadT &payload) {\n\
-           (void)rq; (void)ift_bda; (void)origin; (void)direction;\n\
-           (void)tmin; (void)tmax; (void)time; (void)payload;\n\
-           candidate_outcome out{true, true, 0.0f};\n\
-           if (ift_bda == 0ull) { return out; }\n\
-           const ift_data *ift = (const ift_data *)ift_bda;\n\
-           uint32_t inst_off = instance_ift_offset(rq, 0u);\n\
-           uint32_t geom_id = __rosemary_rq_geom_id(rq, 0u);\n\
-           uint32_t fn_id = ift->fn_ids[(inst_off + geom_id) & 15u];\n\
-           if (fn_id == 0u && geom_id != 0u) { fn_id = ift->fn_ids[inst_off & 15u]; }\n\
-           if (fn_id == 0u) { return out; }\n",
-    );
-
     let tri_handlers: Vec<&IntersectionHandler> = handlers
         .iter()
         .filter(|h| h.kind == IntersectionKind::Triangle)
         .collect();
 
-    // Pass 1: exact fn_id match (FNV-1a hash ID or 1-based declaration index)
-    for h in &tri_handlers {
-        emit_handler_branch(out, h, "to_tri_outcome", Some("fn_id"));
-    }
-    // Pass 2: fallback for single-handler / custom non-zero fn_id
-    for h in &tri_handlers {
-        emit_handler_branch(out, h, "to_tri_outcome", None);
-    }
-    out.push_str("  return out;\n}\n");
-
-    // --- Bounding-box (procedural AABB) candidate dispatcher ---
+    // --- Triangle candidate dispatcher (scalar uint32_t return, single handler copy) ---
     out.push_str(
         "template<typename PayloadT>\n\
-         inline candidate_outcome dispatch_aabb(uint32_t rq, uint64_t ift_bda,\n\
-                                                float3 origin, float3 direction,\n\
-                                                float tmin, float tmax, float time,\n\
-                                                PayloadT &payload) {\n\
+         inline uint32_t dispatch_triangle(uint32_t rq, uint64_t ift_bda,\n\
+                                           float3 origin, float3 direction,\n\
+                                           float tmin, float tmax, float time,\n\
+                                           PayloadT &payload) {\n\
            (void)rq; (void)ift_bda; (void)origin; (void)direction;\n\
            (void)tmin; (void)tmax; (void)time; (void)payload;\n\
-           candidate_outcome out{false, true, tmax};\n\
-           if (ift_bda == 0ull) { return out; }\n\
-           const ift_data *ift = (const ift_data *)ift_bda;\n\
+           if (ift_bda == 0ull) { return k_tri_default; }\n\
+           const __attribute__((address_space(2))) ift_data *ift =\n\
+               (const __attribute__((address_space(2))) ift_data *)ift_bda;\n\
            uint32_t inst_off = instance_ift_offset(rq, 0u);\n\
            uint32_t geom_id = __rosemary_rq_geom_id(rq, 0u);\n\
            uint32_t fn_id = ift->fn_ids[(inst_off + geom_id) & 15u];\n\
-           uint32_t fn_id_alt = ift->fn_ids[(inst_off + 2u) & 15u];\n",
+           if (fn_id == 0u && geom_id != 0u) { fn_id = ift->fn_ids[inst_off & 15u]; }\n\
+           if (fn_id == 0u) { return k_tri_default; }\n",
     );
+
+    if !tri_handlers.is_empty() {
+        out.push_str("  uint32_t exact = 0u;\n  uint32_t fallback = 0u;\n");
+        for h in &tri_handlers {
+            emit_handler_select(out, h, false);
+        }
+        out.push_str(
+            "  uint32_t target = (exact != 0u) ? exact : fallback;\n\
+               switch (target) {\n",
+        );
+        for h in &tri_handlers {
+            emit_handler_switch_case(out, h, "to_tri_outcome");
+        }
+        out.push_str("    default: break;\n  }\n");
+    }
+    out.push_str("  return k_tri_default;\n}\n");
 
     let aabb_handlers: Vec<&IntersectionHandler> = handlers
         .iter()
         .filter(|h| h.kind == IntersectionKind::BoundingBox)
         .collect();
 
-    // Pass 1a: exact fn_id match on primary slot
-    for h in &aabb_handlers {
-        emit_handler_branch(out, h, "to_aabb_outcome", Some("fn_id"));
-    }
-    // Pass 1b: exact fn_id match on slot + 2 (Cycles pointcloud convention)
-    for h in &aabb_handlers {
-        emit_handler_branch(out, h, "to_aabb_outcome", Some("fn_id_alt"));
-    }
-    // Pass 2: fallback when slot+2 is non-zero or primary slot uses a small 1-based ID
+    // --- Bounding-box (procedural AABB) candidate dispatcher (scalar uint64_t return, single copy) ---
+    out.push_str(
+        "template<typename PayloadT>\n\
+         inline uint64_t dispatch_aabb(uint32_t rq, uint64_t ift_bda,\n\
+                                       float3 origin, float3 direction,\n\
+                                       float tmin, float tmax, float time,\n\
+                                       PayloadT &payload) {\n\
+           (void)rq; (void)ift_bda; (void)origin; (void)direction;\n\
+           (void)tmin; (void)tmax; (void)time; (void)payload;\n\
+           if (ift_bda == 0ull) { return pack_aabb_outcome(false, true, tmax); }\n\
+           const __attribute__((address_space(2))) ift_data *ift =\n\
+               (const __attribute__((address_space(2))) ift_data *)ift_bda;\n\
+           uint32_t inst_off = instance_ift_offset(rq, 0u);\n\
+           uint32_t geom_id = __rosemary_rq_geom_id(rq, 0u);\n\
+           uint32_t fn_id = ift->fn_ids[(inst_off + geom_id) & 15u];\n\
+           uint32_t fn_id_alt = ift->fn_ids[(inst_off + 2u) & 15u];\n",
+    );
+
     if !aabb_handlers.is_empty() {
-        out.push_str("  if (fn_id_alt != 0u || (fn_id != 0u && fn_id < 0x100u)) {\n");
+        out.push_str(
+            "  uint32_t exact = 0u;\n\
+               uint32_t exact_alt = 0u;\n\
+               uint32_t fallback = 0u;\n",
+        );
         for h in &aabb_handlers {
-            emit_handler_branch(out, h, "to_aabb_outcome", None);
+            emit_handler_select(out, h, true);
         }
-        out.push_str("  }\n");
+        out.push_str(
+            "  uint32_t target = (exact != 0u) ? exact : exact_alt;\n\
+               if (target == 0u && (fn_id_alt != 0u || (fn_id != 0u && fn_id < 0x100u))) {\n\
+                 target = fallback;\n\
+               }\n\
+               switch (target) {\n",
+        );
+        for h in &aabb_handlers {
+            emit_handler_switch_case(out, h, "to_aabb_outcome");
+        }
+        out.push_str("    default: break;\n  }\n");
     }
-    out.push_str("  return out;\n}\n");
+    out.push_str("  return pack_aabb_outcome(false, true, tmax);\n}\n");
     out.push_str("} // namespace __rosemary_rt\n");
 }
 
-fn emit_handler_branch(
-    out: &mut String,
-    h: &IntersectionHandler,
-    outcome_fn: &str,
-    id_var: Option<&str>,
-) {
+fn emit_handler_select(out: &mut String, h: &IntersectionHandler, check_alt: bool) {
     if let Some(ref guard) = h.pp_guard {
         out.push_str("#if ");
         out.push_str(guard);
@@ -1589,22 +1595,48 @@ fn emit_handler_branch(
             "  if constexpr (metal::is_same<decay_t<PayloadT>, decay_t<{pty}>>::value) {{\n"
         ));
     }
-    if let Some(var) = id_var {
-        out.push_str(&format!(
-            "    if ({var} == {:#x}u || {var} == {}u) {{\n",
-            h.hash_id, h.decl_index
-        ));
-    }
     out.push_str(&format!(
-        "      return __rosemary_rt::{outcome_fn}({}(\n{}\n      ));\n",
-        h.name, h.call_args
+        "    if (fallback == 0u) {{ fallback = {}u; }}\n",
+        h.decl_index
     ));
-    if id_var.is_some() {
-        out.push_str("    }\n");
+    out.push_str(&format!(
+        "    if (exact == 0u && (fn_id == {:#x}u || fn_id == {}u)) {{ exact = {}u; }}\n",
+        h.hash_id, h.decl_index, h.decl_index
+    ));
+    if check_alt {
+        out.push_str(&format!(
+            "    if (exact_alt == 0u && (fn_id_alt == {:#x}u || fn_id_alt == {}u)) {{ exact_alt = {}u; }}\n",
+            h.hash_id, h.decl_index, h.decl_index
+        ));
     }
     if h.payload_type.is_some() {
         out.push_str("  }\n");
     }
+    if h.pp_guard.is_some() {
+        out.push_str("#endif\n");
+    }
+}
+
+fn emit_handler_switch_case(out: &mut String, h: &IntersectionHandler, outcome_fn: &str) {
+    if let Some(ref guard) = h.pp_guard {
+        out.push_str("#if ");
+        out.push_str(guard);
+        out.push('\n');
+    }
+    out.push_str(&format!("    case {}u: {{\n", h.decl_index));
+    if let Some(ref pty) = h.payload_type {
+        out.push_str(&format!(
+            "      if constexpr (metal::is_same<decay_t<PayloadT>, decay_t<{pty}>>::value) {{\n"
+        ));
+    }
+    out.push_str(&format!(
+        "        return __rosemary_rt::{outcome_fn}({}(\n{}\n        ));\n",
+        h.name, h.call_args
+    ));
+    if h.payload_type.is_some() {
+        out.push_str("      }\n");
+    }
+    out.push_str("      break;\n    }\n");
     if h.pp_guard.is_some() {
         out.push_str("#endif\n");
     }
@@ -1853,10 +1885,27 @@ HitResult aabb_hit(float3 org [[origin]],
         assert!(out.contains("float dist ;") || out.contains("float dist;"));
         assert!(out.contains("static inline \nbool tri_filter("));
         assert!(out.contains("static inline \nHitResult aabb_hit("));
-        assert!(out.contains("dispatch_triangle("));
-        assert!(out.contains("dispatch_aabb("));
+        assert!(out.contains("inline uint32_t dispatch_triangle("));
+        assert!(out.contains("inline uint64_t dispatch_aabb("));
+        assert!(out.contains("const __attribute__((address_space(2))) ift_data *ift ="));
         assert!(out.contains(&format!("fn_id == {:#x}u", intersection_fn_id("tri_filter"))));
         assert!(out.contains(&format!("fn_id == {:#x}u", intersection_fn_id("aabb_hit"))));
         assert!(out.contains("__rosemary_rq_t(rq, 1u)"));
+        // Each handler body must be invoked only ONCE inside the generated dispatch
+        // (single switch; no Pass 1 / Pass 2 duplicate handler emission).
+        let dispatch_section = out
+            .split("namespace __rosemary_rt {")
+            .nth(1)
+            .expect("dispatch section");
+        assert_eq!(
+            dispatch_section.matches("tri_filter(").count(),
+            1,
+            "tri_filter must be emitted once in dispatch_triangle"
+        );
+        assert_eq!(
+            dispatch_section.matches("aabb_hit(").count(),
+            1,
+            "aabb_hit must be emitted once in dispatch_aabb"
+        );
     }
 }

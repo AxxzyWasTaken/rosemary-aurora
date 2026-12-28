@@ -392,9 +392,37 @@ pub fn compile_msl_template(
     source: &str,
     macros: &[(String, String)],
 ) -> Result<MslTemplate, TranslateError> {
-    let (module, rejected) = msl::parse_msl_partial(source, macros)
-        .map_err(|error| with_msl_source_context(source, error))?;
-    Ok(MslTemplate { module, rejected })
+    match msl::parse_msl_partial(source, macros) {
+        Ok((module, rejected))
+            if rejected.is_empty()
+                && (!module.entries.is_empty()
+                    || !clang_msl::graphics::has_graphics_entry_points(source)) =>
+        {
+            Ok(MslTemplate { module, rejected })
+        }
+        Ok((module, rejected)) => {
+            if clang_msl::graphics::has_graphics_entry_points(source) {
+                if let Ok(gfx_module) = clang_msl::graphics::parse_msl_graphics(source, macros) {
+                    return Ok(MslTemplate {
+                        module: gfx_module,
+                        rejected: Vec::new(),
+                    });
+                }
+            }
+            Ok(MslTemplate { module, rejected })
+        }
+        Err(error) => {
+            if clang_msl::graphics::has_graphics_entry_points(source) {
+                if let Ok(module) = clang_msl::graphics::parse_msl_graphics(source, macros) {
+                    return Ok(MslTemplate {
+                        module,
+                        rejected: Vec::new(),
+                    });
+                }
+            }
+            Err(with_msl_source_context(source, error))
+        }
+    }
 }
 
 /// Translate a parsed source template with one concrete constant-value set,

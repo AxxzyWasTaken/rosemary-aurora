@@ -38,6 +38,10 @@ pub struct MergeConfig {
     /// Maximum own instruction count of a single-call wrapper eligible for
     /// zero-duplication pull-up inlining.
     pub max_wrapper_inline_insts: usize,
+    /// Dynamically tighten thresholds (with loop weighting) inside compact
+    /// sub-callers when the kernel's estimated inlined size exceeds the
+    /// large-shader budget (`LARGE_SHADER_INST_BUDGET` / `LARGE_SHADER_LOOP_BUDGET`).
+    pub enable_large_shader_mode: bool,
 }
 
 impl Default for MergeConfig {
@@ -54,6 +58,7 @@ impl Default for MergeConfig {
             cost_threshold: 80_000,
             max_iterations: 256,
             max_wrapper_inline_insts: 16_000,
+            enable_large_shader_mode: true,
         }
     }
 }
@@ -64,6 +69,8 @@ pub struct MergeReport {
     pub kernel_name: String,
     pub before_inlined_insts: usize,
     pub after_inlined_insts: usize,
+    pub before_inlined_loops: usize,
+    pub after_inlined_loops: usize,
     pub unique_insts: usize,
     pub merged_callees: Vec<(String, usize)>,
     pub inlined_wrappers: usize,
@@ -283,6 +290,30 @@ struct CallGraphMetrics {
     effective_calls: HashMap<FuncId, usize>,
     /// Fully-inlined size of each function.
     inlined_size: HashMap<FuncId, usize>,
+    /// Fully-inlined natural-loop count of each function.
+    inlined_loops: HashMap<FuncId, usize>,
+}
+
+fn count_function_loops(func: &PsbFunction) -> usize {
+    if func.is_declaration || func.blocks.len() <= 1 {
+        return 0;
+    }
+    let n = func.blocks.len();
+    let (preds, succs) = build_cfg(func);
+    let reachable = compute_reachable(n, &succs);
+    let idom = compute_idom(n, &preds, &succs, &reachable);
+    let mut headers = HashSet::new();
+    for b in 0..n {
+        if !reachable[b] {
+            continue;
+        }
+        for &s in &succs[b] {
+            if dominates(&idom, s, b) {
+                headers.insert(s);
+            }
+        }
+    }
+    headers.len()
 }
 
 fn compute_call_graph_metrics(module: &PsbModule, entry: FuncId) -> CallGraphMetrics {
@@ -337,17 +368,23 @@ fn compute_call_graph_metrics(module: &PsbModule, entry: FuncId) -> CallGraphMet
         &mut callers,
     );
 
-    // Compute inlined_size bottom-up (post-order).
+    // Compute inlined_size and inlined_loops bottom-up (post-order).
     let mut inlined_size: HashMap<FuncId, usize> = HashMap::with_capacity(order.len());
+    let mut inlined_loops: HashMap<FuncId, usize> = HashMap::with_capacity(order.len());
     for &u in &order {
-        let mut sz = module.func(u).inst_count();
+        let f = module.func(u);
+        let mut sz = f.inst_count();
+        let mut lp = count_function_loops(f);
         if let Some(callees) = direct_calls.get(&u) {
             for (&c, &cnt) in callees {
                 let csz = inlined_size.get(&c).copied().unwrap_or(1);
                 sz = sz.saturating_add(cnt.saturating_mul(csz.saturating_sub(1)));
+                let clp = inlined_loops.get(&c).copied().unwrap_or(0);
+                lp = lp.saturating_add(cnt.saturating_mul(clp));
             }
         }
         inlined_size.insert(u, sz);
+        inlined_loops.insert(u, lp);
     }
 
     // Compute effective_calls top-down (reverse post-order).
@@ -372,7 +409,120 @@ fn compute_call_graph_metrics(module: &PsbModule, entry: FuncId) -> CallGraphMet
         callers,
         effective_calls,
         inlined_size,
+        inlined_loops,
     }
+}
+
+/// Dynamic large-shader budget in estimated inlined LLVM instructions.
+///
+/// Shaders at or below this budget (e.g. Cycles BMW27 `shade_surface` at ~49.6k
+/// LLVM insts / 172 loops / ~20.8k AGX3B instrs) keep the conservative
+/// `cost_threshold` (`80_000`) and `min_callee_insts` (`500`) so small/medium
+/// shaders pay zero state-machine dispatch overhead. Above this budget, SPIR-V
+/// expansion (~3.1x) and loop duplication push backend instruction counts past
+/// AGX's 65,536-instr trial-compile cliff, so we dynamically tighten thresholds
+/// and weight duplicated loops **inside compact sub-callers** (never wrapping
+/// giant outer integrators/kernels in a state-machine loop, which would destroy
+/// Mesa `nir_opt_preamble` and demote hundreds of live SSA values to scratch).
+const LARGE_SHADER_INST_BUDGET: usize = 60_000;
+const HUGE_SHADER_INST_BUDGET: usize = 100_000;
+const LARGE_SHADER_LOOP_BUDGET: usize = 220;
+const LARGE_SHADER_LOOP_WEIGHT: usize = 250;
+const LARGE_SHADER_MIN_CALLEE_INSTS: usize = 280;
+/// Maximum caller own-instruction count eligible for tightened large-shader
+/// merging/pull-up. Compact sub-wrappers (e.g. `svm_node_tex_noise` ~265,
+/// `svm_node_tex_image_box` ~420, `bsdf_microfacet_eval` ~750,
+/// `bsdf_microfacet_sample` ~1300) have small live SSA sets and keep the outer
+/// kernel entry CFG + `nir_opt_preamble` completely intact.
+const LARGE_SHADER_MAX_COMPACT_CALLER_INSTS: usize = 1_600;
+
+/// Returns true if calls to `callee_id` inside `caller_id` pass differing
+/// (or non-entry-dominating) `addrspace(0)` pointer arguments, which would
+/// require `merge_multi_calls_in_function` to store a `PrivateScratch` pointer
+/// into an entry `alloca` (rejecting `ShaderData` scratch splitting and risking
+/// `readonly.rs` taint).
+fn callee_has_varying_as0_ptr_arg(
+    module: &PsbModule,
+    caller_id: FuncId,
+    callee_id: FuncId,
+) -> bool {
+    let callee = module.func(callee_id);
+    let ptr0_params: Vec<usize> = callee
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            matches!(module.ty(p.ty), LlvmType::Pointer { addrspace: 0 }).then_some(i)
+        })
+        .collect();
+    if ptr0_params.is_empty() {
+        return false;
+    }
+    let caller = module.func(caller_id);
+    let mut entry_dom: HashSet<ValueId> = caller.params.iter().map(|p| p.value).collect();
+    if let Some(entry_bb) = caller.blocks.first() {
+        for inst in &entry_bb.insts {
+            let can_hoist = match &inst.kind {
+                InstKind::Alloca {
+                    count: Operand::Const(_),
+                    ..
+                } => true,
+                InstKind::Gep { ptr, indices, .. } => {
+                    let base_ok = match ptr {
+                        Operand::Const(_) => true,
+                        Operand::Value(v) => entry_dom.contains(v),
+                        _ => false,
+                    };
+                    base_ok && indices.iter().all(|ix| matches!(ix, Operand::Const(_)))
+                }
+                InstKind::Cast {
+                    op: CastOp::BitCast,
+                    val,
+                    ..
+                } => match val {
+                    Operand::Const(_) => true,
+                    Operand::Value(v) => entry_dom.contains(v),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if can_hoist && let Some(res) = inst.result {
+                entry_dom.insert(res);
+            }
+        }
+    }
+    let mut first_arg: Vec<Option<&Operand>> = vec![None; ptr0_params.len()];
+    for bb in &caller.blocks {
+        for inst in &bb.insts {
+            if let InstKind::Call {
+                callee: Callee::Direct(cid),
+                args,
+                ..
+            } = &inst.kind
+                && *cid == callee_id
+            {
+                for (k, &pi) in ptr0_params.iter().enumerate() {
+                    let Some(arg) = args.get(pi) else {
+                        return true;
+                    };
+                    let dom_ok = match arg {
+                        Operand::Const(_) => true,
+                        Operand::Value(v) => entry_dom.contains(v),
+                        _ => false,
+                    };
+                    if !dom_ok {
+                        return true;
+                    }
+                    match first_arg[k] {
+                        None => first_arg[k] = Some(arg),
+                        Some(prev) if prev == arg => {}
+                        Some(_) => return true,
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Merge multi-call-site hot callees reachable from `kernel_id` inside `module`
@@ -383,19 +533,48 @@ pub fn merge_call_sites(
     config: &MergeConfig,
 ) -> Result<MergeReport, TranslateError> {
     let kernel_name = module.func(kernel_id).name.clone();
-    let before_inlined_insts = estimate_inlined_instructions(module, kernel_id);
+    let initial_metrics = compute_call_graph_metrics(module, kernel_id);
+    let before_inlined_insts = initial_metrics
+        .inlined_size
+        .get(&kernel_id)
+        .copied()
+        .unwrap_or(0);
+    let before_inlined_loops = initial_metrics
+        .inlined_loops
+        .get(&kernel_id)
+        .copied()
+        .unwrap_or(0);
     let unique_insts = unique_reachable_instructions(module, kernel_id);
     let rerolled_groups = reroll_same_block_calls(module, kernel_id)?;
     let mut merged_callees: Vec<(String, usize)> = Vec::new();
     let mut inlined_wrappers = 0usize;
 
-    let effective_threshold = config.cost_threshold;
+    let base_threshold = config.cost_threshold;
     // Never wrap tiny math/helper functions in synthetic state-machine loops
     // when using large production thresholds; scale down for small unit tests.
-    let min_callee_insts = (effective_threshold / 60).min(500);
+    let base_min_callee_insts = (base_threshold / 60).min(500);
 
     for _iter in 0..config.max_iterations {
         let metrics = compute_call_graph_metrics(module, kernel_id);
+        let cur_inlined = metrics.inlined_size.get(&kernel_id).copied().unwrap_or(0);
+        let cur_loops = metrics.inlined_loops.get(&kernel_id).copied().unwrap_or(0);
+        let large_shader_mode = config.enable_large_shader_mode
+            && base_threshold >= 20_000
+            && (cur_inlined > LARGE_SHADER_INST_BUDGET || cur_loops > LARGE_SHADER_LOOP_BUDGET);
+        let (effective_threshold, min_callee_insts, loop_weight) = if large_shader_mode {
+            let thr = if cur_inlined > HUGE_SHADER_INST_BUDGET {
+                base_threshold.min(8_000)
+            } else {
+                base_threshold.min(12_000)
+            };
+            (
+                thr,
+                base_min_callee_insts.min(LARGE_SHADER_MIN_CALLEE_INSTS),
+                LARGE_SHADER_LOOP_WEIGHT,
+            )
+        } else {
+            (base_threshold, base_min_callee_insts, 0)
+        };
 
         // Find the single highest-impact intra-function merge candidate
         // (Step A), breaking ties in favor of callers closer to `kernel_id`
@@ -410,20 +589,37 @@ pub fn merge_call_sites(
             let Some(callees) = metrics.direct_calls.get(&caller_id) else {
                 continue;
             };
+            let caller_own = module.func(caller_id).inst_count();
+            let compact_caller = large_shader_mode
+                && caller_id != kernel_id
+                && caller_own < LARGE_SHADER_MAX_COMPACT_CALLER_INSTS;
             for (&cid, &cnt) in callees {
                 if cnt < 2 || cid == caller_id {
                     continue;
                 }
                 let c_inl = metrics.inlined_size.get(&cid).copied().unwrap_or(1);
-                if c_inl < min_callee_insts {
-                    continue;
-                }
-                let dup_cost = eff_caller
+                let c_loops = metrics.inlined_loops.get(&cid).copied().unwrap_or(0);
+                let raw_dup = eff_caller
                     .saturating_mul(cnt.saturating_sub(1))
                     .saturating_mul(c_inl);
-                if dup_cost > effective_threshold
-                    && best_step_a.is_none_or(|(best_dup, _, _, _)| dup_cost > best_dup)
-                {
+                let qualifies_base = c_inl >= base_min_callee_insts && raw_dup > base_threshold;
+                let weighted_unit = c_inl.saturating_add(c_loops.saturating_mul(loop_weight));
+                let weighted_dup = eff_caller
+                    .saturating_mul(cnt.saturating_sub(1))
+                    .saturating_mul(weighted_unit);
+                let qualifies_compact = compact_caller
+                    && c_inl >= min_callee_insts
+                    && weighted_dup > effective_threshold
+                    && !callee_has_varying_as0_ptr_arg(module, caller_id, cid);
+                let qualifies_large_two_call = large_shader_mode
+                    && (c_inl >= 4_000 || c_loops >= 20)
+                    && weighted_dup > effective_threshold
+                    && !callee_has_varying_as0_ptr_arg(module, caller_id, cid);
+                if !qualifies_base && !qualifies_compact && !qualifies_large_two_call {
+                    continue;
+                }
+                let dup_cost = if qualifies_base { raw_dup } else { weighted_dup };
+                if best_step_a.is_none_or(|(best_dup, _, _, _)| dup_cost > best_dup) {
                     best_step_a = Some((dup_cost, caller_id, cid, cnt));
                 }
             }
@@ -435,15 +631,24 @@ pub fn merge_call_sites(
         // a giant callee (e.g. `svm_eval_nodes` at ~2M dup cost) drops its
         // `effective_calls` to 1 first, avoiding unnecessary state-machine
         // merges on small helpers inside it.
-        let mut hot: Vec<(usize, FuncId)> = metrics
+        let mut hot: Vec<(usize, bool, FuncId)> = metrics
             .reachable
             .iter()
             .filter_map(|&fid| {
                 let eff = metrics.effective_calls.get(&fid).copied().unwrap_or(0);
                 let inl = metrics.inlined_size.get(&fid).copied().unwrap_or(0);
-                let dup = eff.saturating_sub(1).saturating_mul(inl);
-                if eff >= 2 && inl >= min_callee_insts && dup > effective_threshold {
-                    Some((dup, fid))
+                let loops = metrics.inlined_loops.get(&fid).copied().unwrap_or(0);
+                let raw_dup = eff.saturating_sub(1).saturating_mul(inl);
+                let base_hot = eff >= 2 && inl >= base_min_callee_insts && raw_dup > base_threshold;
+                let weighted_unit = inl.saturating_add(loops.saturating_mul(loop_weight));
+                let weighted_dup = eff.saturating_sub(1).saturating_mul(weighted_unit);
+                let compact_hot = large_shader_mode
+                    && eff >= 2
+                    && inl >= min_callee_insts
+                    && weighted_dup > effective_threshold;
+                if base_hot || compact_hot {
+                    let score = if base_hot { raw_dup } else { weighted_dup };
+                    Some((score, base_hot, fid))
                 } else {
                     None
                 }
@@ -453,7 +658,7 @@ pub fn merge_call_sites(
 
         let best_a_dup = best_step_a.map_or(0, |(d, _, _, _)| d);
         let mut pulled_up = false;
-        'hot_loop: for &(target_dup, target_fid) in &hot {
+        'hot_loop: for &(target_dup, target_base_hot, target_fid) in &hot {
             // If an intra-function merge has equal or greater impact than this
             // pull-up target, prefer the intra-function merge first (no extra
             // wrapper inlining needed).
@@ -534,15 +739,31 @@ pub fn merge_call_sites(
                 if w_own > config.max_wrapper_inline_insts {
                     continue;
                 }
+                let parent_own = module.func(parent).inst_count();
+                let target_eff = metrics.effective_calls.get(&target_fid).copied().unwrap_or(0);
+                let target_inl = metrics.inlined_size.get(&target_fid).copied().unwrap_or(0);
+                let target_loops = metrics.inlined_loops.get(&target_fid).copied().unwrap_or(0);
+                let allow_large_two_call =
+                    large_shader_mode && (target_inl >= 4_000 || target_loops >= 20);
+                if !target_base_hot
+                    && !allow_large_two_call
+                    && (parent == kernel_id
+                        || parent == chain_cur
+                        || parent_own.saturating_add(w_own)
+                            >= LARGE_SHADER_MAX_COMPACT_CALLER_INSTS)
+                {
+                    continue;
+                }
                 // Avoid wrapping a large entry/dispatcher function (e.g.
                 // `integrator_shade_shadow`, `~3k` own insts) in a synthetic
                 // state-machine loop + hundreds of Private scratch allocas just
                 // to collapse 2 sibling cold paths (`effective_calls == 2`).
                 // Only pull into a large outer LCA when the callee still has
-                // heavy multiplicative fan-out (`eff >= 3` or `dup > 400k`).
-                let parent_own = module.func(parent).inst_count();
-                let target_eff = metrics.effective_calls.get(&target_fid).copied().unwrap_or(0);
-                if effective_threshold >= 10_000
+                // heavy multiplicative fan-out (`eff >= 3` or `dup > 400k`),
+                // or when in large-shader mode for a massive duplicated
+                // evaluator (`>= 4k` LLVM insts or `>= 20` loops).
+                if base_threshold >= 20_000
+                    && !allow_large_two_call
                     && (parent == kernel_id || parent == chain_cur)
                     && parent_own >= 2_000
                     && target_eff <= 2
@@ -600,6 +821,15 @@ pub fn merge_call_sites(
                     if cnt < 2 || parent == w {
                         continue;
                     }
+                    if !target_base_hot
+                        && (parent == kernel_id
+                            || parent == chain_cur
+                            || module.func(parent).inst_count()
+                                >= LARGE_SHADER_MAX_COMPACT_CALLER_INSTS
+                            || callee_has_varying_as0_ptr_arg(module, parent, w))
+                    {
+                        continue;
+                    }
                     let eff_parent = metrics.effective_calls.get(&parent).copied().unwrap_or(0);
                     if eff_parent == 0 {
                         continue;
@@ -637,11 +867,23 @@ pub fn merge_call_sites(
         break;
     }
 
-    let after_inlined_insts = estimate_inlined_instructions(module, kernel_id);
+    let final_metrics = compute_call_graph_metrics(module, kernel_id);
+    let after_inlined_insts = final_metrics
+        .inlined_size
+        .get(&kernel_id)
+        .copied()
+        .unwrap_or(0);
+    let after_inlined_loops = final_metrics
+        .inlined_loops
+        .get(&kernel_id)
+        .copied()
+        .unwrap_or(0);
     Ok(MergeReport {
         kernel_name,
         before_inlined_insts,
         after_inlined_insts,
+        before_inlined_loops,
+        after_inlined_loops,
         unique_insts,
         merged_callees,
         inlined_wrappers,
@@ -2833,17 +3075,45 @@ fn merge_multi_calls_in_function(
     });
     func.blocks.extend(old_blocks);
 
-    // Hoist static allocas from old entry block (BlockId(2)) to new entry BlockId(0).
+    // Hoist static allocas (and pure constant-index GEPs / bitcasts derived
+    // solely from function parameters or hoisted allocas) from old entry block
+    // (BlockId(2)) to new entry BlockId(0). Keeping pure entry pointer
+    // derivations in BlockId(0) guarantees they dominate the dispatch loop,
+    // preventing SSA demotion from spilling PrivateScratch pointers into
+    // entry allocas (which would taint `readonly.rs` and reject `ShaderData`
+    // scratch splitting).
+    let mut entry_dom_vals: HashSet<ValueId> = func.params.iter().map(|p| p.value).collect();
     let mut hoisted = Vec::new();
     let mut kept = Vec::new();
     for inst in std::mem::take(&mut func.blocks[2].insts) {
-        if matches!(
-            &inst.kind,
+        let can_hoist = match &inst.kind {
             InstKind::Alloca {
                 count: Operand::Const(_),
                 ..
+            } => true,
+            InstKind::Gep { ptr, indices, .. } => {
+                let base_ok = match ptr {
+                    Operand::Const(_) => true,
+                    Operand::Value(v) => entry_dom_vals.contains(v),
+                    _ => false,
+                };
+                base_ok && indices.iter().all(|ix| matches!(ix, Operand::Const(_)))
             }
-        ) {
+            InstKind::Cast {
+                op: CastOp::BitCast,
+                val,
+                ..
+            } => match val {
+                Operand::Const(_) => true,
+                Operand::Value(v) => entry_dom_vals.contains(v),
+                _ => false,
+            },
+            _ => false,
+        };
+        if can_hoist {
+            if let Some(res) = inst.result {
+                entry_dom_vals.insert(res);
+            }
             hoisted.push(inst);
         } else {
             kept.push(inst);
@@ -2857,15 +3127,52 @@ fn merge_multi_calls_in_function(
     let ret_state_slot = emit_entry_alloca(func, i32_ty, ptr0_ty, i32_ty);
 
     // Allocate per-callee arg/result slots and build one shared `bb_call_C` per target callee.
+    // Any argument that is identical across all call sites of `cid` and already
+    // dominates `BlockId(1)` (constants, function parameters, or hoisted
+    // BlockId(0) allocas/GEPs) is forwarded directly without an entry alloca,
+    // avoiding unnecessary scratch slots and PrivateScratch pointer escapes.
     let mut callee_call_bb: BTreeMap<FuncId, BlockId> = BTreeMap::new();
     let mut callee_arg_slots: BTreeMap<FuncId, Vec<Option<ValueId>>> = BTreeMap::new();
     let mut callee_res_slot: BTreeMap<FuncId, Option<ValueId>> = BTreeMap::new();
 
     for (&cid, &(fn_ty, ref param_tys, ret_ty)) in &target_sigs {
         let is_meta = &target_param_is_meta[&cid];
+        let mut invariant_args: Vec<Option<Operand>> = vec![None; param_tys.len()];
+        for (pi, inv_slot) in invariant_args.iter_mut().enumerate() {
+            if is_meta[pi] {
+                continue;
+            }
+            let mut common: Option<&Operand> = None;
+            let mut all_same = true;
+            for site in sites.iter().filter(|s| s.callee == cid) {
+                let Some(arg) = site.args.get(pi) else {
+                    all_same = false;
+                    break;
+                };
+                match common {
+                    None => common = Some(arg),
+                    Some(prev) if prev == arg => {}
+                    Some(_) => {
+                        all_same = false;
+                        break;
+                    }
+                }
+            }
+            if all_same
+                && let Some(op) = common
+                && match op {
+                    Operand::Const(_) => true,
+                    Operand::Value(v) => entry_dom_vals.contains(v),
+                    _ => false,
+                }
+            {
+                *inv_slot = Some(op.clone());
+            }
+        }
+
         let mut arg_slots = Vec::with_capacity(param_tys.len());
         for (pi, &pty) in param_tys.iter().enumerate() {
-            if is_meta[pi] {
+            if is_meta[pi] || invariant_args[pi].is_some() {
                 arg_slots.push(None);
             } else {
                 arg_slots.push(Some(emit_entry_alloca(func, pty, ptr0_ty, i32_ty)));
@@ -2881,7 +3188,9 @@ fn merge_multi_calls_in_function(
         let mut call_insts = Vec::new();
         let mut loaded_args = Vec::with_capacity(param_tys.len());
         for (pi, &pty) in param_tys.iter().enumerate() {
-            if let Some(slot) = arg_slots[pi] {
+            if let Some(ref inv_op) = invariant_args[pi] {
+                loaded_args.push(inv_op.clone());
+            } else if let Some(slot) = arg_slots[pi] {
                 let v = func.alloc_value(pty);
                 call_insts.push(Inst {
                     result: Some(v),
