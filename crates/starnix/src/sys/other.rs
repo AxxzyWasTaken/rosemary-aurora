@@ -56,7 +56,7 @@ use std::path::PathBuf;
 
 use crate::process::{Audit, Descriptor, Footprint, Identity, Process, Region, Thread, Usage};
 use crate::socket::Peer;
-use crate::system::{CpuTicks, Memory, Swap};
+use crate::system::{CpuTicks, Memory, PerfLevel, Swap};
 
 fn exists(pid: i32) -> bool {
     // SAFETY: signal zero only checks that the pid can be signalled.
@@ -129,6 +129,10 @@ pub fn cpu_ticks() -> CpuTicks {
 }
 
 pub fn physical_cores() -> Option<u32> {
+    None
+}
+
+pub fn perf_levels() -> Option<Vec<PerfLevel>> {
     None
 }
 

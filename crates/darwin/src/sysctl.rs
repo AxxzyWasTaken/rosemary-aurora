@@ -259,6 +259,16 @@ const HW_LOGICALCPU_MAX: i32 = 117;
 const HW_PACKAGES: i32 = 118;
 const HW_CPUFREQUENCY: i32 = 119;
 const HW_ACTIVECPU: i32 = 120;
+const HW_NPERFLEVELS: i32 = 121;
+const HW_PERFLEVEL0: i32 = 122;
+const HW_PERFLEVEL1: i32 = 123;
+
+/// `hw.perflevelN` leaf identifiers, likewise numbered here.
+const HW_PERFLEVEL_PHYSICALCPU: i32 = 101;
+const HW_PERFLEVEL_PHYSICALCPU_MAX: i32 = 102;
+const HW_PERFLEVEL_LOGICALCPU: i32 = 103;
+const HW_PERFLEVEL_LOGICALCPU_MAX: i32 = 104;
+const HW_PERFLEVEL_NAME: i32 = 105;
 
 /// `machdep.cpu` and its leaves, likewise numbered here.
 const MACHDEP_CPU: i32 = 100;
@@ -431,6 +441,61 @@ const KEYS: &[Key] = &[
         name: "hw.physicalcpu_max",
         mib: &[CTL_HW, HW_PHYSICALCPU_MAX],
         source: Source::Host(|| Some(Value::U32(physical_cpus()))),
+    },
+    Key {
+        name: "hw.nperflevels",
+        mib: &[CTL_HW, HW_NPERFLEVELS],
+        source: Source::Host(|| Some(Value::U32(perf_levels().len() as u32))),
+    },
+    Key {
+        name: "hw.perflevel0.name",
+        mib: &[CTL_HW, HW_PERFLEVEL0, HW_PERFLEVEL_NAME],
+        source: Source::Host(|| Some(Value::Str("Performance".to_string()))),
+    },
+    Key {
+        name: "hw.perflevel0.physicalcpu",
+        mib: &[CTL_HW, HW_PERFLEVEL0, HW_PERFLEVEL_PHYSICALCPU],
+        source: Source::Host(|| perf_level(0).map(|l| Value::U32(l.physical_cpus))),
+    },
+    Key {
+        name: "hw.perflevel0.physicalcpu_max",
+        mib: &[CTL_HW, HW_PERFLEVEL0, HW_PERFLEVEL_PHYSICALCPU_MAX],
+        source: Source::Host(|| perf_level(0).map(|l| Value::U32(l.physical_cpus_max))),
+    },
+    Key {
+        name: "hw.perflevel0.logicalcpu",
+        mib: &[CTL_HW, HW_PERFLEVEL0, HW_PERFLEVEL_LOGICALCPU],
+        source: Source::Host(|| perf_level(0).map(|l| Value::U32(l.logical_cpus))),
+    },
+    Key {
+        name: "hw.perflevel0.logicalcpu_max",
+        mib: &[CTL_HW, HW_PERFLEVEL0, HW_PERFLEVEL_LOGICALCPU_MAX],
+        source: Source::Host(|| perf_level(0).map(|l| Value::U32(l.logical_cpus_max))),
+    },
+    Key {
+        name: "hw.perflevel1.name",
+        mib: &[CTL_HW, HW_PERFLEVEL1, HW_PERFLEVEL_NAME],
+        source: Source::Host(|| perf_level(1).map(|_| Value::Str("Efficiency".to_string()))),
+    },
+    Key {
+        name: "hw.perflevel1.physicalcpu",
+        mib: &[CTL_HW, HW_PERFLEVEL1, HW_PERFLEVEL_PHYSICALCPU],
+        source: Source::Host(|| perf_level(1).map(|l| Value::U32(l.physical_cpus))),
+    },
+    Key {
+        name: "hw.perflevel1.physicalcpu_max",
+        mib: &[CTL_HW, HW_PERFLEVEL1, HW_PERFLEVEL_PHYSICALCPU_MAX],
+        source: Source::Host(|| perf_level(1).map(|l| Value::U32(l.physical_cpus_max))),
+    },
+    Key {
+        name: "hw.perflevel1.logicalcpu",
+        mib: &[CTL_HW, HW_PERFLEVEL1, HW_PERFLEVEL_LOGICALCPU],
+        source: Source::Host(|| perf_level(1).map(|l| Value::U32(l.logical_cpus))),
+    },
+    Key {
+        name: "hw.perflevel1.logicalcpu_max",
+        mib: &[CTL_HW, HW_PERFLEVEL1, HW_PERFLEVEL_LOGICALCPU_MAX],
+        source: Source::Host(|| perf_level(1).map(|l| Value::U32(l.logical_cpus_max))),
     },
     Key {
         name: "hw.packages",
@@ -831,6 +896,101 @@ pub(crate) fn configured_cpus() -> u32 {
 pub(crate) fn physical_cpus() -> u32 {
     let logical = ncpu();
     starnix::system::physical_cores().map_or(logical, |cores| cores.min(logical))
+}
+
+fn perf_level(index: usize) -> Option<starnix::system::PerfLevel> {
+    perf_levels().into_iter().nth(index)
+}
+
+fn perf_levels() -> Vec<starnix::system::PerfLevel> {
+    let logical = ncpu();
+    let logical_max = configured_cpus();
+    let physical = physical_cpus();
+    normalize_perf_levels(
+        starnix::system::perf_levels(),
+        physical,
+        physical,
+        logical,
+        logical_max,
+    )
+}
+
+/// Reconcile host performance tiers with the overall CPU counts so `perflevel0`
+/// is always non-empty and the sum across `0..hw.nperflevels` matches `hw.*cpu`.
+fn normalize_perf_levels(
+    raw: Option<Vec<starnix::system::PerfLevel>>,
+    physical: u32,
+    physical_max: u32,
+    logical: u32,
+    logical_max: u32,
+) -> Vec<starnix::system::PerfLevel> {
+    use starnix::system::PerfLevel;
+
+    let logical = logical.max(1);
+    let logical_max = logical_max.max(logical);
+    let physical = physical.clamp(1, logical);
+    let physical_max = physical_max.clamp(physical, logical_max);
+    let single = || {
+        vec![PerfLevel {
+            physical_cpus: physical,
+            physical_cpus_max: physical_max,
+            logical_cpus: logical,
+            logical_cpus_max: logical_max,
+        }]
+    };
+
+    let Some(mut levels) = raw else {
+        return single();
+    };
+    levels.retain(|level| level.logical_cpus > 0);
+    if levels.len() <= 1 {
+        return single();
+    }
+    // Fold any third or lower tier into `perflevel1` so all CPUs stay accounted
+    // for under the two tiers this table publishes.
+    if levels.len() > 2 {
+        let tail: Vec<PerfLevel> = levels.drain(2..).collect();
+        for extra in tail {
+            levels[1].physical_cpus = levels[1].physical_cpus.saturating_add(extra.physical_cpus);
+            levels[1].physical_cpus_max = levels[1]
+                .physical_cpus_max
+                .saturating_add(extra.physical_cpus_max);
+            levels[1].logical_cpus = levels[1].logical_cpus.saturating_add(extra.logical_cpus);
+            levels[1].logical_cpus_max = levels[1]
+                .logical_cpus_max
+                .saturating_add(extra.logical_cpus_max);
+        }
+    }
+    for level in &mut levels {
+        level.physical_cpus = level.physical_cpus.clamp(1, level.logical_cpus);
+        level.logical_cpus_max = level.logical_cpus_max.max(level.logical_cpus);
+        level.physical_cpus_max = level
+            .physical_cpus_max
+            .clamp(level.physical_cpus, level.logical_cpus_max);
+    }
+
+    let sum_logical = levels[0]
+        .logical_cpus
+        .saturating_add(levels[1].logical_cpus);
+    let sum_physical = levels[0]
+        .physical_cpus
+        .saturating_add(levels[1].physical_cpus);
+    let sum_logical_max = levels[0]
+        .logical_cpus_max
+        .saturating_add(levels[1].logical_cpus_max);
+    let sum_physical_max = levels[0]
+        .physical_cpus_max
+        .saturating_add(levels[1].physical_cpus_max);
+    // A cgroup quota or affinity mask can reduce `ncpu()` below sysfs online
+    // counts; collapse to one level rather than inventing a split.
+    if sum_logical != logical
+        || sum_physical != physical
+        || sum_logical_max != logical_max
+        || sum_physical_max != physical_max
+    {
+        return single();
+    }
+    levels
 }
 
 #[cfg(target_os = "macos")]
@@ -1773,6 +1933,129 @@ mod tests {
         assert!(count("hw.physicalcpu") <= count("hw.logicalcpu"));
         assert!(count("hw.logicalcpu") <= count("hw.logicalcpu_max"));
         assert_eq!(count("hw.logicalcpu"), count("hw.ncpu"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn perflevel_counts_sum_to_machine_totals() {
+        let count = |name| u32::from_ne_bytes(ask_name(name).unwrap().try_into().unwrap());
+        let nperflevels = count("hw.nperflevels");
+        assert!(matches!(nperflevels, 1 | 2));
+        assert!(count("hw.perflevel0.logicalcpu") >= 1);
+        assert!(count("hw.perflevel0.physicalcpu") >= 1);
+        assert_eq!(
+            ask_str_name("hw.perflevel0.name").as_deref(),
+            Some("Performance")
+        );
+
+        let mut logical = count("hw.perflevel0.logicalcpu");
+        let mut logical_max = count("hw.perflevel0.logicalcpu_max");
+        let mut physical = count("hw.perflevel0.physicalcpu");
+        let mut physical_max = count("hw.perflevel0.physicalcpu_max");
+        if nperflevels == 2 {
+            assert_eq!(
+                ask_str_name("hw.perflevel1.name").as_deref(),
+                Some("Efficiency")
+            );
+            logical += count("hw.perflevel1.logicalcpu");
+            logical_max += count("hw.perflevel1.logicalcpu_max");
+            physical += count("hw.perflevel1.physicalcpu");
+            physical_max += count("hw.perflevel1.physicalcpu_max");
+        } else {
+            assert_eq!(ask_name("hw.perflevel1.logicalcpu"), None);
+            assert_eq!(ask_name("hw.perflevel1.physicalcpu"), None);
+            assert_eq!(ask_name("hw.perflevel1.name"), None);
+        }
+        assert_eq!(logical, count("hw.logicalcpu"));
+        assert_eq!(logical_max, count("hw.logicalcpu_max"));
+        assert_eq!(physical, count("hw.physicalcpu"));
+        assert_eq!(physical_max, count("hw.physicalcpu_max"));
+    }
+
+    #[test]
+    fn normalize_perf_levels_handles_symmetric_heterogeneous_and_constrained_hosts() {
+        use starnix::system::PerfLevel;
+
+        // Symmetric host with no host perflevel split -> single level.
+        assert_eq!(
+            normalize_perf_levels(None, 8, 8, 16, 16),
+            vec![PerfLevel {
+                physical_cpus: 8,
+                physical_cpus_max: 8,
+                logical_cpus: 16,
+                logical_cpus_max: 16,
+            }]
+        );
+
+        // Two-tier heterogeneous host matching totals -> preserved.
+        let heterogeneous = vec![
+            PerfLevel {
+                physical_cpus: 6,
+                physical_cpus_max: 6,
+                logical_cpus: 6,
+                logical_cpus_max: 6,
+            },
+            PerfLevel {
+                physical_cpus: 4,
+                physical_cpus_max: 4,
+                logical_cpus: 4,
+                logical_cpus_max: 4,
+            },
+        ];
+        assert_eq!(
+            normalize_perf_levels(Some(heterogeneous.clone()), 10, 10, 10, 10),
+            heterogeneous
+        );
+
+        // Three-tier host folds lower tiers into perflevel1.
+        let tri = vec![
+            PerfLevel {
+                physical_cpus: 1,
+                physical_cpus_max: 1,
+                logical_cpus: 1,
+                logical_cpus_max: 1,
+            },
+            PerfLevel {
+                physical_cpus: 3,
+                physical_cpus_max: 3,
+                logical_cpus: 3,
+                logical_cpus_max: 3,
+            },
+            PerfLevel {
+                physical_cpus: 4,
+                physical_cpus_max: 4,
+                logical_cpus: 4,
+                logical_cpus_max: 4,
+            },
+        ];
+        assert_eq!(
+            normalize_perf_levels(Some(tri), 8, 8, 8, 8),
+            vec![
+                PerfLevel {
+                    physical_cpus: 1,
+                    physical_cpus_max: 1,
+                    logical_cpus: 1,
+                    logical_cpus_max: 1,
+                },
+                PerfLevel {
+                    physical_cpus: 7,
+                    physical_cpus_max: 7,
+                    logical_cpus: 7,
+                    logical_cpus_max: 7,
+                },
+            ]
+        );
+
+        // Cgroup/affinity quota mismatch collapses cleanly to one level.
+        assert_eq!(
+            normalize_perf_levels(Some(heterogeneous), 4, 4, 4, 10),
+            vec![PerfLevel {
+                physical_cpus: 4,
+                physical_cpus_max: 4,
+                logical_cpus: 4,
+                logical_cpus_max: 10,
+            }]
+        );
     }
 
     #[test]

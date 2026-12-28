@@ -79,7 +79,7 @@ use crate::process::{
     Audit, Descriptor, FileId, Footprint, Identity, InUse, Process, Region, State, Thread, Usage,
 };
 use crate::socket::Peer;
-use crate::system::{CpuTicks, Memory, Swap, page_size};
+use crate::system::{CpuTicks, Memory, PerfLevel, Swap, page_size};
 
 /// `NODEV`: no controlling terminal.
 const NODEV: u64 = u64::MAX;
@@ -422,6 +422,10 @@ pub fn physical_cores() -> Option<u32> {
     sysctl::by_name::<libc::c_int>(c"kern.smp.cores")
         .filter(|&cores| cores > 0)
         .map(|cores| cores as u32)
+}
+
+pub fn perf_levels() -> Option<Vec<PerfLevel>> {
+    None
 }
 
 pub fn cpu_brand() -> Option<String> {

@@ -130,7 +130,7 @@ use crate::process::{
     Audit, Descriptor, DescriptorKind, Footprint, Identity, Process, Region, State, Thread, Usage,
 };
 use crate::socket::Peer;
-use crate::system::{CpuTicks, Memory, Swap, page_size};
+use crate::system::{CpuTicks, Memory, PerfLevel, Swap, page_size};
 
 /// `<sys/proc_info.h>` flavours the `libc` crate does not name.
 const PROC_PIDREGIONINFO: c_int = 7;
@@ -621,6 +621,32 @@ pub fn physical_cores() -> Option<u32> {
     sysctl::by_name::<c_int>(c"hw.physicalcpu")
         .filter(|&cores| cores > 0)
         .map(|cores| cores as u32)
+}
+
+pub fn perf_levels() -> Option<Vec<PerfLevel>> {
+    let count = sysctl::by_name::<c_int>(c"hw.nperflevels").filter(|&n| n > 0)? as u32;
+    let ask = |level: u32, leaf: &str| -> Option<u32> {
+        let name = std::ffi::CString::new(format!("hw.perflevel{level}.{leaf}")).ok()?;
+        sysctl::by_name::<c_int>(&name)
+            .filter(|&n| n > 0)
+            .map(|n| n as u32)
+    };
+    let mut levels = Vec::with_capacity(count as usize);
+    for level in 0..count {
+        let logical = ask(level, "logicalcpu")?;
+        let physical = ask(level, "physicalcpu")?.min(logical);
+        let logical_max = ask(level, "logicalcpu_max").unwrap_or(logical).max(logical);
+        let physical_max = ask(level, "physicalcpu_max")
+            .unwrap_or(physical)
+            .clamp(physical, logical_max);
+        levels.push(PerfLevel {
+            physical_cpus: physical,
+            physical_cpus_max: physical_max,
+            logical_cpus: logical,
+            logical_cpus_max: logical_max,
+        });
+    }
+    (!levels.is_empty()).then_some(levels)
 }
 
 pub fn cpu_brand() -> Option<String> {

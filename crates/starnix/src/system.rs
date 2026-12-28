@@ -35,6 +35,15 @@ pub struct Swap {
     pub free: u64,
 }
 
+/// One CPU performance tier, ordered from fastest to slowest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerfLevel {
+    pub physical_cpus: u32,
+    pub physical_cpus_max: u32,
+    pub logical_cpus: u32,
+    pub logical_cpus_max: u32,
+}
+
 /// The sysctl through which the Rosemary hypervisor companion says what its
 /// kernel maps and protects memory in, an `int`. Any other kernel answers `ENOENT`.
 pub const HV_PAGE_SIZE_SYSCTL: &core::ffi::CStr = c"rosemary.hv.page_size";
@@ -100,6 +109,11 @@ pub fn cpu_ticks() -> CpuTicks {
 /// Physical cores, where the host can tell them from SMT threads.
 pub fn physical_cores() -> Option<u32> {
     sys::physical_cores()
+}
+
+/// Distinct CPU performance tiers, fastest first, where the host exposes them.
+pub fn perf_levels() -> Option<Vec<PerfLevel>> {
+    sys::perf_levels()
 }
 
 /// The CPU's marketing name.
@@ -176,6 +190,20 @@ mod tests {
     fn there_is_at_least_one_core() {
         assert!(physical_cores().is_none_or(|cores| cores >= 1));
         assert!(packages().is_none_or(|packages| packages >= 1));
+    }
+
+    #[test]
+    fn perf_levels_have_consistent_counts() {
+        if let Some(levels) = perf_levels() {
+            assert!(!levels.is_empty());
+            for level in levels {
+                assert!(level.physical_cpus >= 1);
+                assert!(level.physical_cpus <= level.logical_cpus);
+                assert!(level.logical_cpus <= level.logical_cpus_max);
+                assert!(level.physical_cpus <= level.physical_cpus_max);
+                assert!(level.physical_cpus_max <= level.logical_cpus_max);
+            }
+        }
     }
 
     #[test]
