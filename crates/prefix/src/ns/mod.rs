@@ -306,6 +306,34 @@ pub fn host_path(guest: &str) -> PathBuf {
     }
 }
 
+/// Resolve an absolute `guest` path inside the current prefix's optional
+/// `<prefix>/overlay/` directory, or `None` in identity mode or if `guest` is
+/// not a clean absolute path.
+pub fn overlay_path(guest: &str) -> Option<PathBuf> {
+    overlay_path_in(current()?, guest)
+}
+
+/// Resolve an absolute `guest` path inside `prefix`'s optional `overlay/`
+/// directory, rejecting relative paths and `..` traversal components so
+/// lookups remain strictly inside `<prefix>/overlay/`.
+pub fn overlay_path_in(prefix: &Prefix, guest: &str) -> Option<PathBuf> {
+    if !guest.starts_with('/') {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for component in Path::new(guest).components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => relative.push(part),
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(prefix.overlay().join(relative))
+}
+
 /// [`host_path`], spelled the way the filesystem spells it when only a
 /// case-insensitive reading of it exists.
 ///
@@ -399,5 +427,19 @@ mod tests {
             to_host_at(3, c"Contents/Info.plist"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn overlay_path_resolves_clean_absolute_paths_and_rejects_traversal() {
+        let prefix = Prefix::at("/prefixes/test");
+        assert_eq!(
+            overlay_path_in(&prefix, "/usr/lib/swift/libswiftCore.dylib"),
+            Some(PathBuf::from(
+                "/prefixes/test/overlay/usr/lib/swift/libswiftCore.dylib"
+            ))
+        );
+        assert_eq!(overlay_path_in(&prefix, "usr/lib/libfoo.dylib"), None);
+        assert_eq!(overlay_path_in(&prefix, "/usr/../etc/passwd"), None);
+        assert_eq!(overlay_path_in(&prefix, "/"), None);
     }
 }

@@ -376,6 +376,80 @@ static OPAQUE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// do not resend `wl_surface.set_opaque_region`.
 static OPAQUE_REGIONS: Mutex<Option<HashMap<usize, Option<sdl3::Rect>>>> = Mutex::new(None);
 
+/// The last Wayland background blur regions applied to each SDL window, in
+/// surface-local window coordinates, so steady frames do not resend blur state.
+static BLUR_REGIONS: Mutex<Option<HashMap<usize, Vec<(i32, i32, i32, i32)>>>> = Mutex::new(None);
+
+/// Whether `sdl` currently has any behind-window blurred regions that require
+/// compositor translucency (excluding them from `wl_surface.set_opaque_region`).
+pub(crate) fn has_blur_regions(sdl: sdl3::Window) -> bool {
+    BLUR_REGIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|regions| regions.get(&(sdl as usize)))
+        .is_some_and(|rects| !rects.is_empty())
+}
+
+/// Update `sdl`'s Wayland compositor blur regions (surface-local `(x, y, w, h)`
+/// rects). Clears the surface opaque region when transitioning to blurred so
+/// the compositor blends behind the window on the first frame.
+pub(crate) fn set_blur_regions(sdl: sdl3::Window, regions: Vec<(i32, i32, i32, i32)>) {
+    let changed = {
+        let mut map = BLUR_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get_or_insert_with(HashMap::new).entry(sdl as usize);
+        match entry {
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                if occupied.get() == &regions {
+                    false
+                } else {
+                    occupied.insert(regions.clone());
+                    true
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                if regions.is_empty() {
+                    false
+                } else {
+                    vacant.insert(regions.clone());
+                    true
+                }
+            }
+        }
+    };
+    if !changed || !sdl3::video::is_wayland() {
+        return;
+    }
+    if !regions.is_empty() && !force_opaque() {
+        let was_opaque = OPAQUE_REGIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|map| map.get(&(sdl as usize)).copied())
+            .flatten()
+            .is_some();
+        if was_opaque && sdl3::video::set_window_opaque_region(sdl, None) {
+            OPAQUE_REGIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(sdl as usize, None);
+        }
+    }
+    sdl3::video::set_window_blur_regions(sdl, &regions);
+}
+
+#[cfg(test)]
+pub(crate) fn blur_regions_for_tests(sdl: sdl3::Window) -> Vec<(i32, i32, i32, i32)> {
+    BLUR_REGIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|regions| regions.get(&(sdl as usize)))
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// `sdl` is presented through a path that ignores alpha from now on. Its
 /// corners are drawn square: cut out, they would show black.
 pub fn presented_opaque(sdl: sdl3::Window) {
@@ -396,6 +470,13 @@ pub(crate) fn destroyed(sdl: sdl3::Window) {
         .unwrap_or_else(|e| e.into_inner())
         .retain(|opaque| *opaque != sdl as usize);
     if let Some(regions) = OPAQUE_REGIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        regions.remove(&(sdl as usize));
+    }
+    if let Some(regions) = BLUR_REGIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
@@ -480,7 +561,7 @@ fn sync_wayland_opaque_region(config: Config, facts: &Facts) {
     let desired = wayland_opaque_region_for(
         flags,
         facts.titled,
-        crate::window::shows_guest_alpha(sdl),
+        crate::window::shows_guest_alpha(sdl) || has_blur_regions(sdl),
         presented_opaque,
         config.decorations == Decorations::Client,
         force_opaque(),

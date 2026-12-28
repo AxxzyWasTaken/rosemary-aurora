@@ -84,6 +84,11 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ),
     ("CAGradientLayer", Some("CALayer"), crate::layer::INSTANCE_SIZE),
     ("CAOpenGLLayer", Some("CALayer"), crate::layer::INSTANCE_SIZE),
+    (
+        "CABackdropLayer",
+        Some("CALayer"),
+        crate::layer::BACKDROP_INSTANCE_SIZE,
+    ),
     // Basic animations; their state is `crate::coreanimation`'s side tables.
     ("CAAnimation", None, 0),
     ("CAPropertyAnimation", Some("CAAnimation"), 0),
@@ -106,6 +111,8 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSTableCellView", Some("NSView"), 0),
     ("NSTableRowView", Some("NSView"), 0),
     ("NSVisualEffectView", Some("NSView"), 0),
+    ("NSGlassEffectView", Some("NSView"), 0),
+    ("NSGlassEffectContainerView", Some("NSView"), 0),
     // The window's root view, above the content view.
     ("NSThemeFrame", Some("NSView"), 0),
     ("NSTableColumn", None, 0),

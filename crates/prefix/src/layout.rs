@@ -9,6 +9,11 @@ pub const CONTROL: &str = ".rosemary";
 /// The directory that is the guest's `/`.
 pub const DRIVE: &str = "root";
 
+/// Optional overlay directory layered ahead of [`DRIVE`] for userland Mach-O
+/// libraries (e.g. Swift/OpenSwiftUI) without altering MiniDarwin's verified
+/// `root/` tree.
+pub const OVERLAY: &str = "overlay";
+
 /// Prefix-owned paths expected alongside the downloaded MiniDarwin base.
 /// The user's files inside these directories are not part of the base.
 const DIRECTORIES: &[&str] = &[
@@ -243,6 +248,11 @@ impl Prefix {
         self.directory.join(DRIVE)
     }
 
+    /// Optional Mach-O overlay directory resolved before [`Self::drive`].
+    pub fn overlay(&self) -> PathBuf {
+        self.directory.join(OVERLAY)
+    }
+
     /// Where `state.yaml`, `spec.yaml` and the manifest live.
     pub fn control(&self) -> PathBuf {
         self.directory.join(CONTROL)
@@ -416,6 +426,7 @@ mod tests {
     fn a_prefix_knows_its_drive_and_control_directories() {
         let prefix = Prefix::at("/prefixes/game");
         assert_eq!(prefix.drive(), PathBuf::from("/prefixes/game/root"));
+        assert_eq!(prefix.overlay(), PathBuf::from("/prefixes/game/overlay"));
         assert_eq!(prefix.control(), PathBuf::from("/prefixes/game/.rosemary"));
     }
 }

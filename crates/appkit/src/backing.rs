@@ -1448,6 +1448,11 @@ fn current_focus() -> Option<Focus> {
     FOCUS.with(|stack| stack.borrow().last().copied())
 }
 
+/// Backing pixel density (`pixels / point`) for the currently focused view.
+pub(crate) fn current_focus_density() -> f64 {
+    current_focus().map_or(1.0, |focus| focus.density)
+}
+
 impl Focus {
     /// The store's top-left pixel in the view.
     fn origin(&self) -> (i64, i64) {
@@ -3885,6 +3890,109 @@ fn compose_window(window: Id) {
         }
     }
 
+    // Classify translucent effect views (`NSVisualEffectView`,
+    // `NSGlassEffectView`, and enabled `CABackdropLayer`s) and publish
+    // behind-window blur regions to the Wayland compositor before taking
+    // `STORES` so `decor` and compositor locks never nest under `STORES`.
+    #[derive(Clone, Copy)]
+    enum EffectMode {
+        None,
+        BehindWindow,
+        WithinWindow {
+            corner_radius_px: f64,
+            blur_radius: usize,
+        },
+        BackdropLayer {
+            blur_radius: usize,
+        },
+    }
+    let (points_w, points_h) = sdl3::video::window_size(sdl).unwrap_or((width as i32, height as i32));
+    let density = if points_w > 0 {
+        f64::from(width) / f64::from(points_w)
+    } else {
+        1.0
+    };
+    let (effect_modes, blur_regions, has_effect_views) = {
+        let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut modes = Vec::with_capacity(placed.len());
+        let mut blur_rects = Vec::new();
+        let mut drawn_below: Vec<Rect> = Vec::new();
+        let mut any_effect = false;
+        let default_blur = crate::visual_effect::default_blur_radius_px(density);
+        let sx = f64::from(points_w.max(1)) / f64::from(width);
+        let sy = f64::from(points_h.max(1)) / f64::from(height);
+        let push_blur_rect = |clip: Rect, out: &mut Vec<(i32, i32, i32, i32)>| {
+            if clip.is_empty() {
+                return;
+            }
+            let x0 = ((clip.x as f64) * sx).floor().clamp(0.0, f64::from(points_w)) as i32;
+            let y0 = ((clip.y as f64) * sy).floor().clamp(0.0, f64::from(points_h)) as i32;
+            let x1 = (((clip.x + clip.width) as f64) * sx)
+                .ceil()
+                .clamp(f64::from(x0), f64::from(points_w)) as i32;
+            let y1 = (((clip.y + clip.height) as f64) * sy)
+                .ceil()
+                .clamp(f64::from(y0), f64::from(points_h)) as i32;
+            if x1 > x0 && y1 > y0 {
+                out.push((x0, y0, x1 - x0, y1 - y0));
+            }
+        };
+        for p in &placed {
+            let layer = crate::view::layer_of(p.view);
+            let mode = if crate::visual_effect::blends_behind_window(p.view) {
+                any_effect = true;
+                if p.alpha > 0.0 {
+                    push_blur_rect(p.clip, &mut blur_rects);
+                }
+                EffectMode::BehindWindow
+            } else if crate::visual_effect::blends_within_window(p.view) {
+                any_effect = true;
+                EffectMode::WithinWindow {
+                    corner_radius_px: 0.0,
+                    blur_radius: default_blur,
+                }
+            } else if crate::visual_effect::is_glass_effect_view(p.view) {
+                any_effect = true;
+                let over_content = drawn_below
+                    .iter()
+                    .any(|below| !below.intersection(&p.clip).is_empty());
+                if over_content {
+                    EffectMode::WithinWindow {
+                        corner_radius_px: crate::visual_effect::corner_radius_of(p.view) * density,
+                        blur_radius: default_blur,
+                    }
+                } else {
+                    if p.alpha > 0.0 {
+                        push_blur_rect(p.clip, &mut blur_rects);
+                    }
+                    EffectMode::BehindWindow
+                }
+            } else if crate::layer::backdrop_enabled(layer) {
+                any_effect = true;
+                let scale = crate::layer::backdrop_scale(layer);
+                let blur_radius = ((default_blur as f64) * scale.clamp(0.25, 2.0))
+                    .round()
+                    .clamp(1.0, 24.0) as usize;
+                EffectMode::BackdropLayer { blur_radius }
+            } else {
+                EffectMode::None
+            };
+            modes.push(mode);
+            let draws_content = !matches!(mode, EffectMode::BehindWindow)
+                && (views
+                    .as_ref()
+                    .is_some_and(|v| v.contains_key(&(p.view as usize)))
+                    || crate::coreanimation::has_tree(layer)
+                    || crate::layer::is_metal(layer)
+                    || overlaid.contains(&(p.view as usize)));
+            if draws_content && !p.clip.is_empty() {
+                drawn_below.push(p.clip);
+            }
+        }
+        (modes, blur_rects, any_effect)
+    };
+    crate::decor::set_blur_regions(sdl, blur_regions);
+
     let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
     // A window no view has drawn into has nothing to compose. Composing it
     // anyway makes a store of transparent black out of the content view's own
@@ -3899,7 +4007,7 @@ fn compose_window(window: Id) {
         .is_some_and(|stores| stores.contains_key(&(sdl as usize)));
     // A window with chrome always has something of its own to show.
     let chrome = crate::decor::pixels(sdl);
-    if !composed_before && holes.is_empty() && chrome.is_none() {
+    if !composed_before && holes.is_empty() && chrome.is_none() && !has_effect_views {
         let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
         let drawn = views.as_ref().is_some_and(|views| {
             placed
@@ -3970,7 +4078,20 @@ fn compose_window(window: Id) {
     let chrome_changed =
         std::mem::replace(&mut state.chrome, chrome_generation) != chrome_generation;
     drop(windows);
-    let region = region.intersection(&whole);
+    let mut region = region.intersection(&whole);
+    if !region.is_empty() {
+        // Expand partial damage to cover any intersecting within-window blur
+        // surface so the separable blur kernel never produces tile seams.
+        for (p, mode) in placed.iter().zip(&effect_modes) {
+            if matches!(
+                mode,
+                EffectMode::WithinWindow { .. } | EffectMode::BackdropLayer { .. }
+            ) && !p.clip.intersection(&region).is_empty()
+            {
+                region = region.union(&p.clip).intersection(&whole);
+            }
+        }
+    }
     if region.is_empty() {
         if let Some(chrome) = chrome.as_ref().filter(|_| chrome_changed || resized) {
             copy_chrome(store, chrome);
@@ -4032,11 +4153,100 @@ fn compose_window(window: Id) {
             Pass::Background
         };
         render(p.view, store, p.rect, clip, pass);
-        if let Some(source) = views
-            .as_ref()
-            .and_then(|views| views.get(&(p.view as usize)))
-        {
-            blend_at(store, source, p.rect.x, p.rect.y, clip, p.alpha);
+        match effect_modes[index] {
+            EffectMode::BehindWindow => {
+                let corner_radius_px = crate::visual_effect::corner_radius_of(p.view) * density;
+                if let Some(source) = views
+                    .as_ref()
+                    .and_then(|views| views.get(&(p.view as usize)))
+                {
+                    crate::visual_effect::composite_behind_window_store(
+                        &mut store.pixels,
+                        store.width,
+                        store.height,
+                        &source.pixels,
+                        source.width,
+                        source.height,
+                        source.origin,
+                        p.rect.x,
+                        p.rect.y,
+                        p.rect,
+                        clip,
+                        p.alpha,
+                        corner_radius_px,
+                        crate::visual_effect::base_alpha_of(p.view),
+                    );
+                } else {
+                    crate::visual_effect::render_effect_into_buffer(
+                        p.view,
+                        &mut store.pixels,
+                        store.width,
+                        store.height,
+                        p.rect,
+                        clip,
+                        density,
+                        p.alpha,
+                        true,
+                    );
+                }
+            }
+            EffectMode::WithinWindow {
+                corner_radius_px,
+                blur_radius,
+            } => {
+                crate::visual_effect::blur_backdrop_region(
+                    &mut store.pixels,
+                    store.width,
+                    store.height,
+                    p.rect,
+                    clip,
+                    corner_radius_px,
+                    blur_radius,
+                );
+                if let Some(source) = views
+                    .as_ref()
+                    .and_then(|views| views.get(&(p.view as usize)))
+                {
+                    blend_at(store, source, p.rect.x, p.rect.y, clip, p.alpha);
+                } else {
+                    crate::visual_effect::render_effect_into_buffer(
+                        p.view,
+                        &mut store.pixels,
+                        store.width,
+                        store.height,
+                        p.rect,
+                        clip,
+                        density,
+                        p.alpha,
+                        false,
+                    );
+                }
+            }
+            EffectMode::BackdropLayer { blur_radius } => {
+                crate::visual_effect::blur_backdrop_region(
+                    &mut store.pixels,
+                    store.width,
+                    store.height,
+                    p.rect,
+                    clip,
+                    0.0,
+                    blur_radius,
+                );
+                if let Some(source) = views
+                    .as_ref()
+                    .and_then(|views| views.get(&(p.view as usize)))
+                {
+                    blend_at(store, source, p.rect.x, p.rect.y, clip, p.alpha);
+                }
+            }
+            EffectMode::None => {
+                if let Some(source) = views
+                    .as_ref()
+                    .and_then(|views| views.get(&(p.view as usize)))
+                {
+                    blend_at(store, source, p.rect.x, p.rect.y, clip, p.alpha);
+                }
+            }
         }
         if render(p.view, store, p.rect, clip, Pass::Sublayers) {
             animating.push(p.view as usize);
