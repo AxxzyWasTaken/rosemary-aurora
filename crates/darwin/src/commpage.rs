@@ -14,10 +14,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::cpu::{Feature, has};
 use crate::sysctl::{GuestArch, guest_arch, is_translated};
 
-/// `_COMM_PAGE64_BASE_ADDRESS`.
+/// `_COMM_PAGE64_BASE_ADDRESS` on x86-64 Darwin.
 pub const COMM_PAGE64_BASE_ADDRESS: u64 = 0x0000_7fff_ffe0_0000;
-/// `_COMM_PAGE64_AREA_LENGTH`.
+/// `_COMM_PAGE64_AREA_LENGTH` on x86-64 Darwin.
 const COMM_PAGE64_AREA_LENGTH: usize = 4096;
+
+/// `_COMM_PAGE64_BASE_ADDRESS` on arm64 Darwin (`0x0000_000f_ffff_c000`).
+pub const COMM_PAGE_ARM64_BASE_ADDRESS: u64 = 0x0000_000f_ffff_c000;
+/// One 16 KiB Apple Silicon page covering the arm64 comm page.
+const COMM_PAGE_ARM64_AREA_LENGTH: usize = 16384;
 
 const COMM_PAGE_SIGNATURE: usize = 0x000;
 const COMM_PAGE_CPU_CAPABILITIES64: usize = 0x010;
@@ -74,20 +79,18 @@ const K_HAS_AVX512BITALG: u64 = 0x0001_0000_0000_0000;
 const K_HAS_AVX512VPOPCNTDQ: u64 = 0x0002_0000_0000_0000;
 const K_IS_TRANSLATED: u64 = 0x4000_0000_0000_0000;
 
-/// Whether [`reserve`] holds the comm page's address.
+/// Whether [`reserve`] holds the x86-64 comm page's address.
 static RESERVED: AtomicBool = AtomicBool::new(false);
+/// Whether [`reserve`] holds the arm64 comm page's address.
+static RESERVED_ARM64: AtomicBool = AtomicBool::new(false);
 
-/// Hold the comm page's address with an inaccessible page, for [`install`] to
-/// map over. Needed before anything else maps memory where the host places new
-/// mappings just below it, as it does once confined to a Mac's address range.
-/// An arm64 guest leaves the page unused, as a Mac has nothing there.
-pub fn reserve() {
-    let wanted = COMM_PAGE64_BASE_ADDRESS as usize as *mut libc::c_void;
+fn reserve_at(base: u64, len: usize, flag: &AtomicBool) {
+    let wanted = base as usize as *mut libc::c_void;
     // SAFETY: a hint, so this replaces nothing.
     let page = unsafe {
         libc::mmap(
             wanted,
-            COMM_PAGE64_AREA_LENGTH,
+            len,
             libc::PROT_NONE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
@@ -96,25 +99,45 @@ pub fn reserve() {
     };
     match page {
         libc::MAP_FAILED => {}
-        page if page == wanted => RESERVED.store(true, Ordering::Relaxed),
+        page if page == wanted => flag.store(true, Ordering::Relaxed),
         // SAFETY: `page` is the mapping just made, and nothing refers to it.
         page => unsafe {
-            libc::munmap(page, COMM_PAGE64_AREA_LENGTH);
+            libc::munmap(page, len);
         },
     }
 }
 
-/// Map and fill the comm page for an x86-64 guest. Does nothing for an arm64
-/// guest, whose comm page lives elsewhere and is not provided.
+/// Hold the comm page's address with an inaccessible page, for [`install`] to
+/// map over. Needed before anything else maps memory where the host places new
+/// mappings just below it, as it does once confined to a Mac's address range.
+pub fn reserve() {
+    reserve_at(COMM_PAGE64_BASE_ADDRESS, COMM_PAGE64_AREA_LENGTH, &RESERVED);
+    reserve_at(
+        COMM_PAGE_ARM64_BASE_ADDRESS,
+        COMM_PAGE_ARM64_AREA_LENGTH,
+        &RESERVED_ARM64,
+    );
+}
+
+/// Map and fill the comm page for the active guest architecture (x86-64 or arm64).
 pub fn install() -> std::io::Result<()> {
-    if guest_arch() != GuestArch::X86_64 {
-        return Ok(());
-    }
-    let wanted = COMM_PAGE64_BASE_ADDRESS as usize as *mut libc::c_void;
+    let (base, len, reserved) = match guest_arch() {
+        GuestArch::X86_64 => (
+            COMM_PAGE64_BASE_ADDRESS,
+            COMM_PAGE64_AREA_LENGTH,
+            &RESERVED,
+        ),
+        GuestArch::Arm64 => (
+            COMM_PAGE_ARM64_BASE_ADDRESS,
+            COMM_PAGE_ARM64_AREA_LENGTH,
+            &RESERVED_ARM64,
+        ),
+    };
+    let wanted = base as usize as *mut libc::c_void;
     // Fixed only over this module's own reservation. Otherwise a hint, so
     // that a host which already has something there keeps it and this
     // reports the clash instead.
-    let fixed = match RESERVED.load(Ordering::Relaxed) {
+    let fixed = match reserved.load(Ordering::Relaxed) {
         true => libc::MAP_FIXED,
         false => 0,
     };
@@ -123,7 +146,7 @@ pub fn install() -> std::io::Result<()> {
     let page = unsafe {
         libc::mmap(
             wanted,
-            COMM_PAGE64_AREA_LENGTH,
+            len,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | fixed,
             -1,
@@ -135,15 +158,14 @@ pub fn install() -> std::io::Result<()> {
     }
     if page != wanted {
         // SAFETY: `page` is the mapping just made, and nothing refers to it.
-        unsafe { libc::munmap(page, COMM_PAGE64_AREA_LENGTH) };
+        unsafe { libc::munmap(page, len) };
         return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse));
     }
     // SAFETY: `page` is a fresh, writable, zeroed mapping of exactly this length.
-    let bytes =
-        unsafe { std::slice::from_raw_parts_mut(page.cast::<u8>(), COMM_PAGE64_AREA_LENGTH) };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(page.cast::<u8>(), len) };
     fill(bytes);
     // SAFETY: as above; the kernel's comm page is read-only to the process.
-    if unsafe { libc::mprotect(page, COMM_PAGE64_AREA_LENGTH, libc::PROT_READ) } != 0 {
+    if unsafe { libc::mprotect(page, len, libc::PROT_READ) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())

@@ -148,6 +148,12 @@ impl BodyLowering<'_> {
                 });
                 return Ok(Lowered::Done);
             }
+            // A lifetime marker bounds a local's live range for
+            // LLVM's own optimizers. SPIR-V has no such thing, and
+            // the variable is live for the whole function there.
+            if name.starts_with("llvm.lifetime.") {
+                return Ok(Lowered::Done);
+            }
             if args.len() != parameters.len() {
                 return Err(semantic("LLVM call arity mismatch"));
             }
@@ -158,12 +164,6 @@ impl BodyLowering<'_> {
                     return Err(semantic("LLVM call argument type mismatch"));
                 }
                 actual.push(value);
-            }
-            // A lifetime marker bounds a local's live range for
-            // LLVM's own optimizers. SPIR-V has no such thing, and
-            // the variable is live for the whole function there.
-            if name.starts_with("llvm.lifetime.") {
-                return Ok(Lowered::Done);
             }
             let kind = if name.starts_with("air.normalize_function_constant_predicate.") {
                 // A static initializer turns an integer expression derived

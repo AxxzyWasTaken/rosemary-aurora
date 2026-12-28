@@ -601,6 +601,50 @@ pub unsafe extern "C" fn mach_vm_map(
     KERN_SUCCESS
 }
 
+/// Darwin arm64 ABI adapter for [`mach_vm_map`].
+///
+/// On Darwin arm64, stack arguments narrower than 8 bytes are packed to their
+/// natural alignment rather than promoted to 8-byte slots as in Linux AAPCS64.
+/// `mach_vm_map` passes `cur_protection: i32` at `[sp+0]`, `max_protection: i32`
+/// at `[sp+4]`, and `inheritance: u32` at `[sp+8]`. Reading `[sp+0]` as a `u64`
+/// and `[sp+8]` as a `u32` matches Darwin's layout under Linux AAPCS64.
+///
+/// # Safety
+///
+/// As [`mach_vm_map`].
+#[cfg(target_arch = "aarch64")]
+pub unsafe extern "C" fn mach_vm_map_darwin(
+    task: Name,
+    address: *mut u64,
+    size: u64,
+    mask: u64,
+    flags: i32,
+    object: Name,
+    offset: u64,
+    copy: u32,
+    prot_pair: u64,
+    inheritance: u32,
+) -> i32 {
+    let cur_protection = (prot_pair & 0xffff_ffff) as i32;
+    let max_protection = (prot_pair >> 32) as i32;
+    // SAFETY: forwarded with identical preconditions.
+    unsafe {
+        mach_vm_map(
+            task,
+            address,
+            size,
+            mask,
+            flags,
+            object,
+            offset,
+            copy,
+            cur_protection,
+            max_protection,
+            inheritance,
+        )
+    }
+}
+
 /// `_kernelrpc_mach_vm_map_trap`: [`mach_vm_map`] of zero-filled memory, with
 /// every maximum protection and inherited by copy.
 ///

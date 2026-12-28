@@ -1035,6 +1035,20 @@ struct DisplayMode {
     fixed: Option<sdl3::DisplayMode>,
 }
 
+fn display_mode_class() -> *const objc::class::Class {
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let ptr = *CLASS.get_or_init(|| {
+        let class = corefoundation::base::register(
+            c"CGDisplayMode",
+            None,
+            std::mem::size_of::<DisplayMode>(),
+            true,
+        );
+        objc::class::ptr(class) as usize
+    });
+    ptr as *const objc::class::Class
+}
+
 fn new_mode(display: u32, fixed: Option<sdl3::DisplayMode>) -> *const c_void {
     let properties = corefoundation::collections::new_dictionary(
         &[],
@@ -1043,7 +1057,7 @@ fn new_mode(display: u32, fixed: Option<sdl3::DisplayMode>) -> *const c_void {
         false,
     );
     let mode = Box::leak(Box::new(DisplayMode {
-        _base: [0; 2],
+        _base: [display_mode_class() as usize, 0],
         properties,
         display,
         fixed,

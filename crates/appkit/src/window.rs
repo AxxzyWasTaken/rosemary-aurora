@@ -4123,6 +4123,10 @@ unsafe extern "C" fn is_miniaturized(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).miniaturized != 0) as u8
 }
 
+unsafe extern "C" fn in_live_resize(_receiver: Id, _sel: Sel) -> u8 {
+    0
+}
+
 /// `-miniaturize:`: the window manager's minimize, where it has one, and
 /// otherwise off the screen.
 unsafe extern "C" fn miniaturize(receiver: Id, sel: Sel, sender: Id) {
@@ -5366,6 +5370,7 @@ pub(crate) fn install() {
         "deminiaturize:" => deminiaturize, c"v24@0:8@16";
         "isMiniaturized" => is_miniaturized, c"c16@0:8";
         "isZoomed" => is_zoomed, c"c16@0:8";
+        "inLiveResize" => in_live_resize, c"c16@0:8";
         "center" => ignored, c"v16@0:8";
         "display" => display_window, c"v16@0:8";
         "displayIfNeeded" => ignored, c"v16@0:8";

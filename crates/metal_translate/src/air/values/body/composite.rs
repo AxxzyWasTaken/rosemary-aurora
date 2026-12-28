@@ -234,26 +234,87 @@ impl BodyLowering<'_> {
             ) else {
                 return Err(semantic("LLVM insertvalue record is too short"));
             };
-            let [index] = rest[index_at.min(rest.len())..] else {
-                return Err(semantic(
-                    "LLVM insertvalue names more than one aggregate index",
-                ));
-            };
+            let indices = &rest[index_at.min(rest.len())..];
+            if indices.is_empty() {
+                return Err(semantic("LLVM insertvalue record is too short"));
+            }
             let (ty, composite) = self.operand(*aggregate, aggregate_ty.first(), record, fields)?;
             let (object_ty, object) = self.operand(*object, object_ty.first(), record, fields)?;
-            let index = u32::try_from(index)
-                .map_err(|_| semantic("LLVM insertvalue index is too large"))?;
-            if member_type(&self.types[ty], index)? != object_ty {
-                return Err(semantic("LLVM insertvalue element type mismatch"));
+            if indices.len() == 1 {
+                let index = u32::try_from(indices[0])
+                    .map_err(|_| semantic("LLVM insertvalue index is too large"))?;
+                if member_type(&self.types[ty], index)? != object_ty {
+                    return Err(semantic("LLVM insertvalue element type mismatch"));
+                }
+                (
+                    ty,
+                    InstructionKind::CompositeInsert {
+                        composite,
+                        object,
+                        index,
+                    },
+                )
+            } else {
+                // Multi-index insertvalue: extract nested sub-aggregates along the
+                // prefix path, insert at the leaf, then rebuild back to the root.
+                let mut chain = Vec::with_capacity(indices.len() - 1);
+                let mut cur_ty = ty;
+                let mut cur_val = composite;
+                for &raw_index in &indices[..indices.len() - 1] {
+                    let index = u32::try_from(raw_index)
+                        .map_err(|_| semantic("LLVM insertvalue index is too large"))?;
+                    let next_ty = member_type(&self.types[cur_ty], index)?;
+                    chain.push((cur_ty, cur_val.clone(), index));
+                    cur_val = emit(
+                        &mut self.function,
+                        &mut self.instructions,
+                        ir_type(next_ty, self.types)?,
+                        InstructionKind::CompositeExtract {
+                            composite: cur_val,
+                            index,
+                        },
+                    );
+                    cur_ty = next_ty;
+                }
+                let last_index = u32::try_from(*indices.last().unwrap())
+                    .map_err(|_| semantic("LLVM insertvalue index is too large"))?;
+                if member_type(&self.types[cur_ty], last_index)? != object_ty {
+                    return Err(semantic("LLVM insertvalue element type mismatch"));
+                }
+                let mut rebuilt = emit(
+                    &mut self.function,
+                    &mut self.instructions,
+                    ir_type(cur_ty, self.types)?,
+                    InstructionKind::CompositeInsert {
+                        composite: cur_val,
+                        object,
+                        index: last_index,
+                    },
+                );
+                while let Some((parent_ty, parent_val, index)) = chain.pop() {
+                    if chain.is_empty() {
+                        return Ok(Lowered::Value(
+                            parent_ty,
+                            InstructionKind::CompositeInsert {
+                                composite: parent_val,
+                                object: rebuilt,
+                                index,
+                            },
+                        ));
+                    }
+                    rebuilt = emit(
+                        &mut self.function,
+                        &mut self.instructions,
+                        ir_type(parent_ty, self.types)?,
+                        InstructionKind::CompositeInsert {
+                            composite: parent_val,
+                            object: rebuilt,
+                            index,
+                        },
+                    );
+                }
+                unreachable!("indices.len() > 1 guarantees non-empty chain")
             }
-            (
-                ty,
-                InstructionKind::CompositeInsert {
-                    composite,
-                    object,
-                    index,
-                },
-            )
         };
         Ok(Lowered::Value(ty, kind))
     }

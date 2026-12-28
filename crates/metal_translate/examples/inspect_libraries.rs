@@ -1,7 +1,7 @@
 use metal_translate::{
     FunctionConstantValues, PassPipeline, TargetProfile,
     air::{AirInput, parse_air},
-    emit_spirv, metallib_air, specialize,
+    emit_spirv, metallib_airs, metallib_module_functions, specialize,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,64 +31,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .take(limit)
         .enumerate()
     {
-        let result = metallib_air(&bytes[offset..])
-            .inspect(|air| {
-                // The AIR itself, for `llvm-dis`, when a rejection needs to be
-                // read against the bitcode which produced it. Off unless asked
-                // for: this is the shader's own source in another form.
-                if let Some(directory) = std::env::var_os("ROSEMARY_AIR_OUT") {
-                    let path = std::path::Path::new(&directory).join(format!("{ordinal}.bc"));
-                    let _ = std::fs::write(path, air);
-                }
-            })
-            .and_then(|air| parse_air(AirInput::Bitcode(air)));
-        // The same IR passes the runtime runs, as `ROSEMARY_METAL_PASSES`
-        // selects them, so that a rejection here is one a game would see.
-        let result = result.and_then(|mut module| {
-            specialize(&mut module, &FunctionConstantValues::new())?;
-            PassPipeline::from_env().run(&mut module)?;
-            Ok(module)
-        });
-        match result {
-            Ok(module) => {
-                // Keep these names with an emission failure: they are enough
-                // to correlate a rejected library with an engine log, but do
-                // not expose the shader implementation.
-                let entries = module
-                    .entries
-                    .iter()
-                    .map(|entry| module.functions[entry.function].name.as_str())
-                    .collect::<Vec<_>>();
-                let result = emit_spirv(&module, &target);
-                match result {
-                    Ok(library) => {
-                        // Writing the modules out lets an external validator check
-                        // them; this example never claims they run on a GPU.
-                        if let Some(directory) = std::env::var_os("ROSEMARY_SPIRV_OUT") {
-                            for (index, entry) in library.entries.iter().enumerate() {
-                                let path = std::path::Path::new(&directory)
-                                    .join(format!("{ordinal}-{index}.spv"));
-                                let bytes: Vec<u8> = entry
-                                    .words
-                                    .iter()
-                                    .flat_map(|word| word.to_le_bytes())
-                                    .collect();
-                                std::fs::write(path, bytes)?;
-                            }
-                        }
-                        println!(
-                            "{ordinal} at {offset}: emitted {:?}",
-                            library
-                                .entries
-                                .iter()
-                                .map(|entry| (entry.stage, entry.words.len()))
-                                .collect::<Vec<_>>()
-                        )
-                    }
-                    Err(error) => println!("{ordinal} at {offset} ({entries:?}): {error}"),
-                }
+        let airs = match metallib_airs(&bytes[offset..]) {
+            Ok(airs) => airs,
+            Err(error) => {
+                println!("{ordinal} at {offset}: {error}");
+                continue;
             }
-            Err(error) => println!("{ordinal} at {offset}: {error}"),
+        };
+        let mod_names = metallib_module_functions(&bytes[offset..]).ok();
+        for (mod_idx, air) in airs.into_iter().enumerate() {
+            if let Some(directory) = std::env::var_os("ROSEMARY_AIR_OUT") {
+                let path = std::path::Path::new(&directory).join(format!("{ordinal}-{mod_idx}.bc"));
+                let _ = std::fs::write(path, air);
+            }
+            let names = mod_names
+                .as_ref()
+                .and_then(|v| v.get(mod_idx))
+                .cloned()
+                .unwrap_or_default();
+            let result = parse_air(AirInput::Bitcode(air)).and_then(|mut module| {
+                specialize(&mut module, &FunctionConstantValues::new())?;
+                PassPipeline::from_env().run(&mut module)?;
+                Ok(module)
+            });
+            match result {
+                Ok(module) => {
+                    let entries = module
+                        .entries
+                        .iter()
+                        .map(|entry| module.functions[entry.function].name.as_str())
+                        .collect::<Vec<_>>();
+                    match emit_spirv(&module, &target) {
+                        Ok(library) => {
+                            println!(
+                                "{ordinal}#{mod_idx} ({entries:?}): OK {:?}",
+                                library
+                                    .entries
+                                    .iter()
+                                    .map(|entry| (entry.stage, entry.words.len()))
+                                    .collect::<Vec<_>>()
+                            )
+                        }
+                        Err(error) => println!("{ordinal}#{mod_idx} ({entries:?}): EMIT ERR {error}"),
+                    }
+                }
+                Err(error) => println!("{ordinal}#{mod_idx} ({names:?}): PARSE ERR {error}"),
+            }
         }
     }
     Ok(())

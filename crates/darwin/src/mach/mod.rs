@@ -188,6 +188,9 @@ exports::exports! {
         "vm_read" | "mach_vm_read" => vm::vm_read,
         "vm_write" | "mach_vm_write" => vm::vm_write,
         "vm_protect" | "mach_vm_protect" => vm::vm_protect,
+        #[cfg(target_arch = "aarch64")]
+        "vm_map" | "vm_map_64" | "mach_vm_map" => vm::mach_vm_map_darwin,
+        #[cfg(not(target_arch = "aarch64"))]
         "vm_map" | "vm_map_64" | "mach_vm_map" => vm::mach_vm_map,
         "vm_remap" | "mach_vm_remap" => vm::mach_vm_remap,
         "mach_make_memory_entry" | "mach_make_memory_entry_64" => entry::mach_make_memory_entry_64,

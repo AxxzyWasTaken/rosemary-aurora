@@ -262,12 +262,14 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
         true => 0.07,
         false => 0.0,
     })));
+    let width = own(collections::new_number(Number::Float(0.0)));
     let symbolic = own(collections::new_number(Number::Integer(i64::from(
         symbolic_traits(info),
     ))));
     let traits = own(new_dictionary(&[
         (key("CTFontWeightTrait"), weight),
         (key("CTFontSlantTrait"), slant),
+        (key("NSCTFontProportionTrait"), width),
         (key("CTFontSymbolicTrait"), symbolic),
     ]));
     let postscript = match info.postscript.is_empty() {
@@ -976,7 +978,19 @@ pub unsafe extern "C" fn CTFontCopyAttribute(font: CFTypeRef, attribute: CFTypeR
 pub unsafe extern "C" fn CTFontCopyTraits(font: CFTypeRef) -> CFTypeRef {
     let traits = get(font, "CTFontTraitsAttribute");
     match traits.is_null() {
-        true => new_dictionary(&[]),
+        true => {
+            let zero_f = collections::new_number(Number::Float(0.0));
+            let zero_i = collections::new_number(Number::Integer(0));
+            let dict = new_dictionary(&[
+                (key("CTFontWeightTrait"), zero_f),
+                (key("CTFontSlantTrait"), zero_f),
+                (key("NSCTFontProportionTrait"), zero_f),
+                (key("CTFontSymbolicTrait"), zero_i),
+            ]);
+            release(zero_f);
+            release(zero_i);
+            dict
+        }
         // SAFETY: a live attribute value.
         false => unsafe { corefoundation::api::CFRetain(traits) },
     }

@@ -259,6 +259,48 @@ const HW_LOGICALCPU_MAX: i32 = 117;
 const HW_PACKAGES: i32 = 118;
 const HW_CPUFREQUENCY: i32 = 119;
 const HW_ACTIVECPU: i32 = 120;
+const HW_NPERFLEVELS: i32 = 121;
+const HW_PERFLEVEL0: i32 = 122;
+const HW_PERFLEVEL1: i32 = 123;
+
+/// Performance / efficiency core split `(p_cores, e_cores)` derived from Linux
+/// `cpu_capacity` sysfs entries when available (e.g. Apple Silicon big.LITTLE).
+/// Falls back to `(ncpu(), 0)` on homogeneous CPUs.
+fn perflevel_counts() -> (u32, u32) {
+    let total = ncpu();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+            let mut caps = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                let Some(rest) = s.strip_prefix("cpu") else {
+                    continue;
+                };
+                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read_to_string(entry.path().join("cpu_capacity"))
+                    && let Ok(cap) = raw.trim().parse::<u32>()
+                {
+                    caps.push(cap);
+                }
+            }
+            if !caps.is_empty() {
+                let max_cap = *caps.iter().max().unwrap();
+                let min_cap = *caps.iter().min().unwrap();
+                if min_cap < max_cap {
+                    let p = caps.iter().filter(|&&c| c == max_cap).count() as u32;
+                    let e = (caps.len() as u32).saturating_sub(p);
+                    return (p.max(1), e);
+                }
+                return (caps.len() as u32, 0);
+            }
+        }
+    }
+    (total, 0)
+}
 
 /// `machdep.cpu` and its leaves, likewise numbered here.
 const MACHDEP_CPU: i32 = 100;
@@ -431,6 +473,64 @@ const KEYS: &[Key] = &[
         name: "hw.physicalcpu_max",
         mib: &[CTL_HW, HW_PHYSICALCPU_MAX],
         source: Source::Host(|| Some(Value::U32(physical_cpus()))),
+    },
+    Key {
+        name: "hw.nperflevels",
+        mib: &[CTL_HW, HW_NPERFLEVELS],
+        source: Source::Host(|| {
+            let (_, e) = perflevel_counts();
+            Some(Value::U32(if e > 0 { 2 } else { 1 }))
+        }),
+    },
+    Key {
+        name: "hw.perflevel0.name",
+        mib: &[CTL_HW, HW_PERFLEVEL0, 1],
+        source: Source::Host(|| Some(Value::Str("Performance".to_owned()))),
+    },
+    Key {
+        name: "hw.perflevel0.physicalcpu",
+        mib: &[CTL_HW, HW_PERFLEVEL0, 2],
+        source: Source::Host(|| Some(Value::U32(perflevel_counts().0))),
+    },
+    Key {
+        name: "hw.perflevel0.physicalcpu_max",
+        mib: &[CTL_HW, HW_PERFLEVEL0, 3],
+        source: Source::Host(|| Some(Value::U32(perflevel_counts().0))),
+    },
+    Key {
+        name: "hw.perflevel0.logicalcpu",
+        mib: &[CTL_HW, HW_PERFLEVEL0, 4],
+        source: Source::Host(|| Some(Value::U32(perflevel_counts().0))),
+    },
+    Key {
+        name: "hw.perflevel0.logicalcpu_max",
+        mib: &[CTL_HW, HW_PERFLEVEL0, 5],
+        source: Source::Host(|| Some(Value::U32(perflevel_counts().0))),
+    },
+    Key {
+        name: "hw.perflevel1.name",
+        mib: &[CTL_HW, HW_PERFLEVEL1, 1],
+        source: Source::Host(|| Some(Value::Str("Efficiency".to_owned()))),
+    },
+    Key {
+        name: "hw.perflevel1.physicalcpu",
+        mib: &[CTL_HW, HW_PERFLEVEL1, 2],
+        source: Source::Host(|| Some(Value::U32(perflevel_counts().1))),
+    },
+    Key {
+        name: "hw.perflevel1.physicalcpu_max",
+        mib: &[CTL_HW, HW_PERFLEVEL1, 3],
+        source: Source::Host(|| Some(Value::U32(perflevel_counts().1))),
+    },
+    Key {
+        name: "hw.perflevel1.logicalcpu",
+        mib: &[CTL_HW, HW_PERFLEVEL1, 4],
+        source: Source::Host(|| Some(Value::U32(perflevel_counts().1))),
+    },
+    Key {
+        name: "hw.perflevel1.logicalcpu_max",
+        mib: &[CTL_HW, HW_PERFLEVEL1, 5],
+        source: Source::Host(|| Some(Value::U32(perflevel_counts().1))),
     },
     Key {
         name: "hw.packages",
