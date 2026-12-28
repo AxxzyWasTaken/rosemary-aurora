@@ -42,11 +42,17 @@ namespace __rosemary_rt {
 
   struct no_payload {};
 
-  struct candidate_outcome {
-    bool accept;
-    bool continue_search;
-    float distance;
-  };
+  // Packed triangle candidate outcome returned by value in a scalar register
+  // (avoids `sret` + `PrivateScratch` byte RMW on `spir64-unknown-unknown` and
+  // lets Clang/NIR constant-fold `continue_search == true`).
+  static constexpr uint32_t k_tri_accept = 1u;
+  static constexpr uint32_t k_tri_continue = 2u;
+  static constexpr uint32_t k_tri_default = k_tri_accept | k_tri_continue;
+
+  // Packed AABB candidate outcome returned by value in a 64-bit scalar:
+  // low 32 bits = bitcast `float distance`, bit 32 = accept, bit 33 = continue_search.
+  static constexpr uint64_t k_aabb_accept = 1ull << 32u;
+  static constexpr uint64_t k_aabb_continue = 1ull << 33u;
 
   template<typename T>
   struct remove_cv { using type = T; };
@@ -106,16 +112,28 @@ namespace __rosemary_rt {
     static inline bool get(const T &r) { return r.continue_search; }
   };
 
-  inline candidate_outcome to_tri_outcome(bool accept) {
-    return candidate_outcome{accept, true, 0.0f};
+  __attribute__((always_inline)) inline uint32_t to_tri_outcome(bool accept) {
+    return (accept ? k_tri_accept : 0u) | k_tri_continue;
   }
   template<typename R>
-  inline candidate_outcome to_tri_outcome(const R &r) {
-    return candidate_outcome{r.accept, read_continue_search<R>::get(r), 0.0f};
+  __attribute__((always_inline)) inline uint32_t to_tri_outcome(const R &r) {
+    return (r.accept ? k_tri_accept : 0u) |
+           (read_continue_search<R>::get(r) ? k_tri_continue : 0u);
+  }
+  __attribute__((always_inline)) inline uint64_t pack_aabb_outcome(
+      bool accept, bool continue_search, float distance) {
+    uint64_t bits = static_cast<uint64_t>(__builtin_bit_cast(uint32_t, distance));
+    if (accept) {
+      bits |= k_aabb_accept;
+    }
+    if (continue_search) {
+      bits |= k_aabb_continue;
+    }
+    return bits;
   }
   template<typename R>
-  inline candidate_outcome to_aabb_outcome(const R &r) {
-    return candidate_outcome{r.accept, read_continue_search<R>::get(r), r.distance};
+  __attribute__((always_inline)) inline uint64_t to_aabb_outcome(const R &r) {
+    return pack_aabb_outcome(r.accept, read_continue_search<R>::get(r), r.distance);
   }
 
   // Reconstruct the full 32-bit Metal `user_instance_id` packed by Rosemary's
@@ -152,16 +170,16 @@ namespace __rosemary_rt {
   // `clang_msl::preprocess` once all `[[intersection(...)]]` functions and
   // payload types in the translation unit are in scope.
   template<typename PayloadT>
-  inline candidate_outcome dispatch_triangle(uint32_t rq, uint64_t ift_bda,
-                                             float3 origin, float3 direction,
-                                             float tmin, float tmax, float time,
-                                             PayloadT &payload);
+  inline uint32_t dispatch_triangle(uint32_t rq, uint64_t ift_bda,
+                                    float3 origin, float3 direction,
+                                    float tmin, float tmax, float time,
+                                    PayloadT &payload);
 
   template<typename PayloadT>
-  inline candidate_outcome dispatch_aabb(uint32_t rq, uint64_t ift_bda,
-                                         float3 origin, float3 direction,
-                                         float tmin, float tmax, float time,
-                                         PayloadT &payload);
+  inline uint64_t dispatch_aabb(uint32_t rq, uint64_t ift_bda,
+                                float3 origin, float3 direction,
+                                float tmin, float tmax, float time,
+                                PayloadT &payload);
 }
 
 namespace metal {
@@ -428,21 +446,25 @@ struct intersector {
     while (__rosemary_rq_proceed(0u)) {
       uint32_t ctype = __rosemary_rq_cand_type(0u);
       if (allow_tri && ctype == 0u) {
-        __rosemary_rt::candidate_outcome out = __rosemary_rt::dispatch_triangle(
+        uint32_t out = __rosemary_rt::dispatch_triangle(
             0u, ift_bda, r.origin, r.direction, r.min_distance, r.max_distance, time, payload);
-        if (out.accept) {
+        bool accept = (out & __rosemary_rt::k_tri_accept) != 0u;
+        bool cont = (out & __rosemary_rt::k_tri_continue) != 0u;
+        if (accept) {
           __rosemary_rq_confirm(0u);
         }
-        if (!out.continue_search || (accept_any_ && out.accept)) {
+        if (!cont || (accept_any_ && accept)) {
           __rosemary_rq_terminate(0u);
         }
       } else if (allow_aabb && ctype == 1u) {
-        __rosemary_rt::candidate_outcome out = __rosemary_rt::dispatch_aabb(
+        uint64_t out = __rosemary_rt::dispatch_aabb(
             0u, ift_bda, r.origin, r.direction, r.min_distance, r.max_distance, time, payload);
-        if (out.accept) {
-          __rosemary_rq_generate(0u, out.distance);
+        bool accept = (out & __rosemary_rt::k_aabb_accept) != 0ull;
+        bool cont = (out & __rosemary_rt::k_aabb_continue) != 0ull;
+        if (accept) {
+          __rosemary_rq_generate(0u, __builtin_bit_cast(float, static_cast<uint32_t>(out)));
         }
-        if (!out.continue_search || (accept_any_ && out.accept)) {
+        if (!cont || (accept_any_ && accept)) {
           __rosemary_rq_terminate(0u);
         }
       }

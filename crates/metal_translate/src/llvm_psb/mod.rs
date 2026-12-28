@@ -3299,4 +3299,523 @@ kernel void test_reroll_two_groups(constant float *lut [[buffer(0)]],
             .expect("translate two groups");
         validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val two groups");
     }
+
+    #[test]
+    fn metalrt_dispatch_scalar_return_nonwritable_ift_and_canonical_rq_proceed() {
+        let src = r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct TriPayload {
+    float alpha_acc;
+};
+
+[[intersection(triangle, triangle_data, instancing)]]
+bool tri_alpha_filter(uint uid [[user_instance_id]],
+                      uint prim [[primitive_id]],
+                      device const float *opacity [[buffer(0)]],
+                      ray_data TriPayload &payload [[payload]]) {
+    float a = opacity[(uid + prim) & 63u];
+    payload.alpha_acc += a;
+    return a > 0.5f;
+}
+
+kernel void test_rt_canonical(
+    acceleration_structure<instancing> accel [[buffer(0)]],
+    intersection_function_table<triangle_data, instancing> ift [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    ray r;
+    r.origin = float3(float(gid) * 0.01f, 0.0f, -5.0f);
+    r.direction = float3(0.0f, 0.0f, 1.0f);
+    r.min_distance = 0.001f;
+    r.max_distance = 100.0f;
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::non_opaque);
+    TriPayload pl;
+    pl.alpha_acc = 0.0f;
+    auto res = inter.intersect(r, accel, 0xFFu, ift, pl);
+    out[gid] = (res.type == intersection_type::triangle) ? (res.distance + pl.alpha_acc) : pl.alpha_acc;
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src, &[]).expect("clang compile rt");
+        let mut module = decode_bitcode(&bc).expect("decode rt");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink rt");
+        let art = translate_llvm_psb_kernel(&module, "test_rt_canonical").expect("translate rt");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val rt");
+
+        // Count SPIR-V opcodes in the assembled binary.
+        let op_member_decorate = rspirv::spirv::Op::MemberDecorate as u16;
+        let dec_non_writable = rspirv::spirv::Decoration::NonWritable as u32;
+        let op_rq_proceed = rspirv::spirv::Op::RayQueryProceedKHR as u16;
+        let op_rq_terminate = rspirv::spirv::Op::RayQueryTerminateKHR as u16;
+        let mut proceed_count = 0usize;
+        let mut terminate_count = 0usize;
+        let mut non_writable_count = 0usize;
+        let mut i = 5usize; // skip 5-word SPIR-V header
+        while i < art.words.len() {
+            let word = art.words[i];
+            let wc = (word >> 16) as usize;
+            let op = (word & 0xFFFF) as u16;
+            assert!(wc >= 1 && i + wc <= art.words.len());
+            if op == op_rq_proceed {
+                proceed_count += 1;
+            } else if op == op_rq_terminate {
+                terminate_count += 1;
+            } else if op == op_member_decorate && wc >= 4 && art.words[i + 3] == dec_non_writable {
+                non_writable_count += 1;
+            }
+            i += wc;
+        }
+        assert_eq!(
+            proceed_count, 1,
+            "expected Clang-rotated while(rq_proceed()) to canonicalize to 1 OpRayQueryProceedKHR, got {proceed_count}"
+        );
+        assert_eq!(
+            terminate_count, 0,
+            "expected scalar uint32_t dispatch_triangle return to fold continue_search==true and eliminate OpRayQueryTerminateKHR, got {terminate_count}"
+        );
+        assert!(
+            non_writable_count >= 1,
+            "expected RosemaryIft (addrspace(2)) loads to emit NonWritable decoration"
+        );
+    }
+
+    #[test]
+    fn merge_calls_large_shader_mode_vs_small_shader_preservation() {
+        use super::ir::ParamAttrs;
+        fn build_chain_module(
+            kernel_own_insts: usize,
+            helper_own_insts: usize,
+            helper_has_loop: bool,
+            helper_calls: usize,
+            two_call_eval_insts: usize,
+        ) -> (PsbModule, FuncId) {
+            let mut m = PsbModule {
+                triple: "spir64-unknown-unknown".to_string(),
+                datalayout: String::new(),
+                types: Vec::new(),
+                globals: Vec::new(),
+                functions: Vec::new(),
+                function_constants: Vec::new(),
+            };
+            let i32_ty = m.get_or_intern_type(LlvmType::Integer(32));
+            let i1_ty = m.get_or_intern_type(LlvmType::Integer(1));
+            let void_ty = m.get_or_intern_type(LlvmType::Void);
+            let helper_fn_ty = m.get_or_intern_type(LlvmType::Function {
+                ret: i32_ty,
+                params: vec![i32_ty],
+                vararg: false,
+            });
+            let k_fn_ty = m.get_or_intern_type(LlvmType::Function {
+                ret: void_ty,
+                params: vec![i32_ty],
+                vararg: false,
+            });
+
+            // Func 0: small/medium helper with optional loop.
+            let helper_id = FuncId(0);
+            let mut helper = PsbFunction {
+                id: helper_id,
+                name: "helper_noise".to_string(),
+                fn_ty: helper_fn_ty,
+                ret_ty: i32_ty,
+                params: vec![Param {
+                    value: ValueId(0),
+                    ty: i32_ty,
+                    attrs: ParamAttrs::default(),
+                }],
+                is_declaration: false,
+                is_kernel: false,
+                is_noinline: false,
+                values: vec![i32_ty],
+                blocks: Vec::new(),
+            };
+            if helper_has_loop {
+                let mut loop_insts = Vec::new();
+                let iv = helper.alloc_value(i32_ty);
+                let acc = helper.alloc_value(i32_ty);
+                let mut cur = acc;
+                for _ in 0..helper_own_insts {
+                    let next = helper.alloc_value(i32_ty);
+                    loop_insts.push(Inst {
+                        result: Some(next),
+                        kind: InstKind::BinOp {
+                            op: BinOp::Add,
+                            ty: i32_ty,
+                            lhs: Operand::Value(cur),
+                            rhs: Operand::Const(Constant::Int {
+                                ty: i32_ty,
+                                value: 1,
+                            }),
+                            flags: 0,
+                        },
+                    });
+                    cur = next;
+                }
+                let iv_next = helper.alloc_value(i32_ty);
+                loop_insts.push(Inst {
+                    result: Some(iv_next),
+                    kind: InstKind::BinOp {
+                        op: BinOp::Add,
+                        ty: i32_ty,
+                        lhs: Operand::Value(iv),
+                        rhs: Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: 1,
+                        }),
+                        flags: 0,
+                    },
+                });
+                let cmp = helper.alloc_value(i1_ty);
+                loop_insts.push(Inst {
+                    result: Some(cmp),
+                    kind: InstKind::ICmp {
+                        pred: ICmpPred::Ult,
+                        ty: i32_ty,
+                        lhs: Operand::Value(iv_next),
+                        rhs: Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: 8,
+                        }),
+                    },
+                });
+                let mut hdr_insts = vec![
+                    Inst {
+                        result: Some(iv),
+                        kind: InstKind::Phi {
+                            ty: i32_ty,
+                            incoming: vec![
+                                (
+                                    Operand::Const(Constant::Int {
+                                        ty: i32_ty,
+                                        value: 0,
+                                    }),
+                                    BlockId(0),
+                                ),
+                                (Operand::Value(iv_next), BlockId(1)),
+                            ],
+                        },
+                    },
+                    Inst {
+                        result: Some(acc),
+                        kind: InstKind::Phi {
+                            ty: i32_ty,
+                            incoming: vec![
+                                (Operand::Value(ValueId(0)), BlockId(0)),
+                                (Operand::Value(cur), BlockId(1)),
+                            ],
+                        },
+                    },
+                ];
+                hdr_insts.extend(loop_insts);
+                helper.blocks.push(BasicBlock {
+                    id: BlockId(0),
+                    insts: Vec::new(),
+                    term: Terminator::Br(BlockId(1)),
+                });
+                helper.blocks.push(BasicBlock {
+                    id: BlockId(1),
+                    insts: hdr_insts,
+                    term: Terminator::CondBr {
+                        cond: Operand::Value(cmp),
+                        true_bb: BlockId(1),
+                        false_bb: BlockId(2),
+                    },
+                });
+                helper.blocks.push(BasicBlock {
+                    id: BlockId(2),
+                    insts: Vec::new(),
+                    term: Terminator::Ret(Some(Operand::Value(cur))),
+                });
+            } else {
+                let mut insts = Vec::new();
+                let mut cur = ValueId(0);
+                for _ in 0..helper_own_insts {
+                    let next = helper.alloc_value(i32_ty);
+                    insts.push(Inst {
+                        result: Some(next),
+                        kind: InstKind::BinOp {
+                            op: BinOp::Add,
+                            ty: i32_ty,
+                            lhs: Operand::Value(cur),
+                            rhs: Operand::Const(Constant::Int {
+                                ty: i32_ty,
+                                value: 1,
+                            }),
+                            flags: 0,
+                        },
+                    });
+                    cur = next;
+                }
+                helper.blocks.push(BasicBlock {
+                    id: BlockId(0),
+                    insts,
+                    term: Terminator::Ret(Some(Operand::Value(cur))),
+                });
+            }
+            m.functions.push(helper);
+
+            // Func 1: large evaluator called twice via two sibling wrappers (when enabled).
+            let eval_id = FuncId(1);
+            let mut eval_fn = PsbFunction {
+                id: eval_id,
+                name: "surface_shader_eval_mock".to_string(),
+                fn_ty: helper_fn_ty,
+                ret_ty: i32_ty,
+                params: vec![Param {
+                    value: ValueId(0),
+                    ty: i32_ty,
+                    attrs: ParamAttrs::default(),
+                }],
+                is_declaration: false,
+                is_kernel: false,
+                is_noinline: false,
+                values: vec![i32_ty],
+                blocks: Vec::new(),
+            };
+            let mut eval_insts = Vec::new();
+            let mut ecur = ValueId(0);
+            for _ in 0..two_call_eval_insts.max(1) {
+                let next = eval_fn.alloc_value(i32_ty);
+                eval_insts.push(Inst {
+                    result: Some(next),
+                    kind: InstKind::BinOp {
+                        op: BinOp::Add,
+                        ty: i32_ty,
+                        lhs: Operand::Value(ecur),
+                        rhs: Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: 3,
+                        }),
+                        flags: 0,
+                    },
+                });
+                ecur = next;
+            }
+            eval_fn.blocks.push(BasicBlock {
+                id: BlockId(0),
+                insts: eval_insts,
+                term: Terminator::Ret(Some(Operand::Value(ecur))),
+            });
+            m.functions.push(eval_fn);
+
+            // Func 2 & 3: thin sibling wrappers calling `eval_id`.
+            for (wid, wname) in [(FuncId(2), "wrap_a"), (FuncId(3), "wrap_b")] {
+                let mut wf = PsbFunction {
+                    id: wid,
+                    name: wname.to_string(),
+                    fn_ty: helper_fn_ty,
+                    ret_ty: i32_ty,
+                    params: vec![Param {
+                        value: ValueId(0),
+                        ty: i32_ty,
+                        attrs: ParamAttrs::default(),
+                    }],
+                    is_declaration: false,
+                    is_kernel: false,
+                    is_noinline: false,
+                    values: vec![i32_ty],
+                    blocks: Vec::new(),
+                };
+                let r = wf.alloc_value(i32_ty);
+                wf.blocks.push(BasicBlock {
+                    id: BlockId(0),
+                    insts: vec![Inst {
+                        result: Some(r),
+                        kind: InstKind::Call {
+                            callee: Callee::Direct(eval_id),
+                            fn_ty: helper_fn_ty,
+                            ret_ty: i32_ty,
+                            args: vec![Operand::Value(ValueId(0))],
+                            arg_aligns: [0, 0],
+                            is_tail: false,
+                        },
+                    }],
+                    term: Terminator::Ret(Some(Operand::Value(r))),
+                });
+                m.functions.push(wf);
+            }
+
+            // Func 4: compact sub-caller (`own < 1600`, like `svm_node_tex_noise`)
+            // calling `helper_id` `helper_calls` times.
+            let sub_id = FuncId(4);
+            let mut sub_fn = PsbFunction {
+                id: sub_id,
+                name: "compact_helper_caller".to_string(),
+                fn_ty: helper_fn_ty,
+                ret_ty: i32_ty,
+                params: vec![Param {
+                    value: ValueId(0),
+                    ty: i32_ty,
+                    attrs: ParamAttrs::default(),
+                }],
+                is_declaration: false,
+                is_kernel: false,
+                is_noinline: false,
+                values: vec![i32_ty],
+                blocks: Vec::new(),
+            };
+            let mut sinsts = Vec::new();
+            let mut scur = ValueId(0);
+            for i in 0..helper_calls {
+                let r = sub_fn.alloc_value(i32_ty);
+                sinsts.push(Inst {
+                    result: Some(r),
+                    kind: InstKind::Call {
+                        callee: Callee::Direct(helper_id),
+                        fn_ty: helper_fn_ty,
+                        ret_ty: i32_ty,
+                        args: vec![Operand::Value(scur)],
+                        arg_aligns: [0, 0],
+                        is_tail: false,
+                    },
+                });
+                // Mix in a distinct constant so same-block rerolling doesn't collapse it,
+                // isolating the `merge_call_sites` cost-threshold test.
+                let next = sub_fn.alloc_value(i32_ty);
+                sinsts.push(Inst {
+                    result: Some(next),
+                    kind: InstKind::BinOp {
+                        op: BinOp::Xor,
+                        ty: i32_ty,
+                        lhs: Operand::Value(r),
+                        rhs: Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: (i as u128) + 7,
+                        }),
+                        flags: 0,
+                    },
+                });
+                scur = next;
+            }
+            sub_fn.blocks.push(BasicBlock {
+                id: BlockId(0),
+                insts: sinsts,
+                term: Terminator::Ret(Some(Operand::Value(scur))),
+            });
+            m.functions.push(sub_fn);
+
+            // Func 5: kernel.
+            let kid = FuncId(5);
+            let mut kf = PsbFunction {
+                id: kid,
+                name: "test_large_merge_kernel".to_string(),
+                fn_ty: k_fn_ty,
+                ret_ty: void_ty,
+                params: vec![Param {
+                    value: ValueId(0),
+                    ty: i32_ty,
+                    attrs: ParamAttrs::default(),
+                }],
+                is_declaration: false,
+                is_kernel: true,
+                is_noinline: false,
+                values: vec![i32_ty],
+                blocks: Vec::new(),
+            };
+            let mut kinsts = Vec::new();
+            let mut cur = ValueId(0);
+            for _ in 0..kernel_own_insts {
+                let next = kf.alloc_value(i32_ty);
+                kinsts.push(Inst {
+                    result: Some(next),
+                    kind: InstKind::BinOp {
+                        op: BinOp::Add,
+                        ty: i32_ty,
+                        lhs: Operand::Value(cur),
+                        rhs: Operand::Const(Constant::Int {
+                            ty: i32_ty,
+                            value: 1,
+                        }),
+                        flags: 0,
+                    },
+                });
+                cur = next;
+            }
+            if helper_calls > 0 {
+                let r = kf.alloc_value(i32_ty);
+                kinsts.push(Inst {
+                    result: Some(r),
+                    kind: InstKind::Call {
+                        callee: Callee::Direct(sub_id),
+                        fn_ty: helper_fn_ty,
+                        ret_ty: i32_ty,
+                        args: vec![Operand::Value(cur)],
+                        arg_aligns: [0, 0],
+                        is_tail: false,
+                    },
+                });
+                cur = r;
+            }
+            if two_call_eval_insts > 0 {
+                for wid in [FuncId(2), FuncId(3)] {
+                    let r = kf.alloc_value(i32_ty);
+                    kinsts.push(Inst {
+                        result: Some(r),
+                        kind: InstKind::Call {
+                            callee: Callee::Direct(wid),
+                            fn_ty: helper_fn_ty,
+                            ret_ty: i32_ty,
+                            args: vec![Operand::Value(cur)],
+                            arg_aligns: [0, 0],
+                            is_tail: false,
+                        },
+                    });
+                    cur = r;
+                }
+            }
+            kf.blocks.push(BasicBlock {
+                id: BlockId(0),
+                insts: kinsts,
+                term: Terminator::Ret(None),
+            });
+            m.functions.push(kf);
+            (m, kid)
+        }
+
+        // 1. Medium shader (~50k inlined LLVM insts, below 60k budget — like BMW27 at 49.6k):
+        //    must NOT enter large-shader mode or wrap 400-inst helpers.
+        let (mut m_med, k_med) = build_chain_module(42_000, 400, true, 18, 0);
+        let rep_med = merge_call_sites(&mut m_med, k_med, &MergeConfig::default())
+            .expect("merge medium shader");
+        assert!(
+            rep_med.merged_callees.is_empty(),
+            "medium shader under 60k budget must not merge small helpers: {:?}",
+            rep_med.merged_callees
+        );
+
+        // 2. Large shader (~75k+ inlined LLVM insts, above 60k budget — like Classroom):
+        //    must merge both the 20x 400-inst looped helper (inside its compact caller)
+        //    AND the 2x 12k evaluator!
+        let (mut m_big, k_big) = build_chain_module(42_000, 400, true, 20, 12_000);
+        let rep_big = merge_call_sites(&mut m_big, k_big, &MergeConfig::default())
+            .expect("merge large shader");
+        assert!(
+            rep_big.after_inlined_insts < rep_big.before_inlined_insts - 15_000,
+            "large shader should merge duplicated helpers/evaluators: before={} after={} merged={:?}",
+            rep_big.before_inlined_insts,
+            rep_big.after_inlined_insts,
+            rep_big.merged_callees
+        );
+        assert!(
+            rep_big
+                .merged_callees
+                .iter()
+                .any(|(n, _)| n == "helper_noise"),
+            "large shader must merge looped helper inside compact caller: {:?}",
+            rep_big.merged_callees
+        );
+        assert!(
+            rep_big
+                .merged_callees
+                .iter()
+                .any(|(n, _)| n == "surface_shader_eval_mock"),
+            "large shader must relax 2-call outer-LCA guard for >=4k evaluator: {:?}",
+            rep_big.merged_callees
+        );
+    }
 }

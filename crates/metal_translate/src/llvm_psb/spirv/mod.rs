@@ -18,8 +18,9 @@ use rspirv::spirv::{
 use super::cache as psb_cache;
 use super::decode::decode_bitcode;
 use super::ir::{
-    BinOp, BlockId, Callee, Constant, FuncId, GlobalId, InstKind, LlvmType, Operand, PsbFunction,
-    PsbModule, Terminator, TypeId, ValueId,
+    BasicBlock, BinOp, BlockId, Callee, CastOp, Constant, FuncId, GlobalId, ICmpPred, Inst,
+    InstKind, LlvmType, Operand, PsbFunction, PsbModule, Terminator, TypeId, ValueId,
+    compute_idom, compute_reachable, dominates, verify_function,
 };
 use super::merge_calls::{MergeConfig, extract_kernel_module, merge_call_sites};
 use super::provenance::{
@@ -247,10 +248,12 @@ pub fn translate_llvm_psb_kernel_with_constants(
     let merge_rep = merge_call_sites(&mut sub, sub_kernel, &MergeConfig::default())?;
     if std::env::var_os("ROSEMARY_DEBUG_STRUCTURIZE").is_some() {
         eprintln!(
-            "merge_calls {}: before={} -> after={} (uniq={}, merged={:?}, inlined_wrappers={})",
+            "merge_calls {}: before={} ({}L) -> after={} ({}L) (uniq={}, merged={:?}, inlined_wrappers={})",
             merge_rep.kernel_name,
             merge_rep.before_inlined_insts,
+            merge_rep.before_inlined_loops,
             merge_rep.after_inlined_insts,
+            merge_rep.after_inlined_loops,
             merge_rep.unique_insts,
             merge_rep.merged_callees,
             merge_rep.inlined_wrappers,
@@ -301,6 +304,7 @@ pub fn emit_kernel_spirv(
         HashMap::with_capacity(reachable_fns.len());
     for fid in reachable_fns {
         let mut cloned = module.func(fid).clone();
+        canonicalize_rq_proceed_loops(module, &mut cloned, i1_ty)?;
         let cfg = structurize_function(module, &mut cloned, i32_ty, i1_ty)?;
         module.functions[fid.0 as usize] = cloned;
         structurized_cfgs.insert(fid, cfg);
@@ -384,6 +388,477 @@ pub fn emit_kernel_spirv(
         scratch_bytes: plan.scratch.total_scratch_bytes,
         const_bytes: plan.total_const_bytes,
     })
+}
+
+struct RqProceedBranch {
+    call_idx: usize,
+    cmp_idx: Option<usize>,
+    callee_fid: FuncId,
+    fn_ty: TypeId,
+    ret_ty: TypeId,
+    rq_arg: Operand,
+    on_true: usize,
+    on_false: usize,
+}
+
+fn is_pure_non_mem_inst(inst: &Inst) -> bool {
+    match &inst.kind {
+        InstKind::Gep { .. }
+        | InstKind::UnOp { .. }
+        | InstKind::Cast { .. }
+        | InstKind::ICmp { .. }
+        | InstKind::FCmp { .. }
+        | InstKind::Select { .. }
+        | InstKind::ExtractElement { .. }
+        | InstKind::InsertElement { .. }
+        | InstKind::ShuffleVector { .. }
+        | InstKind::ExtractValue { .. }
+        | InstKind::InsertValue { .. }
+        | InstKind::Freeze { .. } => true,
+        InstKind::BinOp { op, .. } => !matches!(
+            op,
+            BinOp::UDiv | BinOp::SDiv | BinOp::URem | BinOp::SRem
+        ),
+        InstKind::Alloca { .. }
+        | InstKind::Load { .. }
+        | InstKind::Store { .. }
+        | InstKind::Phi { .. }
+        | InstKind::Fence { .. }
+        | InstKind::AtomicRmw { .. }
+        | InstKind::CmpXchg { .. }
+        | InstKind::Call { .. } => false,
+    }
+}
+
+fn match_rq_proceed_branch(
+    module: &PsbModule,
+    func: &PsbFunction,
+    bb_idx: usize,
+    use_counts: &[u32],
+) -> Option<RqProceedBranch> {
+    let bb = &func.blocks[bb_idx];
+    let Terminator::CondBr {
+        cond: Operand::Value(cond_v),
+        true_bb,
+        false_bb,
+    } = bb.term
+    else {
+        return None;
+    };
+    if true_bb == false_bb || *use_counts.get(cond_v.0 as usize)? != 1 {
+        return None;
+    }
+
+    let cond_idx = bb.insts.iter().position(|inst| inst.result == Some(cond_v))?;
+    let (call_idx, cmp_idx, invert) = match &bb.insts[cond_idx].kind {
+        InstKind::Call { .. } => (cond_idx, None, false),
+        InstKind::ICmp {
+            pred: pred @ (ICmpPred::Ne | ICmpPred::Eq),
+            lhs,
+            rhs,
+            ..
+        } => {
+            let call_v = if rhs.as_const().and_then(Constant::as_u128) == Some(0) {
+                lhs.as_value()?
+            } else if lhs.as_const().and_then(Constant::as_u128) == Some(0) {
+                rhs.as_value()?
+            } else {
+                return None;
+            };
+            if *use_counts.get(call_v.0 as usize)? != 1 {
+                return None;
+            }
+            let cidx = bb.insts[..cond_idx]
+                .iter()
+                .position(|inst| inst.result == Some(call_v))?;
+            (cidx, Some(cond_idx), *pred == ICmpPred::Eq)
+        }
+        InstKind::Cast {
+            op: CastOp::Trunc,
+            val,
+            ..
+        } => {
+            let call_v = val.as_value()?;
+            if *use_counts.get(call_v.0 as usize)? != 1 {
+                return None;
+            }
+            let cidx = bb.insts[..cond_idx]
+                .iter()
+                .position(|inst| inst.result == Some(call_v))?;
+            (cidx, Some(cond_idx), false)
+        }
+        _ => return None,
+    };
+
+    let InstKind::Call {
+        callee: Callee::Direct(callee_fid),
+        fn_ty,
+        ret_ty,
+        args,
+        ..
+    } = &bb.insts[call_idx].kind
+    else {
+        return None;
+    };
+    if module.func(*callee_fid).name != "__rosemary_rq_proceed" || args.len() != 1 {
+        return None;
+    }
+
+    // Any instruction scheduled after `__rosemary_rq_proceed` in this block must
+    // be pure and non-memory so moving the proceed call into the canonical loop
+    // header cannot reorder side effects or RayQuery state reads.
+    for (idx, inst) in bb.insts.iter().enumerate().skip(call_idx + 1) {
+        if cmp_idx == Some(idx) {
+            continue;
+        }
+        if !is_pure_non_mem_inst(inst) {
+            return None;
+        }
+    }
+
+    let (on_true, on_false) = if invert {
+        (false_bb.0 as usize, true_bb.0 as usize)
+    } else {
+        (true_bb.0 as usize, false_bb.0 as usize)
+    };
+    Some(RqProceedBranch {
+        call_idx,
+        cmp_idx,
+        callee_fid: *callee_fid,
+        fn_ty: *fn_ty,
+        ret_ty: *ret_ty,
+        rq_arg: args[0].clone(),
+        on_true,
+        on_false,
+    })
+}
+
+/// Un-rotate Clang `-O2`'s loop-rotated ray-query traversal pattern:
+///
+///   `if (__rosemary_rq_proceed(rq)) { [pure prehdr] do { body } while (__rosemary_rq_proceed(rq)); }`
+///
+/// back into a canonical single-proceed `while (__rosemary_rq_proceed(rq))` loop
+/// with an empty continue latch so Mesa's AGX `gen1_rq_proceed_loop_after_init`
+/// matches directly without duplicating `continue_ray_gen1` or inflating GPRs.
+fn canonicalize_rq_proceed_loops(
+    module: &PsbModule,
+    func: &mut PsbFunction,
+    i1_ty: TypeId,
+) -> Result<bool, TranslateError> {
+    let has_rq_proceed = func.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|inst| {
+            matches!(
+                &inst.kind,
+                InstKind::Call { callee: Callee::Direct(fid), .. }
+                    if module.func(*fid).name == "__rosemary_rq_proceed"
+            )
+        })
+    });
+    if !has_rq_proceed {
+        return Ok(false);
+    }
+
+    let mut changed = false;
+    for _iter in 0..64 {
+        let n = func.blocks.len();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (b, bb) in func.blocks.iter().enumerate() {
+            for s in bb.term.successors() {
+                let si = s.0 as usize;
+                if si < n {
+                    if !succs[b].contains(&si) {
+                        succs[b].push(si);
+                    }
+                    if !preds[si].contains(&b) {
+                        preds[si].push(b);
+                    }
+                }
+            }
+        }
+        let reachable = compute_reachable(n, &succs);
+        let idom = compute_idom(n, &preds, &succs, &reachable);
+
+        let mut use_counts: Vec<u32> = vec![0; func.values.len()];
+        let mut def_block: Vec<Option<usize>> = vec![None; func.values.len()];
+        for p in &func.params {
+            def_block[p.value.0 as usize] = Some(0);
+        }
+        for (b, bb) in func.blocks.iter().enumerate() {
+            if !reachable[b] {
+                continue;
+            }
+            for inst in &bb.insts {
+                if let Some(res) = inst.result {
+                    def_block[res.0 as usize] = Some(b);
+                }
+                inst.kind.visit_operands(|op| {
+                    if let Some(v) = op.as_value() {
+                        use_counts[v.0 as usize] = use_counts[v.0 as usize].saturating_add(1);
+                    }
+                });
+            }
+            bb.term.visit_operands(|op| {
+                if let Some(v) = op.as_value() {
+                    use_counts[v.0 as usize] = use_counts[v.0 as usize].saturating_add(1);
+                }
+            });
+        }
+
+        let mut did_one = false;
+        for pre in 0..n {
+            if !reachable[pre] {
+                continue;
+            }
+            let Some(pre_br) = match_rq_proceed_branch(module, func, pre, &use_counts) else {
+                continue;
+            };
+            let enter = pre_br.on_true;
+            let exit = pre_br.on_false;
+            if enter == exit || enter == pre || exit == pre {
+                continue;
+            }
+
+            // Detect an optional pure loop preheader between `pre` and `hdr`.
+            let (prehdr, enter_pred, hdr) = if preds[enter].len() == 1
+                && preds[enter][0] == pre
+                && let Terminator::Br(target) = func.blocks[enter].term
+                && {
+                    let t = target.0 as usize;
+                    t != enter
+                        && t != pre
+                        && t != exit
+                        && preds[t].len() == 2
+                        && preds[t].contains(&enter)
+                        && func.blocks[enter]
+                            .insts
+                            .iter()
+                            .all(is_pure_non_mem_inst)
+                } {
+                let Terminator::Br(target) = func.blocks[enter].term else {
+                    unreachable!()
+                };
+                (Some(enter), enter, target.0 as usize)
+            } else {
+                (None, pre, enter)
+            };
+
+            if hdr == exit || hdr == pre || preds[hdr].len() != 2 || !preds[hdr].contains(&enter_pred)
+            {
+                continue;
+            }
+            let latch = if preds[hdr][0] == enter_pred {
+                preds[hdr][1]
+            } else {
+                preds[hdr][0]
+            };
+            if latch == pre
+                || latch == exit
+                || latch == enter_pred
+                || prehdr == Some(latch)
+                || !dominates(&idom, hdr, latch)
+                || dominates(&idom, hdr, pre)
+            {
+                continue;
+            }
+
+            let Some(latch_br) = match_rq_proceed_branch(module, func, latch, &use_counts) else {
+                continue;
+            };
+            if latch_br.on_true != hdr
+                || latch_br.on_false != exit
+                || latch_br.callee_fid != pre_br.callee_fid
+                || latch_br.rq_arg != pre_br.rq_arg
+            {
+                continue;
+            }
+            if let Some(v) = pre_br.rq_arg.as_value() {
+                let Some(db) = def_block[v.0 as usize] else {
+                    continue;
+                };
+                if !dominates(&idom, db, pre) {
+                    continue;
+                }
+            }
+
+            // Verify every Phi in `exit` has incoming edges for both `pre` and `latch`.
+            let pre_bid = BlockId(pre as u32);
+            let latch_bid = BlockId(latch as u32);
+            let enter_pred_bid = BlockId(enter_pred as u32);
+            let exit_phis_ok = func.blocks[exit]
+                .insts
+                .iter()
+                .take_while(|inst| matches!(inst.kind, InstKind::Phi { .. }))
+                .all(|inst| {
+                    if let InstKind::Phi { incoming, .. } = &inst.kind {
+                        incoming.iter().any(|&(_, b)| b == pre_bid)
+                            && incoming.iter().any(|&(_, b)| b == latch_bid)
+                    } else {
+                        true
+                    }
+                });
+            if !exit_phis_ok {
+                continue;
+            }
+
+            // 1. Remove `pre`'s proceed call (and optional cmp), then hoist pure `prehdr`.
+            if let Some(ci) = pre_br.cmp_idx {
+                func.blocks[pre].insts.remove(ci);
+            }
+            func.blocks[pre].insts.remove(pre_br.call_idx);
+            if let Some(ph) = prehdr {
+                let mut hoisted = std::mem::take(&mut func.blocks[ph].insts);
+                func.blocks[pre].insts.append(&mut hoisted);
+                func.blocks[ph].term = Terminator::Unreachable;
+            }
+
+            // 2. Remove `latch`'s proceed call (and optional cmp).
+            if let Some(ci) = latch_br.cmp_idx {
+                func.blocks[latch].insts.remove(ci);
+            }
+            func.blocks[latch].insts.remove(latch_br.call_idx);
+
+            // 3. Extract `hdr`'s leading Phis (to be moved into `new_hdr`).
+            let phi_end = func.blocks[hdr]
+                .insts
+                .iter()
+                .position(|inst| !matches!(inst.kind, InstKind::Phi { .. }))
+                .unwrap_or(func.blocks[hdr].insts.len());
+            let mut hdr_phis: Vec<Inst> = func.blocks[hdr].insts.drain(..phi_end).collect();
+
+            // 4. Allocate `new_hdr` and an empty continue latch if `latch` is non-empty.
+            let new_hdr_id = BlockId(func.blocks.len() as u32);
+            let need_empty_backedge = !func.blocks[latch].insts.is_empty();
+            let backedge_id = if need_empty_backedge {
+                BlockId(new_hdr_id.0 + 1)
+            } else {
+                latch_bid
+            };
+
+            let mut new_hdr_insts: Vec<Inst> = Vec::with_capacity(hdr_phis.len() + 4);
+            for inst in &mut hdr_phis {
+                if let InstKind::Phi { incoming, .. } = &mut inst.kind {
+                    for (_, inc_bb) in incoming {
+                        if *inc_bb == enter_pred_bid {
+                            *inc_bb = pre_bid;
+                        } else if *inc_bb == latch_bid {
+                            *inc_bb = backedge_id;
+                        }
+                    }
+                }
+            }
+            new_hdr_insts.append(&mut hdr_phis);
+
+            // 5. Rewrite `exit`'s Phis, lifting differing `(pre, latch)` values into `new_hdr`.
+            let exit_phi_count = func.blocks[exit]
+                .insts
+                .iter()
+                .take_while(|inst| matches!(inst.kind, InstKind::Phi { .. }))
+                .count();
+            for pi in 0..exit_phi_count {
+                let (phi_ty, v_pre, v_latch) = {
+                    let InstKind::Phi { ty, incoming } = &func.blocks[exit].insts[pi].kind else {
+                        unreachable!()
+                    };
+                    let vp = incoming
+                        .iter()
+                        .find(|&&(_, b)| b == pre_bid)
+                        .unwrap()
+                        .0
+                        .clone();
+                    let vl = incoming
+                        .iter()
+                        .find(|&&(_, b)| b == latch_bid)
+                        .unwrap()
+                        .0
+                        .clone();
+                    (*ty, vp, vl)
+                };
+                let replacement_op = if v_pre == v_latch {
+                    v_pre
+                } else {
+                    let lifted = func.alloc_value(phi_ty);
+                    new_hdr_insts.push(Inst {
+                        result: Some(lifted),
+                        kind: InstKind::Phi {
+                            ty: phi_ty,
+                            incoming: vec![(v_pre, pre_bid), (v_latch, backedge_id)],
+                        },
+                    });
+                    Operand::Value(lifted)
+                };
+                if let InstKind::Phi { incoming, .. } = &mut func.blocks[exit].insts[pi].kind {
+                    incoming.retain(|&(_, b)| b != pre_bid && b != latch_bid);
+                    incoming.push((replacement_op, new_hdr_id));
+                }
+            }
+
+            // 6. Emit the single `__rosemary_rq_proceed` call + `CondBr` in `new_hdr`.
+            let call_val = func.alloc_value(pre_br.ret_ty);
+            new_hdr_insts.push(Inst {
+                result: Some(call_val),
+                kind: InstKind::Call {
+                    callee: Callee::Direct(pre_br.callee_fid),
+                    fn_ty: pre_br.fn_ty,
+                    ret_ty: pre_br.ret_ty,
+                    args: vec![pre_br.rq_arg],
+                    arg_aligns: [0, 0],
+                    is_tail: false,
+                },
+            });
+            let cond_val = if pre_br.ret_ty == i1_ty {
+                call_val
+            } else {
+                let cv = func.alloc_value(i1_ty);
+                new_hdr_insts.push(Inst {
+                    result: Some(cv),
+                    kind: InstKind::ICmp {
+                        pred: ICmpPred::Ne,
+                        ty: pre_br.ret_ty,
+                        lhs: Operand::Value(call_val),
+                        rhs: Operand::Const(Constant::Int {
+                            ty: pre_br.ret_ty,
+                            value: 0,
+                        }),
+                    },
+                });
+                cv
+            };
+
+            func.blocks[pre].term = Terminator::Br(new_hdr_id);
+            func.blocks.push(BasicBlock {
+                id: new_hdr_id,
+                insts: new_hdr_insts,
+                term: Terminator::CondBr {
+                    cond: Operand::Value(cond_val),
+                    true_bb: BlockId(hdr as u32),
+                    false_bb: BlockId(exit as u32),
+                },
+            });
+            if need_empty_backedge {
+                func.blocks[latch].term = Terminator::Br(backedge_id);
+                func.blocks.push(BasicBlock {
+                    id: backedge_id,
+                    insts: Vec::new(),
+                    term: Terminator::Br(new_hdr_id),
+                });
+            } else {
+                func.blocks[latch].term = Terminator::Br(new_hdr_id);
+            }
+
+            changed = true;
+            did_one = true;
+            break;
+        }
+        if !did_one {
+            break;
+        }
+    }
+
+    if changed {
+        verify_function(func)?;
+    }
+    Ok(changed)
 }
 
 pub(super) fn emit_err(msg: impl Into<String>) -> TranslateError {
