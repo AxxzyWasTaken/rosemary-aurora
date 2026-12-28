@@ -470,6 +470,31 @@ pub unsafe extern "C" fn lchown(path: *const c_char, uid: libc::uid_t, gid: libc
     })
 }
 
+/// `int chflags(const char *, uint32_t)`
+///
+/// Clearing flags (`flags == 0`) on an existing path is a no-op since Linux
+/// filesystems carry no BSD file flags; non-zero flags return `ENOTSUP` after
+/// verifying the target exists.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string.
+pub unsafe extern "C" fn chflags(path: *const c_char, flags: u32) -> c_int {
+    with_fallback(path, |path| {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `path` is a NUL-terminated path and `stat` is writable.
+        let rc = unsafe { libc::stat(path, stat.as_mut_ptr()) };
+        if rc != 0 {
+            return (rc, false);
+        }
+        if flags == 0 {
+            return (0, false);
+        }
+        crate::errno::set(libc::ENOTSUP);
+        (-1, false)
+    })
+}
+
 /// `int lchflags(const char *, uint32_t)`
 ///
 /// The host has no equivalent operation for symlink flags. Still resolve the
@@ -1499,6 +1524,7 @@ exports::exports! {
         "lchown" => lchown,
         "fchown" => fchown,
         "fchownat" => fchownat,
+        "chflags" => chflags,
         "fchflags" => fchflags,
         "undelete" => undelete,
         "truncate" => truncate,

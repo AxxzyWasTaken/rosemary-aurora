@@ -312,8 +312,15 @@ pub(crate) fn guest_value(name: &str) -> Option<std::ffi::OsString> {
 /// `/bin` is the answer, and `/bin/sh` when the prefix has none of that name.
 /// Outside a prefix the host's path is the guest's, and is left alone.
 pub fn guest_shell(host: &[u8]) -> Vec<u8> {
-    if prefix::ns::current().is_none() || host.is_empty() {
+    if prefix::ns::current().is_none() {
         return host.to_vec();
+    }
+    if host.is_empty() {
+        return if prefix::ns::host_path("/bin/zsh").is_file() {
+            b"/bin/zsh".to_vec()
+        } else {
+            b"/bin/sh".to_vec()
+        };
     }
     let name = host.rsplit(|b| *b == b'/').next().unwrap_or(host);
     let candidate = [b"/bin/".as_slice(), name].concat();

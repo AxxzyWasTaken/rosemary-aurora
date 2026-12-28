@@ -75,7 +75,6 @@ pub const CLAIMED: &[&str] = &[
     "pipe",
     "pread",
     "pwrite",
-    "read",
     "sync",
     "acos",
     "asin",

@@ -72,9 +72,10 @@ impl SetIdProgram {
 }
 
 /// The list a prefix without a `setid.yaml` has: a Mac's own modes for the
-/// two programs that change user.
+/// programs that change user.
 pub fn default_programs() -> Vec<SetIdProgram> {
     vec![
+        SetIdProgram::root("/usr/bin/login", 0o4755),
         SetIdProgram::root("/usr/bin/su", 0o4755),
         SetIdProgram::root("/usr/bin/sudo", 0o4511),
     ]
@@ -647,6 +648,9 @@ mod tests {
     #[test]
     fn the_defaults_are_a_macs_su_and_sudo() {
         let programs = default_programs();
+        let login = programs.iter().find(|p| p.path == "/usr/bin/login").unwrap();
+        assert_eq!(login.owner, ROOT);
+        assert_eq!(login.mode, 0o4755);
         let su = programs.iter().find(|p| p.path == "/usr/bin/su").unwrap();
         let owner = Owner {
             uid: su.owner,
