@@ -344,8 +344,34 @@ fn instance_descriptor_conversion_math_and_spirv_validation() {
 }
 
 #[test]
-fn supports_raytracing_defaults_to_false_without_env_var() {
+fn supports_raytracing_defaults_to_device_capability_and_allows_opt_out() {
     isolate_metal_fixture!();
+    assert!(
+        crate::device::raytracing_env_enabled(),
+        "raytracing_env_enabled() must default to true when ROSEMARY_METAL_RAYTRACING is unset"
+    );
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu_has_rt = crate::gpu_of(device).is_some_and(|gpu| gpu.raytracing.is_some());
+    // SAFETY: registered selector on live device.
+    let supported = unsafe {
+        let (f, sel) = method::<unsafe extern "C" fn(Id, Sel) -> bool>(device, "supportsRaytracing");
+        f(device, sel)
+    };
+    assert_eq!(
+        supported, gpu_has_rt,
+        "supportsRaytracing must match Vulkan RT capability when ROSEMARY_METAL_RAYTRACING is unset"
+    );
+}
+
+#[test]
+fn supports_raytracing_respects_zero_opt_out() {
+    isolate_metal_fixture!(&[("ROSEMARY_METAL_RAYTRACING", "0")]);
+    assert!(
+        !crate::device::raytracing_env_enabled(),
+        "raytracing_env_enabled() must return false when ROSEMARY_METAL_RAYTRACING=0"
+    );
     let Some(device) = gpu_device() else {
         return;
     };
@@ -356,7 +382,7 @@ fn supports_raytracing_defaults_to_false_without_env_var() {
     };
     assert!(
         !supported,
-        "supportsRaytracing must default to NO when ROSEMARY_METAL_RAYTRACING is unset"
+        "supportsRaytracing must return NO when ROSEMARY_METAL_RAYTRACING=0"
     );
 }
 
