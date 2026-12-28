@@ -419,7 +419,7 @@ fn dedup_address_space_overloads(source: &str) -> String {
 
 /// Prepend `extern ` to uninitialized file-scope declarations of Metal
 /// `[[function_constant(...)]]` variables and global Metal builtin variables.
-fn add_extern_to_global_decls(source: &str) -> String {
+pub(crate) fn add_extern_to_global_decls(source: &str) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let trailing_newline = source.ends_with('\n');
     let mut out = String::with_capacity(source.len() + 256);

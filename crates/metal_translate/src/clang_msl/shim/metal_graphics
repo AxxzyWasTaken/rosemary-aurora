@@ -1,0 +1,860 @@
+#pragma once
+#define __ROSEMARY_GRAPHICS__ 1
+
+typedef _Float16 half;
+
+#define kernel extern "C" __attribute__((used))
+#define device
+#define constant const
+#define thread
+#define threadgroup __attribute__((address_space(3)))
+#define ray_data
+
+#ifndef __METAL_VERSION__
+#define __METAL_VERSION__ 310
+#endif
+
+#define FLT_MAX __FLT_MAX__
+#define FLT_MIN __FLT_MIN__
+#define FLT_EPSILON __FLT_EPSILON__
+#define INT_MAX __INT_MAX__
+#define INT_MIN (-__INT_MAX__ - 1)
+#define UINT_MAX 0xffffffffu
+#define SHRT_MAX __SHRT_MAX__
+#define SHRT_MIN (-__SHRT_MAX__ - 1)
+#define USHRT_MAX 0xffffu
+#define CHAR_BIT __CHAR_BIT__
+#define M_PI_F 3.14159265358979323846f
+#define M_PI_2_F 1.57079632679489661923f
+#define M_PI_4_F 0.785398163397448309616f
+#define M_1_PI_F 0.318309886183790671538f
+#define M_2_PI_F 0.636619772367581343076f
+#define M_SQRT2_F 1.41421356237309504880f
+#define M_SQRT1_2_F 0.707106781186547524401f
+
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long int64_t;
+typedef unsigned long uint64_t;
+typedef unsigned long size_t;
+typedef long ptrdiff_t;
+typedef unsigned long uintptr_t;
+typedef long intptr_t;
+
+typedef unsigned char uchar;
+typedef unsigned short ushort;
+typedef unsigned int uint;
+typedef unsigned long ulong;
+
+namespace metal {
+  template<bool B, typename T, typename F> struct conditional { using type = F; };
+  template<typename T, typename F> struct conditional<true, T, F> { using type = T; };
+  template<bool B, typename T, typename F> using conditional_t = typename conditional<B, T, F>::type;
+
+  template<bool B, typename T = void> struct enable_if {};
+  template<typename T> struct enable_if<true, T> { using type = T; };
+  template<bool B, typename T = void> using enable_if_t = typename enable_if<B, T>::type;
+
+  template<typename T, typename U> struct is_same { static constexpr bool value = false; };
+  template<typename T> struct is_same<T, T> { static constexpr bool value = true; };
+
+  template<typename T, int N>
+  using vec = T __attribute__((ext_vector_type(N)));
+
+  template<typename T, size_t N> struct array {
+    T elems[N];
+    constexpr const T &operator[](size_t i) const { return elems[i]; }
+    T &operator[](size_t i) { return elems[i]; }
+  };
+}
+
+using float2 = metal::vec<float, 2>;
+using float3 = metal::vec<float, 3>;
+using float4 = metal::vec<float, 4>;
+using int2 = metal::vec<int, 2>;
+using int3 = metal::vec<int, 3>;
+using int4 = metal::vec<int, 4>;
+using uint2 = metal::vec<uint, 2>;
+using uint3 = metal::vec<uint, 3>;
+using uint4 = metal::vec<uint, 4>;
+using short2 = metal::vec<short, 2>;
+using short3 = metal::vec<short, 3>;
+using short4 = metal::vec<short, 4>;
+using ushort2 = metal::vec<ushort, 2>;
+using ushort3 = metal::vec<ushort, 3>;
+using ushort4 = metal::vec<ushort, 4>;
+using char2 = metal::vec<signed char, 2>;
+using char3 = metal::vec<signed char, 3>;
+using char4 = metal::vec<signed char, 4>;
+using uchar2 = metal::vec<uchar, 2>;
+using uchar3 = metal::vec<uchar, 3>;
+using uchar4 = metal::vec<uchar, 4>;
+using half2 = metal::vec<half, 2>;
+using half3 = metal::vec<half, 3>;
+using half4 = metal::vec<half, 4>;
+using bool2 = metal::vec<bool, 2>;
+using bool3 = metal::vec<bool, 3>;
+using bool4 = metal::vec<bool, 4>;
+
+template<typename T> struct __rosemary_vec_traits {
+  static constexpr bool is_vec = false;
+  using elem = T;
+  static constexpr int lanes = 1;
+};
+template<typename T, int N> struct __rosemary_vec_traits<metal::vec<T, N>> {
+  static constexpr bool is_vec = true;
+  using elem = T;
+  static constexpr int lanes = N;
+};
+
+template<typename Dst, int Idx>
+constexpr inline void __rosemary_vec_fill(Dst &) {}
+
+template<typename Dst, int Idx, typename First, typename... Rest>
+constexpr inline void __rosemary_vec_fill(Dst &out, First f, Rest... rest) {
+  using E = typename __rosemary_vec_traits<Dst>::elem;
+  if constexpr (__rosemary_vec_traits<First>::is_vec) {
+    constexpr int K = __rosemary_vec_traits<First>::lanes;
+    for (int i = 0; i < K; ++i) {
+      out[Idx + i] = static_cast<E>(f[i]);
+    }
+    __rosemary_vec_fill<Dst, Idx + K>(out, rest...);
+  } else {
+    out[Idx] = static_cast<E>(f);
+    __rosemary_vec_fill<Dst, Idx + 1>(out, rest...);
+  }
+}
+
+template<typename Dst, typename Src>
+constexpr inline Dst __rosemary_vec_ctor(Src v) {
+  if constexpr (metal::is_same<Dst, Src>::value) {
+    return v;
+  } else if constexpr (__rosemary_vec_traits<Src>::is_vec) {
+    return __builtin_convertvector(v, Dst);
+  } else {
+    using E = typename __rosemary_vec_traits<Dst>::elem;
+    return (Dst)(static_cast<E>(v));
+  }
+}
+
+template<typename Dst, typename First, typename Second, typename... Rest>
+constexpr inline Dst __rosemary_vec_ctor(First a, Second b, Rest... rest) {
+  Dst out{};
+  __rosemary_vec_fill<Dst, 0>(out, a, b, rest...);
+  return out;
+}
+
+template<typename T>
+struct _packed_vec3 {
+  T x, y, z;
+  constexpr _packed_vec3() = default;
+  constexpr _packed_vec3(T a, T b, T c) : x(a), y(b), z(c) {}
+  constexpr _packed_vec3(metal::vec<T, 3> v) : x(v.x), y(v.y), z(v.z) {}
+  constexpr operator metal::vec<T, 3>() const { return metal::vec<T, 3>{x, y, z}; }
+  T &operator[](int i) { return (&x)[i]; }
+  const T &operator[](int i) const { return (&x)[i]; }
+};
+using packed_float3 = _packed_vec3<float>;
+using packed_int3 = _packed_vec3<int>;
+using packed_uint3 = _packed_vec3<uint>;
+using packed_half3 = _packed_vec3<half>;
+
+struct packed_float2 { float x, y; constexpr operator float2() const { return float2{x, y}; } };
+struct packed_float4 { float x, y, z, w; constexpr operator float4() const { return float4{x, y, z, w}; } };
+struct packed_int2 { int x, y; constexpr operator int2() const { return int2{x, y}; } };
+struct packed_int4 { int x, y, z, w; constexpr operator int4() const { return int4{x, y, z, w}; } };
+struct packed_uint2 { uint x, y; constexpr operator uint2() const { return uint2{x, y}; } };
+struct packed_uint4 { uint x, y, z, w; constexpr operator uint4() const { return uint4{x, y, z, w}; } };
+struct packed_uchar4 { uchar x, y, z, w; constexpr operator uchar4() const { return uchar4{x, y, z, w}; } };
+struct packed_char4 { signed char x, y, z, w; constexpr operator char4() const { return char4{x, y, z, w}; } };
+
+template<typename To, typename From>
+constexpr inline To as_type(From x) { return __builtin_bit_cast(To, x); }
+
+// --- Extern "C" lowering intrinsics ---
+extern "C" {
+  void __rosemary_discard_fragment();
+
+  void __rosemary_out_f32(uint32_t idx, float v);
+  void __rosemary_out_v2f32(uint32_t idx, float2 v);
+  void __rosemary_out_v3f32(uint32_t idx, float3 v);
+  void __rosemary_out_v4f32(uint32_t idx, float4 v);
+  void __rosemary_out_i32(uint32_t idx, int v);
+  void __rosemary_out_v2i32(uint32_t idx, int2 v);
+  void __rosemary_out_v3i32(uint32_t idx, int3 v);
+  void __rosemary_out_v4i32(uint32_t idx, int4 v);
+  void __rosemary_out_u32(uint32_t idx, uint v);
+  void __rosemary_out_v2u32(uint32_t idx, uint2 v);
+  void __rosemary_out_v3u32(uint32_t idx, uint3 v);
+  void __rosemary_out_v4u32(uint32_t idx, uint4 v);
+  void __rosemary_out_f16(uint32_t idx, half v);
+  void __rosemary_out_v2f16(uint32_t idx, half2 v);
+  void __rosemary_out_v3f16(uint32_t idx, half3 v);
+  void __rosemary_out_v4f16(uint32_t idx, half4 v);
+  void __rosemary_out_bool(uint32_t idx, bool v);
+
+  #define _RM_DECL_U1(name) \
+    float __rosemary_m_##name##_f32(float); \
+    float2 __rosemary_m_##name##_v2f32(float2); \
+    float3 __rosemary_m_##name##_v3f32(float3); \
+    float4 __rosemary_m_##name##_v4f32(float4); \
+    half __rosemary_m_##name##_f16(half); \
+    half2 __rosemary_m_##name##_v2f16(half2); \
+    half3 __rosemary_m_##name##_v3f16(half3); \
+    half4 __rosemary_m_##name##_v4f16(half4);
+
+  #define _RM_DECL_B2(name) \
+    float __rosemary_m_##name##_f32(float, float); \
+    float2 __rosemary_m_##name##_v2f32(float2, float2); \
+    float3 __rosemary_m_##name##_v3f32(float3, float3); \
+    float4 __rosemary_m_##name##_v4f32(float4, float4); \
+    half __rosemary_m_##name##_f16(half, half); \
+    half2 __rosemary_m_##name##_v2f16(half2, half2); \
+    half3 __rosemary_m_##name##_v3f16(half3, half3); \
+    half4 __rosemary_m_##name##_v4f16(half4, half4);
+
+  _RM_DECL_U1(sin)
+  _RM_DECL_U1(cos)
+  _RM_DECL_U1(tan)
+  _RM_DECL_U1(asin)
+  _RM_DECL_U1(acos)
+  _RM_DECL_U1(atan)
+  _RM_DECL_U1(exp)
+  _RM_DECL_U1(exp2)
+  _RM_DECL_U1(log)
+  _RM_DECL_U1(log2)
+  _RM_DECL_U1(sqrt)
+  _RM_DECL_U1(rsqrt)
+  _RM_DECL_U1(fabs)
+  _RM_DECL_U1(floor)
+  _RM_DECL_U1(ceil)
+  _RM_DECL_U1(round)
+  _RM_DECL_U1(rint)
+  _RM_DECL_U1(trunc)
+  _RM_DECL_U1(fract)
+  _RM_DECL_U1(sign)
+  _RM_DECL_U1(dfdx)
+  _RM_DECL_U1(dfdy)
+  _RM_DECL_U1(fwidth)
+
+  _RM_DECL_B2(pow)
+  _RM_DECL_B2(atan2)
+  _RM_DECL_B2(fmin)
+  _RM_DECL_B2(fmax)
+  _RM_DECL_B2(step)
+
+  float __rosemary_m_fma_f32(float, float, float);
+  float2 __rosemary_m_fma_v2f32(float2, float2, float2);
+  float3 __rosemary_m_fma_v3f32(float3, float3, float3);
+  float4 __rosemary_m_fma_v4f32(float4, float4, float4);
+
+  float __rosemary_m_dot_v2f32(float2, float2);
+  float __rosemary_m_dot_v3f32(float3, float3);
+  float __rosemary_m_dot_v4f32(float4, float4);
+
+  float3 __rosemary_m_refract_v3f32(float3, float3, float);
+
+  uint __rosemary_m_clz_u32(uint);
+  uint __rosemary_m_ctz_u32(uint);
+  uint __rosemary_m_popcount_u32(uint);
+  uint2 __rosemary_m_popcount_v2u32(uint2);
+  uint3 __rosemary_m_popcount_v3u32(uint3);
+  uint4 __rosemary_m_popcount_v4u32(uint4);
+
+  // Texture intrinsics (dim: 1d, 2d, 3d, cube, 1da, 2da, cubea, buf; type: f, i, u)
+  uint32_t __rosemary_tex_size(uint32_t tex, uint32_t lod, uint32_t comp);
+
+  float4 __rosemary_tex_sample_1d_f(uint32_t tex, uint32_t samp, float uv);
+  float4 __rosemary_tex_sample_1d_lod_f(uint32_t tex, uint32_t samp, float uv, float lod);
+  float4 __rosemary_tex_sample_2d_f(uint32_t tex, uint32_t samp, float2 uv);
+  float4 __rosemary_tex_sample_2d_lod_f(uint32_t tex, uint32_t samp, float2 uv, float lod);
+  float4 __rosemary_tex_sample_2d_lod_off_f(uint32_t tex, uint32_t samp, float2 uv, float lod, int2 off);
+  float4 __rosemary_tex_sample_2d_bias_f(uint32_t tex, uint32_t samp, float2 uv, float bias);
+  float4 __rosemary_tex_sample_2d_grad_f(uint32_t tex, uint32_t samp, float2 uv, float2 dx, float2 dy);
+  float4 __rosemary_tex_sample_2da_f(uint32_t tex, uint32_t samp, float2 uv, uint32_t layer);
+  float4 __rosemary_tex_sample_2da_lod_f(uint32_t tex, uint32_t samp, float2 uv, uint32_t layer, float lod);
+  float4 __rosemary_tex_sample_3d_f(uint32_t tex, uint32_t samp, float3 uv);
+  float4 __rosemary_tex_sample_3d_lod_f(uint32_t tex, uint32_t samp, float3 uv, float lod);
+  float4 __rosemary_tex_sample_cube_f(uint32_t tex, uint32_t samp, float3 uv);
+  float4 __rosemary_tex_sample_cube_lod_f(uint32_t tex, uint32_t samp, float3 uv, float lod);
+
+  int4 __rosemary_tex_sample_2d_i(uint32_t tex, uint32_t samp, float2 uv);
+  int4 __rosemary_tex_sample_2d_lod_i(uint32_t tex, uint32_t samp, float2 uv, float lod);
+  int4 __rosemary_tex_sample_2d_lod_off_i(uint32_t tex, uint32_t samp, float2 uv, float lod, int2 off);
+  uint4 __rosemary_tex_sample_2d_u(uint32_t tex, uint32_t samp, float2 uv);
+  uint4 __rosemary_tex_sample_2d_lod_u(uint32_t tex, uint32_t samp, float2 uv, float lod);
+  uint4 __rosemary_tex_sample_2d_lod_off_u(uint32_t tex, uint32_t samp, float2 uv, float lod, int2 off);
+
+  float4 __rosemary_tex_gather_2d_f(uint32_t tex, uint32_t samp, float2 uv, int2 off, uint32_t comp);
+
+  float4 __rosemary_tex_read_1d_f(uint32_t tex, uint32_t c, uint32_t lod);
+  float4 __rosemary_tex_read_2d_f(uint32_t tex, uint2 c, uint32_t lod);
+  float4 __rosemary_tex_read_3d_f(uint32_t tex, uint3 c, uint32_t lod);
+  int4 __rosemary_tex_read_2d_i(uint32_t tex, uint2 c, uint32_t lod);
+  uint4 __rosemary_tex_read_2d_u(uint32_t tex, uint2 c, uint32_t lod);
+
+  void __rosemary_tex_write_2d_f(uint32_t tex, uint2 c, float4 val);
+  void __rosemary_tex_write_2d_i(uint32_t tex, uint2 c, int4 val);
+  void __rosemary_tex_write_2d_u(uint32_t tex, uint2 c, uint4 val);
+
+  #undef _RM_DECL_U1
+  #undef _RM_DECL_B2
+}
+
+inline void __rosemary_emit_out(uint32_t idx, float v) { __rosemary_out_f32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, float2 v) { __rosemary_out_v2f32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, float3 v) { __rosemary_out_v3f32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, float4 v) { __rosemary_out_v4f32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, int v) { __rosemary_out_i32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, int2 v) { __rosemary_out_v2i32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, int3 v) { __rosemary_out_v3i32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, int4 v) { __rosemary_out_v4i32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, uint v) { __rosemary_out_u32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, uint2 v) { __rosemary_out_v2u32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, uint3 v) { __rosemary_out_v3u32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, uint4 v) { __rosemary_out_v4u32(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, half v) { __rosemary_out_f16(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, half2 v) { __rosemary_out_v2f16(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, half3 v) { __rosemary_out_v3f16(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, half4 v) { __rosemary_out_v4f16(idx, v); }
+inline void __rosemary_emit_out(uint32_t idx, bool v) { __rosemary_out_bool(idx, v); }
+
+namespace metal {
+  template<typename T, int C, int R>
+  struct matrix {
+    vec<T, R> cols[C];
+    constexpr matrix() = default;
+    constexpr matrix(const matrix &) = default;
+    matrix &operator=(const matrix &) = default;
+    constexpr explicit matrix(T d) : cols{} {
+      for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r)
+          cols[c][r] = (c == r) ? d : T(0);
+    }
+    template<typename... Cols, enable_if_t<sizeof...(Cols) == C> * = nullptr>
+    constexpr matrix(Cols... cs) : cols{__rosemary_vec_ctor<vec<T, R>>(cs)...} {}
+    template<typename... Elems, enable_if_t<(sizeof...(Elems) == C * R && sizeof...(Elems) != C)> * = nullptr>
+    constexpr matrix(Elems... es) : cols{} {
+      T arr[C * R] = {static_cast<T>(es)...};
+      for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r)
+          cols[c][r] = arr[c * R + r];
+    }
+    template<int C2, int R2, enable_if_t<(C2 != C || R2 != R)> * = nullptr>
+    constexpr explicit matrix(const matrix<T, C2, R2> &o) : cols{} {
+      for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r)
+          cols[c][r] = (c < C2 && r < R2) ? o.cols[c][r] : ((c == r) ? T(1) : T(0));
+    }
+    vec<T, R> &operator[](int i) { return cols[i]; }
+    const vec<T, R> &operator[](int i) const { return cols[i]; }
+  };
+
+  template<typename T, int C, int R>
+  inline vec<T, R> operator*(const matrix<T, C, R> &m, vec<T, C> v) {
+    vec<T, R> r = m.cols[0] * v[0];
+    for (int c = 1; c < C; ++c) r = r + m.cols[c] * v[c];
+    return r;
+  }
+  template<typename T, int C, int R>
+  inline vec<T, C> operator*(vec<T, R> v, const matrix<T, C, R> &m) {
+    vec<T, C> r{};
+    for (int c = 0; c < C; ++c) {
+      T s = T(0);
+      for (int row = 0; row < R; ++row) s += v[row] * m.cols[c][row];
+      r[c] = s;
+    }
+    return r;
+  }
+  template<typename T, int C, int R, int K>
+  inline matrix<T, K, R> operator*(const matrix<T, C, R> &a, const matrix<T, K, C> &b) {
+    matrix<T, K, R> r{};
+    for (int k = 0; k < K; ++k) r.cols[k] = a * b.cols[k];
+    return r;
+  }
+  template<typename T, int C, int R>
+  inline matrix<T, C, R> operator*(const matrix<T, C, R> &a, T s) {
+    matrix<T, C, R> r{};
+    for (int c = 0; c < C; ++c) r.cols[c] = a.cols[c] * s;
+    return r;
+  }
+  template<typename T, int C, int R>
+  inline matrix<T, C, R> operator*(T s, const matrix<T, C, R> &a) { return a * s; }
+  template<typename T, int C, int R>
+  inline matrix<T, C, R> operator+(const matrix<T, C, R> &a, const matrix<T, C, R> &b) {
+    matrix<T, C, R> r{};
+    for (int c = 0; c < C; ++c) r.cols[c] = a.cols[c] + b.cols[c];
+    return r;
+  }
+  template<typename T, int C, int R>
+  inline matrix<T, C, R> operator-(const matrix<T, C, R> &a, const matrix<T, C, R> &b) {
+    matrix<T, C, R> r{};
+    for (int c = 0; c < C; ++c) r.cols[c] = a.cols[c] - b.cols[c];
+    return r;
+  }
+  template<typename T, int C, int R>
+  inline matrix<T, R, C> transpose(const matrix<T, C, R> &m) {
+    matrix<T, R, C> r{};
+    for (int c = 0; c < C; ++c)
+      for (int row = 0; row < R; ++row)
+        r.cols[row][c] = m.cols[c][row];
+    return r;
+  }
+
+  using float2x2 = matrix<float, 2, 2>;
+  using float2x3 = matrix<float, 2, 3>;
+  using float2x4 = matrix<float, 2, 4>;
+  using float3x2 = matrix<float, 3, 2>;
+  using float3x3 = matrix<float, 3, 3>;
+  using float3x4 = matrix<float, 3, 4>;
+  using float4x2 = matrix<float, 4, 2>;
+  using float4x3 = matrix<float, 4, 3>;
+  using float4x4 = matrix<float, 4, 4>;
+  using half2x2 = matrix<half, 2, 2>;
+  using half3x3 = matrix<half, 3, 3>;
+  using half4x4 = matrix<half, 4, 4>;
+
+  enum class memory_order { memory_order_relaxed };
+  constexpr memory_order memory_order_relaxed = memory_order::memory_order_relaxed;
+  enum class mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_texture = 4 };
+  void threadgroup_barrier(mem_flags f);
+
+  template<typename T> struct _atomic { T v; };
+  using atomic_int = _atomic<int>;
+  using atomic_uint = _atomic<uint>;
+  using atomic_float = _atomic<float>;
+
+  template<typename T> T atomic_fetch_max_explicit(_atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_min_explicit(_atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_add_explicit(_atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_sub_explicit(_atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_and_explicit(_atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_or_explicit(_atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_xor_explicit(_atomic<T> *, T, memory_order);
+  template<typename T> T atomic_exchange_explicit(_atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_max_explicit(__attribute__((address_space(3))) _atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_min_explicit(__attribute__((address_space(3))) _atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_add_explicit(__attribute__((address_space(3))) _atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_sub_explicit(__attribute__((address_space(3))) _atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_and_explicit(__attribute__((address_space(3))) _atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_or_explicit(__attribute__((address_space(3))) _atomic<T> *, T, memory_order);
+  template<typename T> T atomic_fetch_xor_explicit(__attribute__((address_space(3))) _atomic<T> *, T, memory_order);
+  template<typename T> T atomic_exchange_explicit(__attribute__((address_space(3))) _atomic<T> *, T, memory_order);
+
+  enum class access { sample, read, write, read_write };
+  enum class address { clamp_to_edge = 0, repeat = 2, mirrored_repeat = 3, clamp_to_zero = 4, clamp_to_border = 5 };
+  enum class filter { nearest = 0, linear = 1 };
+  enum class mip_filter { none = 0, nearest = 1, linear = 2 };
+  enum class coord { normalized = 0, pixel = 1 };
+  enum class component { x = 0, y = 1, z = 2, w = 3 };
+  enum class compare_func { never = 0, less = 1, equal = 2, less_equal = 3, greater = 4, not_equal = 5, greater_equal = 6, always = 7 };
+
+  struct level { float v; constexpr level(float x) : v(x) {} constexpr level(int x) : v((float)x) {} constexpr level(uint x) : v((float)x) {} };
+  struct bias { float v; constexpr bias(float x) : v(x) {} };
+  struct min_lod_clamp { float v; constexpr min_lod_clamp(float x) : v(x) {} };
+  struct gradient2d { float2 dx, dy; constexpr gradient2d(float2 a, float2 b) : dx(a), dy(b) {} };
+  struct gradient3d { float3 dx, dy; constexpr gradient3d(float3 a, float3 b) : dx(a), dy(b) {} };
+  struct gradientcube { float3 dx, dy; constexpr gradientcube(float3 a, float3 b) : dx(a), dy(b) {} };
+
+  struct sampler {
+    uint32_t state;
+    // Bit 31 marks an inline (constexpr) sampler; bits 0..7 = address, bits 8..15 = filter, bits 16..23 = coord.
+    constexpr sampler() : state(0x80000000u) {}
+    constexpr sampler(const sampler &) = default;
+    constexpr explicit sampler(uint32_t raw) : state(raw) {}
+    constexpr sampler(address a, filter f) : state(0x80000000u | (uint32_t)a | ((uint32_t)f << 8)) {}
+    constexpr sampler(address a, filter f, coord c) : state(0x80000000u | (uint32_t)a | ((uint32_t)f << 8) | ((uint32_t)c << 16)) {}
+    constexpr sampler(coord c, address a, filter f) : state(0x80000000u | (uint32_t)a | ((uint32_t)f << 8) | ((uint32_t)c << 16)) {}
+    constexpr sampler(filter f, address a) : state(0x80000000u | (uint32_t)a | ((uint32_t)f << 8)) {}
+    constexpr sampler(filter f, address a, coord c) : state(0x80000000u | (uint32_t)a | ((uint32_t)f << 8) | ((uint32_t)c << 16)) {}
+  };
+
+  template<typename T, access A = access::sample>
+  struct _tex_base {
+    uint32_t handle;
+    constexpr _tex_base() : handle(0) {}
+    constexpr explicit _tex_base(uint32_t h) : handle(h) {}
+    inline uint get_width(uint lod = 0) const { return __rosemary_tex_size(handle, lod, 0u); }
+    inline uint get_height(uint lod = 0) const { return __rosemary_tex_size(handle, lod, 1u); }
+    inline uint get_depth(uint lod = 0) const { return __rosemary_tex_size(handle, lod, 2u); }
+    inline uint get_array_size() const { return __rosemary_tex_size(handle, 0u, 3u); }
+    inline uint get_num_mip_levels() const { return __rosemary_tex_size(handle, 0u, 4u); }
+    inline uint get_num_samples() const { return 1u; }
+    inline void fence() const {}
+  };
+
+  template<typename T, access A = access::sample>
+  struct texture2d : _tex_base<T, A> {
+    using _tex_base<T, A>::_tex_base;
+    using _tex_base<T, A>::handle;
+    inline vec<T, 4> sample(sampler s, float2 uv) const {
+      if constexpr (is_same<T, float>::value) return __rosemary_tex_sample_2d_f(handle, s.state, uv);
+      else if constexpr (is_same<T, int>::value) return __rosemary_tex_sample_2d_i(handle, s.state, uv);
+      else if constexpr (is_same<T, uint>::value) return __rosemary_tex_sample_2d_u(handle, s.state, uv);
+      else return __rosemary_vec_ctor<vec<T, 4>>(__rosemary_tex_sample_2d_f(handle, s.state, uv));
+    }
+    inline vec<T, 4> sample(sampler s, float2 uv, level lod) const {
+      if constexpr (is_same<T, float>::value) return __rosemary_tex_sample_2d_lod_f(handle, s.state, uv, lod.v);
+      else if constexpr (is_same<T, int>::value) return __rosemary_tex_sample_2d_lod_i(handle, s.state, uv, lod.v);
+      else if constexpr (is_same<T, uint>::value) return __rosemary_tex_sample_2d_lod_u(handle, s.state, uv, lod.v);
+      else return __rosemary_vec_ctor<vec<T, 4>>(__rosemary_tex_sample_2d_lod_f(handle, s.state, uv, lod.v));
+    }
+    inline vec<T, 4> sample(sampler s, float2 uv, level lod, int2 off) const {
+      if constexpr (is_same<T, float>::value) return __rosemary_tex_sample_2d_lod_off_f(handle, s.state, uv, lod.v, off);
+      else if constexpr (is_same<T, int>::value) return __rosemary_tex_sample_2d_lod_off_i(handle, s.state, uv, lod.v, off);
+      else if constexpr (is_same<T, uint>::value) return __rosemary_tex_sample_2d_lod_off_u(handle, s.state, uv, lod.v, off);
+      else return __rosemary_vec_ctor<vec<T, 4>>(__rosemary_tex_sample_2d_lod_off_f(handle, s.state, uv, lod.v, off));
+    }
+    inline vec<T, 4> sample(sampler s, float2 uv, bias b) const {
+      return __rosemary_vec_ctor<vec<T, 4>>(__rosemary_tex_sample_2d_bias_f(handle, s.state, uv, b.v));
+    }
+    inline vec<T, 4> sample(sampler s, float2 uv, gradient2d g) const {
+      return __rosemary_vec_ctor<vec<T, 4>>(__rosemary_tex_sample_2d_grad_f(handle, s.state, uv, g.dx, g.dy));
+    }
+    inline vec<T, 4> gather(sampler s, float2 uv, int2 off = int2{0, 0}, component c = component::x) const {
+      return __rosemary_vec_ctor<vec<T, 4>>(__rosemary_tex_gather_2d_f(handle, s.state, uv, off, (uint32_t)c));
+    }
+    inline vec<T, 4> read(uint2 coord, uint lod = 0) const {
+      if constexpr (is_same<T, float>::value) return __rosemary_tex_read_2d_f(handle, coord, lod);
+      else if constexpr (is_same<T, int>::value) return __rosemary_tex_read_2d_i(handle, coord, lod);
+      else if constexpr (is_same<T, uint>::value) return __rosemary_tex_read_2d_u(handle, coord, lod);
+      else return __rosemary_vec_ctor<vec<T, 4>>(__rosemary_tex_read_2d_f(handle, coord, lod));
+    }
+    inline vec<T, 4> read(int2 coord, uint lod = 0) const { return read(uint2{(uint)coord.x, (uint)coord.y}, lod); }
+    inline void write(vec<T, 4> v, uint2 coord) const {
+      if constexpr (is_same<T, float>::value) __rosemary_tex_write_2d_f(handle, coord, v);
+      else if constexpr (is_same<T, int>::value) __rosemary_tex_write_2d_i(handle, coord, v);
+      else if constexpr (is_same<T, uint>::value) __rosemary_tex_write_2d_u(handle, coord, v);
+    }
+    inline void write(vec<T, 4> v, int2 coord) const { write(v, uint2{(uint)coord.x, (uint)coord.y}); }
+  };
+
+  template<typename T, access A = access::sample>
+  struct _tex_generic : _tex_base<T, A> {
+    using _tex_base<T, A>::_tex_base;
+    using _tex_base<T, A>::handle;
+    template<typename... Args> vec<T, 4> sample(sampler s, Args... args) const;
+    template<typename... Args> vec<T, 4> gather(sampler s, Args... args) const;
+    template<typename... Args> vec<T, 4> read(Args... args) const;
+    template<typename... Args> void write(vec<T, 4> v, Args... args) const;
+    template<typename... Args> float sample_compare(sampler s, Args... args) const;
+    template<typename... Args> float4 gather_compare(sampler s, Args... args) const;
+  };
+
+  template<typename T, access A = access::sample> struct texture1d : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct texture1d_array : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct texture2d_array : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct texture2d_ms : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct texture2d_ms_array : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct texture3d : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct texturecube : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct texturecube_array : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::read> struct texture_buffer : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct depth2d : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct depth2d_array : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct depth2d_ms : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct depth2d_ms_array : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct depthcube : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+  template<typename T, access A = access::sample> struct depthcube_array : _tex_generic<T, A> { using _tex_generic<T, A>::_tex_generic; };
+
+  #define _RM_WRAP_U1(fn) \
+    inline float fn(float x) { return __rosemary_m_##fn##_f32(x); } \
+    inline float2 fn(float2 x) { return __rosemary_m_##fn##_v2f32(x); } \
+    inline float3 fn(float3 x) { return __rosemary_m_##fn##_v3f32(x); } \
+    inline float4 fn(float4 x) { return __rosemary_m_##fn##_v4f32(x); } \
+    inline half fn(half x) { return __rosemary_m_##fn##_f16(x); } \
+    inline half2 fn(half2 x) { return __rosemary_m_##fn##_v2f16(x); } \
+    inline half3 fn(half3 x) { return __rosemary_m_##fn##_v3f16(x); } \
+    inline half4 fn(half4 x) { return __rosemary_m_##fn##_v4f16(x); }
+
+  #define _RM_WRAP_B2(fn, intr) \
+    inline float fn(float a, float b) { return __rosemary_m_##intr##_f32(a, b); } \
+    inline float2 fn(float2 a, float2 b) { return __rosemary_m_##intr##_v2f32(a, b); } \
+    inline float3 fn(float3 a, float3 b) { return __rosemary_m_##intr##_v3f32(a, b); } \
+    inline float4 fn(float4 a, float4 b) { return __rosemary_m_##intr##_v4f32(a, b); } \
+    inline float2 fn(float2 a, float b) { return __rosemary_m_##intr##_v2f32(a, float2{b, b}); } \
+    inline float3 fn(float3 a, float b) { return __rosemary_m_##intr##_v3f32(a, float3{b, b, b}); } \
+    inline float4 fn(float4 a, float b) { return __rosemary_m_##intr##_v4f32(a, float4{b, b, b, b}); } \
+    inline float2 fn(float a, float2 b) { return __rosemary_m_##intr##_v2f32(float2{a, a}, b); } \
+    inline float3 fn(float a, float3 b) { return __rosemary_m_##intr##_v3f32(float3{a, a, a}, b); } \
+    inline float4 fn(float a, float4 b) { return __rosemary_m_##intr##_v4f32(float4{a, a, a, a}, b); } \
+    inline half fn(half a, half b) { return __rosemary_m_##intr##_f16(a, b); } \
+    inline half2 fn(half2 a, half2 b) { return __rosemary_m_##intr##_v2f16(a, b); } \
+    inline half3 fn(half3 a, half3 b) { return __rosemary_m_##intr##_v3f16(a, b); } \
+    inline half4 fn(half4 a, half4 b) { return __rosemary_m_##intr##_v4f16(a, b); }
+
+  _RM_WRAP_U1(sin)
+  _RM_WRAP_U1(cos)
+  _RM_WRAP_U1(tan)
+  _RM_WRAP_U1(asin)
+  _RM_WRAP_U1(acos)
+  _RM_WRAP_U1(atan)
+  _RM_WRAP_U1(exp)
+  _RM_WRAP_U1(exp2)
+  _RM_WRAP_U1(log)
+  _RM_WRAP_U1(log2)
+  _RM_WRAP_U1(sqrt)
+  _RM_WRAP_U1(rsqrt)
+  _RM_WRAP_U1(fabs)
+  _RM_WRAP_U1(floor)
+  _RM_WRAP_U1(ceil)
+  _RM_WRAP_U1(round)
+  _RM_WRAP_U1(rint)
+  _RM_WRAP_U1(trunc)
+  _RM_WRAP_U1(fract)
+  _RM_WRAP_U1(sign)
+  _RM_WRAP_U1(dfdx)
+  _RM_WRAP_U1(dfdy)
+  _RM_WRAP_U1(fwidth)
+
+  inline float abs(float x) { return fabs(x); }
+  inline float2 abs(float2 x) { return fabs(x); }
+  inline float3 abs(float3 x) { return fabs(x); }
+  inline float4 abs(float4 x) { return fabs(x); }
+  inline half abs(half x) { return fabs(x); }
+  inline half2 abs(half2 x) { return fabs(x); }
+  inline half3 abs(half3 x) { return fabs(x); }
+  inline half4 abs(half4 x) { return fabs(x); }
+  inline int abs(int x) { return x < 0 ? -x : x; }
+  inline int2 abs(int2 x) { return int2{abs(x.x), abs(x.y)}; }
+  inline int3 abs(int3 x) { return int3{abs(x.x), abs(x.y), abs(x.z)}; }
+  inline int4 abs(int4 x) { return int4{abs(x.x), abs(x.y), abs(x.z), abs(x.w)}; }
+
+  _RM_WRAP_B2(pow, pow)
+  _RM_WRAP_B2(powr, pow)
+  _RM_WRAP_B2(atan2, atan2)
+  _RM_WRAP_B2(fmin, fmin)
+  _RM_WRAP_B2(fmax, fmax)
+  _RM_WRAP_B2(min, fmin)
+  _RM_WRAP_B2(max, fmax)
+  _RM_WRAP_B2(step, step)
+
+  inline int min(int a, int b) { return a < b ? a : b; }
+  inline int2 min(int2 a, int2 b) { return int2{min(a.x, b.x), min(a.y, b.y)}; }
+  inline int3 min(int3 a, int3 b) { return int3{min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)}; }
+  inline int4 min(int4 a, int4 b) { return int4{min(a.x, b.x), min(a.y, b.y), min(a.z, b.z), min(a.w, b.w)}; }
+  inline int2 min(int2 a, int b) { return min(a, int2{b, b}); }
+  inline int3 min(int3 a, int b) { return min(a, int3{b, b, b}); }
+  inline int4 min(int4 a, int b) { return min(a, int4{b, b, b, b}); }
+  inline uint min(uint a, uint b) { return a < b ? a : b; }
+  inline uint2 min(uint2 a, uint2 b) { return uint2{min(a.x, b.x), min(a.y, b.y)}; }
+  inline uint3 min(uint3 a, uint3 b) { return uint3{min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)}; }
+  inline uint4 min(uint4 a, uint4 b) { return uint4{min(a.x, b.x), min(a.y, b.y), min(a.z, b.z), min(a.w, b.w)}; }
+  inline uint2 min(uint2 a, uint b) { return min(a, uint2{b, b}); }
+  inline uint3 min(uint3 a, uint b) { return min(a, uint3{b, b, b}); }
+  inline uint4 min(uint4 a, uint b) { return min(a, uint4{b, b, b, b}); }
+
+  inline int max(int a, int b) { return a > b ? a : b; }
+  inline int2 max(int2 a, int2 b) { return int2{max(a.x, b.x), max(a.y, b.y)}; }
+  inline int3 max(int3 a, int3 b) { return int3{max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
+  inline int4 max(int4 a, int4 b) { return int4{max(a.x, b.x), max(a.y, b.y), max(a.z, b.z), max(a.w, b.w)}; }
+  inline int2 max(int2 a, int b) { return max(a, int2{b, b}); }
+  inline int3 max(int3 a, int b) { return max(a, int3{b, b, b}); }
+  inline int4 max(int4 a, int b) { return max(a, int4{b, b, b, b}); }
+  inline uint max(uint a, uint b) { return a > b ? a : b; }
+  inline uint2 max(uint2 a, uint2 b) { return uint2{max(a.x, b.x), max(a.y, b.y)}; }
+  inline uint3 max(uint3 a, uint3 b) { return uint3{max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
+  inline uint4 max(uint4 a, uint4 b) { return uint4{max(a.x, b.x), max(a.y, b.y), max(a.z, b.z), max(a.w, b.w)}; }
+  inline uint2 max(uint2 a, uint b) { return max(a, uint2{b, b}); }
+  inline uint3 max(uint3 a, uint b) { return max(a, uint3{b, b, b}); }
+  inline uint4 max(uint4 a, uint b) { return max(a, uint4{b, b, b, b}); }
+
+  template<typename T> inline T clamp(T x, T lo, T hi) { return min(max(x, lo), hi); }
+  inline float2 clamp(float2 x, float lo, float hi) { return min(max(x, lo), hi); }
+  inline float3 clamp(float3 x, float lo, float hi) { return min(max(x, lo), hi); }
+  inline float4 clamp(float4 x, float lo, float hi) { return min(max(x, lo), hi); }
+  inline int2 clamp(int2 x, int lo, int hi) { return min(max(x, lo), hi); }
+  inline int3 clamp(int3 x, int lo, int hi) { return min(max(x, lo), hi); }
+  inline int4 clamp(int4 x, int lo, int hi) { return min(max(x, lo), hi); }
+  inline uint2 clamp(uint2 x, uint lo, uint hi) { return min(max(x, lo), hi); }
+  inline uint3 clamp(uint3 x, uint lo, uint hi) { return min(max(x, lo), hi); }
+  inline uint4 clamp(uint4 x, uint lo, uint hi) { return min(max(x, lo), hi); }
+
+  inline float saturate(float x) { return clamp(x, 0.0f, 1.0f); }
+  inline float2 saturate(float2 x) { return clamp(x, 0.0f, 1.0f); }
+  inline float3 saturate(float3 x) { return clamp(x, 0.0f, 1.0f); }
+  inline float4 saturate(float4 x) { return clamp(x, 0.0f, 1.0f); }
+
+  inline float mix(float a, float b, float t) { return a + (b - a) * t; }
+  inline float2 mix(float2 a, float2 b, float2 t) { return a + (b - a) * t; }
+  inline float2 mix(float2 a, float2 b, float t) { return a + (b - a) * t; }
+  inline float3 mix(float3 a, float3 b, float3 t) { return a + (b - a) * t; }
+  inline float3 mix(float3 a, float3 b, float t) { return a + (b - a) * t; }
+  inline float4 mix(float4 a, float4 b, float4 t) { return a + (b - a) * t; }
+  inline float4 mix(float4 a, float4 b, float t) { return a + (b - a) * t; }
+
+  inline float smoothstep(float e0, float e1, float x) {
+    float t = clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+  }
+  inline float2 smoothstep(float2 e0, float2 e1, float2 x) {
+    float2 t = clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+  }
+  inline float2 smoothstep(float e0, float e1, float2 x) { return smoothstep(float2{e0, e0}, float2{e1, e1}, x); }
+  inline float3 smoothstep(float3 e0, float3 e1, float3 x) {
+    float3 t = clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+  }
+  inline float3 smoothstep(float e0, float e1, float3 x) { return smoothstep(float3{e0, e0, e0}, float3{e1, e1, e1}, x); }
+  inline float4 smoothstep(float4 e0, float4 e1, float4 x) {
+    float4 t = clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+  }
+  inline float4 smoothstep(float e0, float e1, float4 x) { return smoothstep(float4{e0, e0, e0, e0}, float4{e1, e1, e1, e1}, x); }
+
+  inline float fma(float a, float b, float c) { return __rosemary_m_fma_f32(a, b, c); }
+  inline float2 fma(float2 a, float2 b, float2 c) { return __rosemary_m_fma_v2f32(a, b, c); }
+  inline float3 fma(float3 a, float3 b, float3 c) { return __rosemary_m_fma_v3f32(a, b, c); }
+  inline float4 fma(float4 a, float4 b, float4 c) { return __rosemary_m_fma_v4f32(a, b, c); }
+
+  inline float dot(float2 a, float2 b) { return __rosemary_m_dot_v2f32(a, b); }
+  inline float dot(float3 a, float3 b) { return __rosemary_m_dot_v3f32(a, b); }
+  inline float dot(float4 a, float4 b) { return __rosemary_m_dot_v4f32(a, b); }
+
+  inline float length(float x) { return fabs(x); }
+  inline float length(float2 v) { return sqrt(dot(v, v)); }
+  inline float length(float3 v) { return sqrt(dot(v, v)); }
+  inline float length(float4 v) { return sqrt(dot(v, v)); }
+
+  inline float distance(float2 a, float2 b) { return length(a - b); }
+  inline float distance(float3 a, float3 b) { return length(a - b); }
+  inline float distance(float4 a, float4 b) { return length(a - b); }
+
+  inline float2 normalize(float2 v) { return v * rsqrt(dot(v, v)); }
+  inline float3 normalize(float3 v) { return v * rsqrt(dot(v, v)); }
+  inline float4 normalize(float4 v) { return v * rsqrt(dot(v, v)); }
+
+  inline float3 cross(float3 a, float3 b) {
+    return float3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+  }
+  inline float3 reflect(float3 i, float3 n) { return i - 2.0f * dot(n, i) * n; }
+  inline float3 refract(float3 i, float3 n, float eta) { return __rosemary_m_refract_v3f32(i, n, eta); }
+  inline float3 faceforward(float3 n, float3 i, float3 nref) { return dot(nref, i) < 0.0f ? n : -n; }
+
+  inline float fmod(float x, float y) { return x - y * trunc(x / y); }
+  inline float2 fmod(float2 x, float2 y) { return x - y * trunc(x / y); }
+  inline float3 fmod(float3 x, float3 y) { return x - y * trunc(x / y); }
+  inline float4 fmod(float4 x, float4 y) { return x - y * trunc(x / y); }
+  inline float sinh(float x) { return 0.5f * (exp(x) - exp(-x)); }
+  inline float cosh(float x) { return 0.5f * (exp(x) + exp(-x)); }
+  inline float tanh(float x) { float e = exp(2.0f * x); return (e - 1.0f) / (e + 1.0f); }
+  inline float copysign(float x, float y) {
+    uint xb = as_type<uint>(x) & 0x7fffffffu;
+    uint yb = as_type<uint>(y) & 0x80000000u;
+    return as_type<float>(xb | yb);
+  }
+  inline float hypot(float x, float y) { return sqrt(x * x + y * y); }
+
+  inline bool all(bool x) { return x; }
+  inline bool all(bool2 v) { return v[0] && v[1]; }
+  inline bool all(bool3 v) { return v[0] && v[1] && v[2]; }
+  inline bool all(bool4 v) { return v[0] && v[1] && v[2] && v[3]; }
+  inline bool all(int2 v) { return (v.x != 0) && (v.y != 0); }
+  inline bool all(int3 v) { return (v.x != 0) && (v.y != 0) && (v.z != 0); }
+  inline bool all(int4 v) { return (v.x != 0) && (v.y != 0) && (v.z != 0) && (v.w != 0); }
+
+  inline bool any(bool x) { return x; }
+  inline bool any(bool2 v) { return v[0] || v[1]; }
+  inline bool any(bool3 v) { return v[0] || v[1] || v[2]; }
+  inline bool any(bool4 v) { return v[0] || v[1] || v[2] || v[3]; }
+  inline bool any(int2 v) { return (v.x != 0) || (v.y != 0); }
+  inline bool any(int3 v) { return (v.x != 0) || (v.y != 0) || (v.z != 0); }
+  inline bool any(int4 v) { return (v.x != 0) || (v.y != 0) || (v.z != 0) || (v.w != 0); }
+
+  inline bool isfinite(float x) { return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u; }
+  inline bool isnan(float x) { return x != x; }
+  inline bool isinf(float x) { return (as_type<uint>(x) & 0x7fffffffu) == 0x7f800000u; }
+
+  template<typename T> inline T select(T a, T b, bool c) { return c ? b : a; }
+  template<typename T, int N> inline vec<T, N> select(vec<T, N> a, vec<T, N> b, vec<bool, N> c) {
+    vec<T, N> r{};
+    for (int i = 0; i < N; ++i) r[i] = c[i] ? b[i] : a[i];
+    return r;
+  }
+  template<typename T, int N> inline vec<T, N> select(vec<T, N> a, vec<T, N> b, vec<int, N> c) {
+    vec<T, N> r{};
+    for (int i = 0; i < N; ++i) r[i] = (c[i] != 0) ? b[i] : a[i];
+    return r;
+  }
+
+  inline uint popcount(uint x) { return __rosemary_m_popcount_u32(x); }
+  inline uint2 popcount(uint2 x) { return __rosemary_m_popcount_v2u32(x); }
+  inline uint3 popcount(uint3 x) { return __rosemary_m_popcount_v3u32(x); }
+  inline uint4 popcount(uint4 x) { return __rosemary_m_popcount_v4u32(x); }
+  inline int popcount(int x) { return (int)__rosemary_m_popcount_u32((uint)x); }
+  inline int2 popcount(int2 x) { return __rosemary_vec_ctor<int2>(__rosemary_m_popcount_v2u32(__rosemary_vec_ctor<uint2>(x))); }
+  inline int3 popcount(int3 x) { return __rosemary_vec_ctor<int3>(__rosemary_m_popcount_v3u32(__rosemary_vec_ctor<uint3>(x))); }
+  inline int4 popcount(int4 x) { return __rosemary_vec_ctor<int4>(__rosemary_m_popcount_v4u32(__rosemary_vec_ctor<uint4>(x))); }
+
+  inline uint clz(uint x) { return __rosemary_m_clz_u32(x); }
+  inline int clz(int x) { return (int)__rosemary_m_clz_u32((uint)x); }
+  inline uint ctz(uint x) { return __rosemary_m_ctz_u32(x); }
+  inline int ctz(int x) { return (int)__rosemary_m_ctz_u32((uint)x); }
+  inline uint reverse_bits(uint x) {
+    x = ((x & 0x55555555u) << 1) | ((x >> 1) & 0x55555555u);
+    x = ((x & 0x33333333u) << 2) | ((x >> 2) & 0x33333333u);
+    x = ((x & 0x0f0f0f0fu) << 4) | ((x >> 4) & 0x0f0f0f0fu);
+    x = ((x & 0x00ff00ffu) << 8) | ((x >> 8) & 0x00ff00ffu);
+    return (x << 16) | (x >> 16);
+  }
+
+  inline float4 unpack_unorm4x8_to_float(uint v) {
+    return float4{
+      float(v & 0xffu) * (1.0f / 255.0f),
+      float((v >> 8u) & 0xffu) * (1.0f / 255.0f),
+      float((v >> 16u) & 0xffu) * (1.0f / 255.0f),
+      float((v >> 24u) & 0xffu) * (1.0f / 255.0f)
+    };
+  }
+  inline float4 unpack_snorm4x8_to_float(uint v) {
+    return clamp(float4{
+      float((int)((v & 0xffu) << 24u) >> 24) * (1.0f / 127.0f),
+      float((int)(((v >> 8u) & 0xffu) << 24u) >> 24) * (1.0f / 127.0f),
+      float((int)(((v >> 16u) & 0xffu) << 24u) >> 24) * (1.0f / 127.0f),
+      float((int)(((v >> 24u) & 0xffu) << 24u) >> 24) * (1.0f / 127.0f)
+    }, -1.0f, 1.0f);
+  }
+  inline float2 unpack_unorm2x16_to_float(uint v) {
+    return float2{
+      float(v & 0xffffu) * (1.0f / 65535.0f),
+      float((v >> 16u) & 0xffffu) * (1.0f / 65535.0f)
+    };
+  }
+  inline float2 unpack_snorm2x16_to_float(uint v) {
+    return clamp(float2{
+      float((int)((v & 0xffffu) << 16u) >> 16) * (1.0f / 32767.0f),
+      float((int)(((v >> 16u) & 0xffffu) << 16u) >> 16) * (1.0f / 32767.0f)
+    }, -1.0f, 1.0f);
+  }
+  inline uint pack_float_to_unorm4x8(float4 v) {
+    float4 c = clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f;
+    return (uint(c.x) & 0xffu) | ((uint(c.y) & 0xffu) << 8u) |
+           ((uint(c.z) & 0xffu) << 16u) | ((uint(c.w) & 0xffu) << 24u);
+  }
+  inline uint pack_float_to_snorm4x8(float4 v) {
+    float4 c = round(clamp(v, -1.0f, 1.0f) * 127.0f);
+    return (uint(int(c.x)) & 0xffu) | ((uint(int(c.y)) & 0xffu) << 8u) |
+           ((uint(int(c.z)) & 0xffu) << 16u) | ((uint(int(c.w)) & 0xffu) << 24u);
+  }
+  inline uint pack_float_to_unorm2x16(float2 v) {
+    float2 c = clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f;
+    return (uint(c.x) & 0xffffu) | ((uint(c.y) & 0xffffu) << 16u);
+  }
+  inline uint pack_float_to_snorm2x16(float2 v) {
+    float2 c = round(clamp(v, -1.0f, 1.0f) * 32767.0f);
+    return (uint(int(c.x)) & 0xffffu) | ((uint(int(c.y)) & 0xffffu) << 16u);
+  }
+
+  inline void discard_fragment() { __rosemary_discard_fragment(); }
+
+  #undef _RM_WRAP_U1
+  #undef _RM_WRAP_B2
+}
+
+extern "C" bool __rosemary_is_fc_defined(const void *p);
+#define is_function_constant_defined(x) __rosemary_is_fc_defined(&(x))
