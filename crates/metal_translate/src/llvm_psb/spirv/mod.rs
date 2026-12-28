@@ -3,6 +3,7 @@
 
 pub(in crate::llvm_psb) mod memory;
 mod ops;
+mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -26,6 +27,7 @@ use super::provenance::{
 };
 use super::specialize::{specialize_psb_module, validate_psb_constants};
 use super::structurize::{StructuredMerge, structurize_function};
+use scratch::{ContextScratchInfo, PartitionLayout, ScratchPlan};
 use crate::sha256;
 use crate::{
     Diagnostic, FunctionConstantInfo, FunctionConstantValues, PSB_BINDLESS_SET, Phase,
@@ -377,7 +379,7 @@ pub fn emit_kernel_spirv(
         uses_atomic_float_add: emitter.uses_atomic_float_add,
         uses_subgroups: emitter.uses_subgroups,
         uses_ray_query: plan.uses_ray_query,
-        scratch_bytes: plan.total_scratch_bytes,
+        scratch_bytes: plan.scratch.total_scratch_bytes,
         const_bytes: plan.total_const_bytes,
     })
 }
@@ -497,23 +499,11 @@ enum PreparedTerminator {
     Unreachable,
 }
 
-/// Per-context scratch frame assignment inside the module-wide `Private`
-/// scratch `u32` array.
-#[derive(Clone, Debug, Default)]
-pub(super) struct ScratchFrame {
-    pub base_byte: u32,
-    pub size_bytes: u32,
-    /// Byte offset (relative to `base_byte`) for each `PrivateScratch` alloca
-    /// in this function context.
-    pub alloca_offsets: HashMap<ValueId, u32>,
-}
-
-/// Kernel-wide pre-analysis driving capability selection, `Private` scratch
-/// layout, `ConstGlobal` packing, and `dispatchThreads` handling.
+/// Kernel-wide pre-analysis driving capability selection, partitioned `Private`
+/// scratch layout, `ConstGlobal` packing, and `dispatchThreads` handling.
 pub(super) struct KernelPlan {
     pub contexts: Vec<FuncContext>,
-    pub frames: HashMap<FuncContext, ScratchFrame>,
-    pub total_scratch_bytes: u32,
+    pub scratch: ScratchPlan,
     /// Byte offset inside the packed read-only `ConstGlobal` table for each
     /// referenced initialized global variable.
     pub const_global_offsets: HashMap<GlobalId, u32>,
@@ -679,87 +669,38 @@ impl KernelPlan {
             &mut ray_query_slots,
         );
 
-        // 2. Compute own scratch frame size for every reachable FuncContext.
-        let mut own_frames: HashMap<FuncContext, ScratchFrame> = HashMap::new();
-        for ctx in &order {
-            let func = module.func(ctx.func);
-            let fp = all_provs.get(ctx);
-            let mut offset = 0u32;
-            let mut alloca_offsets = HashMap::new();
-            for bb in &func.blocks {
-                for inst in &bb.insts {
-                    if let (
-                        Some(res),
-                        InstKind::Alloca {
-                            elem_ty,
-                            count,
-                            align,
-                            addrspace,
-                        },
-                    ) = (inst.result, &inst.kind)
-                    {
-                        if *addrspace == 3 {
-                            continue;
-                        }
-                        if alloca_uses_scratch(module, res, *elem_ty, count, fp) {
-                            let (esize, ealign) = module.type_size_align(*elem_ty);
-                            let cnt = count.as_const().and_then(Constant::as_u128).unwrap_or(1)
-                                as u64;
-                            let a = (u64::from(*align)).max(ealign).max(4) as u32;
-                            offset = align_up_u32(offset, a);
-                            alloca_offsets.insert(res, offset);
-                            let sz = (esize.saturating_mul(cnt)).max(1) as u32;
-                            offset = offset.saturating_add(sz);
-                        }
-                    }
-                }
-            }
-            offset = align_up_u32(offset, 16);
-            own_frames.insert(
-                ctx.clone(),
-                ScratchFrame {
-                    base_byte: 0,
-                    size_bytes: offset,
-                    alloca_offsets,
-                },
+        // 2-3. Build interprocedurally partitioned (and trailing-array-split
+        //      where provable) `PrivateScratch` layout across all reachable
+        //      `FuncContext`s.
+        let scratch = ScratchPlan::build(module, all_provs, &order, &callees_of);
+        if std::env::var_os("ROSEMARY_DEBUG_STRUCTURIZE").is_some() {
+            let n_split = scratch
+                .partitions
+                .iter()
+                .filter(|p| matches!(p, PartitionLayout::Split { .. }))
+                .count();
+            let kname = &module.func(root.func).name;
+            eprintln!(
+                "scratch_plan {kname}: partitions={} (split={n_split}), total_bytes={}",
+                scratch.partitions.len(),
+                scratch.total_scratch_bytes
             );
-        }
-
-        // 3. DAG max-depth frame placement (top-down in reverse post-order so
-        //    every caller's frame is strictly disjoint from all its descendants,
-        //    while sibling callees reuse the same scratch offsets).
-        //    Reserve bytes `0..16` as a null-pointer guard whenever any scratch
-        //    is allocated so no valid `PrivateScratch` address ever aliases `0`
-        //    (`nullptr`).
-        let any_scratch = own_frames.values().any(|f| f.size_bytes > 0);
-        let null_guard = if any_scratch { 16u32 } else { 0u32 };
-        let mut frames = own_frames;
-        for f in frames.values_mut() {
-            f.base_byte = null_guard;
-        }
-        let mut total_scratch_bytes = 0u32;
-        for ctx in order.iter().rev() {
-            let my_end = frames[ctx].base_byte + frames[ctx].size_bytes;
-            if any_scratch {
-                total_scratch_bytes = total_scratch_bytes.max(my_end);
-            }
-            if let Some(children) = callees_of.get(ctx) {
-                for child in children {
-                    if let Some(cf) = frames.get_mut(child)
-                        && my_end > cf.base_byte
-                    {
-                        cf.base_byte = my_end;
+            for (i, p) in scratch.partitions.iter().enumerate() {
+                match p {
+                    PartitionLayout::Single { size_bytes } if *size_bytes >= 256 => {
+                        eprintln!("  part[{i}]: Single({size_bytes} B)");
                     }
+                    PartitionLayout::Split {
+                        split_byte,
+                        tail_bytes,
+                        ..
+                    } => {
+                        eprintln!("  part[{i}]: Split(head={split_byte} B, tail={tail_bytes} B)");
+                    }
+                    _ => {}
                 }
             }
         }
-        // Recompute max end in case a child had a higher base bumped late.
-        if any_scratch {
-            for f in frames.values() {
-                total_scratch_bytes = total_scratch_bytes.max(f.base_byte + f.size_bytes);
-            }
-        }
-        total_scratch_bytes = align_up_u32(total_scratch_bytes, 4);
 
         // 4. Pack all referenced initialized ConstGlobals into one `u32` array.
         let mut const_global_offsets = HashMap::new();
@@ -794,8 +735,7 @@ impl KernelPlan {
 
         Ok(Self {
             contexts: order,
-            frames,
-            total_scratch_bytes,
+            scratch,
             const_global_offsets,
             const_words,
             total_const_bytes,
@@ -945,12 +885,19 @@ pub(super) fn align_up_u32(val: u32, align: u32) -> u32 {
     if rem == 0 { val } else { val + (align - rem) }
 }
 
+/// SPIR-V `OpVariable Private` ID(s) allocated for one `PrivateScratch` partition.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ScratchPartitionVar {
+    Single(u32),
+    Split { head: u32, tail: u32 },
+}
+
 /// Per-function emission context.
 pub(super) struct FnEmitCtx<'a> {
     pub _ctx: &'a FuncContext,
     pub func: &'a PsbFunction,
     pub prov: &'a FuncProvenance,
-    pub frame: &'a ScratchFrame,
+    pub scratch: &'a ContextScratchInfo,
     /// SPIR-V value ID for each local LLVM `ValueId` (for non-TypedLocal values).
     pub values: HashMap<ValueId, u32>,
     /// SPIR-V `OpVariable Function` ID + element [`SpvType`] for each `TypedLocal` alloca.
@@ -991,7 +938,7 @@ pub(super) struct PsbEmitter<'a> {
     pub interface: Vec<u32>,
     pub local_size_spec_ids: [u32; 3],
     pub pc_var: u32,
-    pub scratch_var: Option<u32>,
+    pub scratch_vars: Vec<ScratchPartitionVar>,
     pub const_var: Option<u32>,
     pub workgroup_var: Option<u32>,
     pub bindless_tex_var: Option<u32>,
@@ -1054,7 +1001,7 @@ impl<'a> PsbEmitter<'a> {
             interface: Vec::new(),
             local_size_spec_ids: [0; 3],
             pc_var: 0,
-            scratch_var: None,
+            scratch_vars: Vec::new(),
             const_var: None,
             workgroup_var: None,
             bindless_tex_var: None,
@@ -1135,17 +1082,47 @@ impl<'a> PsbEmitter<'a> {
         self.pc_var = pc_var;
         self.interface.push(pc_var);
 
-        // Per-invocation `Private` scratch u32 array (with +1 padding word so
-        // unaligned 32-bit tail loads never read out of bounds).
-        if self.plan.total_scratch_bytes > 0 {
-            let word_count = self.plan.total_scratch_bytes.div_ceil(4) + 1;
-            let arr_ty = SpvType::Array(Box::new(SpvType::u32()), word_count);
-            let arr_ptr = self.ptr_type_id(StorageClass::Private, &arr_ty);
-            let var = self
-                .builder
-                .variable(arr_ptr, None, StorageClass::Private, None);
-            self.scratch_var = Some(var);
-            self.interface.push(var);
+        // Per-invocation disjoint `Private` scratch u32 arrays (with +1 padding
+        // word each so unaligned 32-bit tail loads never read out of bounds).
+        for layout in &self.plan.scratch.partitions {
+            match *layout {
+                PartitionLayout::Single { size_bytes } => {
+                    let word_count = size_bytes.div_ceil(4) + 1;
+                    let arr_ty = SpvType::Array(Box::new(SpvType::u32()), word_count);
+                    let arr_ptr = self.ptr_type_id(StorageClass::Private, &arr_ty);
+                    let var = self
+                        .builder
+                        .variable(arr_ptr, None, StorageClass::Private, None);
+                    self.scratch_vars.push(ScratchPartitionVar::Single(var));
+                    self.interface.push(var);
+                }
+                PartitionLayout::Split {
+                    split_byte,
+                    tail_bytes,
+                    ..
+                } => {
+                    let head_words = split_byte.div_ceil(4) + 1;
+                    let head_ty = SpvType::Array(Box::new(SpvType::u32()), head_words);
+                    let head_ptr = self.ptr_type_id(StorageClass::Private, &head_ty);
+                    let head_var =
+                        self.builder
+                            .variable(head_ptr, None, StorageClass::Private, None);
+                    self.interface.push(head_var);
+
+                    let tail_words = tail_bytes.div_ceil(4) + 1;
+                    let tail_ty = SpvType::Array(Box::new(SpvType::u32()), tail_words);
+                    let tail_ptr = self.ptr_type_id(StorageClass::Private, &tail_ty);
+                    let tail_var =
+                        self.builder
+                            .variable(tail_ptr, None, StorageClass::Private, None);
+                    self.interface.push(tail_var);
+
+                    self.scratch_vars.push(ScratchPartitionVar::Split {
+                        head: head_var,
+                        tail: tail_var,
+                    });
+                }
+            }
         }
 
         // Packed read-only `Private` constant table for initialized `ConstGlobal`s.
@@ -1979,7 +1956,7 @@ impl<'a> PsbEmitter<'a> {
             .all_provs
             .get(ctx)
             .ok_or_else(|| emit_err(format!("missing provenance for context {:?}", ctx)))?;
-        let frame = &self.plan.frames[ctx];
+        let scratch = &self.plan.scratch.per_context[ctx];
 
         let ret_spv_ty = self.lower_llvm_type(func.ret_ty, fp.return_prov)?;
         let mut param_spv_tys = Vec::with_capacity(func.params.len());
@@ -2000,7 +1977,7 @@ impl<'a> PsbEmitter<'a> {
             _ctx: ctx,
             func,
             prov: fp,
-            frame,
+            scratch,
             values: HashMap::with_capacity(func.values.len()),
             typed_locals: HashMap::new(),
             block_entry_labels: HashMap::with_capacity(func.blocks.len()),

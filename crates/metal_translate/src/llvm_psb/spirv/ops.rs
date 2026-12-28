@@ -11,6 +11,7 @@ use super::super::ir::{
     InstKind, LlvmType, Operand, TypeId, UnOp,
 };
 use super::super::provenance::Provenance;
+use super::memory::MemTarget;
 use super::{
     FnEmitCtx, PsbEmitter, SpvType, callee_context, emit_err, is_noop_intrinsic, ptr_prov,
     spv_storage_int_bits,
@@ -35,10 +36,10 @@ impl<'a> PsbEmitter<'a> {
                         Some(self.const_u32(0))
                     } else if fn_ctx.typed_locals.contains_key(&res) {
                         None
-                    } else if let Some(&local_off) = fn_ctx.frame.alloca_offsets.get(&res) {
-                        Some(self.const_u32(fn_ctx.frame.base_byte + local_off))
+                    } else if let Some(placement) = fn_ctx.scratch.allocas.get(&res) {
+                        Some(self.const_u32(placement.base_byte))
                     } else {
-                        Some(self.const_u32(fn_ctx.frame.base_byte))
+                        Some(self.const_u32(super::scratch::NULL_GUARD_BYTES))
                     }
                 } else {
                     None
@@ -2100,46 +2101,43 @@ impl<'a> PsbEmitter<'a> {
                 let sin_val = self.glsl_op(ret_st_id, GlslStd450Op::Sin, &[x])?;
                 let cos_val = self.glsl_op(ret_st_id, GlslStd450Op::Cos, &[x])?;
                 // Store `cos_val` into out-pointer `args[1]`.
-                let out_p = ptr_prov(self.module, &args[1], fn_ctx.prov);
-                let out_addr = self.emit_operand(fn_ctx, &args[1], out_p)?;
-                let (_, align) = self.module.type_size_align(ret_ty);
-                match out_p {
-                    Provenance::Psb => {
-                        self.emit_psb_store(ret_ty, out_addr, cos_val, align as u32, Provenance::Unknown)?;
-                    }
-                    Provenance::PrivateScratch | Provenance::TypedLocal => {
-                        if let Operand::Value(pv) = &args[1]
-                            && let Some(&(var_id, _)) = fn_ctx.typed_locals.get(pv)
-                        {
-                            self.builder
-                                .store(var_id, cos_val, None, [])
-                                .map_err(|e| emit_err(format!("sincos local store: {e}")))?;
-                        } else if let Some(var) = self.scratch_var {
-                            self.emit_word_array_store(
-                                var,
-                                StorageClass::Private,
+                if let Operand::Value(pv) = &args[1]
+                    && let Some(&(var_id, _)) = fn_ctx.typed_locals.get(pv)
+                {
+                    self.builder
+                        .store(var_id, cos_val, None, [])
+                        .map_err(|e| emit_err(format!("sincos local store: {e}")))?;
+                } else {
+                    let resolved = self.resolve_mem_target(fn_ctx, &args[1], true)?;
+                    let (_, align) = self.module.type_size_align(ret_ty);
+                    match resolved.target {
+                        MemTarget::Psb => {
+                            self.emit_psb_store(
                                 ret_ty,
-                                out_addr,
+                                resolved.addr.dyn_id,
                                 cos_val,
                                 align as u32,
                                 Provenance::Unknown,
                             )?;
                         }
-                    }
-                    Provenance::Workgroup => {
-                        if let Some(var) = self.workgroup_var {
+                        MemTarget::WordArray { var, sc } => {
+                            let eff_a = if resolved.align4 {
+                                (align as u32).max(4)
+                            } else {
+                                align as u32
+                            };
                             self.emit_word_array_store(
                                 var,
-                                StorageClass::Workgroup,
+                                sc,
                                 ret_ty,
-                                out_addr,
+                                resolved.addr,
                                 cos_val,
-                                align as u32,
+                                eff_a,
                                 Provenance::Unknown,
                             )?;
                         }
+                        MemTarget::Ignore => {}
                     }
-                    _ => {}
                 }
                 sin_val
             }
@@ -2297,40 +2295,16 @@ impl<'a> PsbEmitter<'a> {
             .map_err(|e| emit_err(format!("ballot or: {e}")))?;
 
         if args.len() >= 2 {
-            let out_p = ptr_prov(self.module, &args[0], fn_ctx.prov);
-            let out_addr = self.emit_operand(fn_ctx, &args[0], out_p)?;
+            let resolved = self.resolve_mem_target(fn_ctx, &args[0], true)?;
             // Store 64-bit vote into `sret` destination (typically PrivateScratch).
-            match out_p {
-                Provenance::Psb => self.emit_psb_raw_store(&SpvType::u64(), out_addr, vote_u64, 8)?,
-                Provenance::PrivateScratch | Provenance::TypedLocal => {
-                    if let Some(var) = self.scratch_var {
-                        let lo = self
-                            .builder
-                            .u_convert(u32_ty, None, vote_u64)
-                            .map_err(|e| emit_err(format!("ballot store lo: {e}")))?;
-                        let hi_s = self
-                            .builder
-                            .shift_right_logical(u64_ty, None, vote_u64, c32)
-                            .map_err(|e| emit_err(format!("ballot store shr: {e}")))?;
-                        let hi = self
-                            .builder
-                            .u_convert(u32_ty, None, hi_s)
-                            .map_err(|e| emit_err(format!("ballot store hi: {e}")))?;
-                        let c2 = self.const_u32(2);
-                        let w0 = self
-                            .builder
-                            .shift_right_logical(u32_ty, None, out_addr, c2)
-                            .map_err(|e| emit_err(format!("ballot w0: {e}")))?;
-                        let c1 = self.const_u32(1);
-                        let w1 = self
-                            .builder
-                            .i_add(u32_ty, None, w0, c1)
-                            .map_err(|e| emit_err(format!("ballot w1: {e}")))?;
-                        self.store_u32_word(var, StorageClass::Private, w0, lo)?;
-                        self.store_u32_word(var, StorageClass::Private, w1, hi)?;
-                    }
+            match resolved.target {
+                MemTarget::Psb => {
+                    self.emit_psb_raw_store(&SpvType::u64(), resolved.addr.dyn_id, vote_u64, 8)?;
                 }
-                _ => {}
+                MemTarget::WordArray { var, sc } => {
+                    self.store_u64_at_byte(var, sc, resolved.addr, vote_u64, 4)?;
+                }
+                MemTarget::Ignore => {}
             }
             Ok(None)
         } else {
@@ -2361,15 +2335,13 @@ impl<'a> PsbEmitter<'a> {
         let v4f_ty = self.spv_type_id(&SpvType::v4f32());
 
         // arg0: pointer to `texture2d { uint64_t handle; }` -> load low 32-bit slot `tid`.
-        let tex_p = ptr_prov(self.module, &args[0], fn_ctx.prov);
-        let tex_addr = self.emit_operand(fn_ctx, &args[0], tex_p)?;
-        let tid = self.read_raw_u32(tex_p, tex_addr, 4)?;
+        let tex_res = self.resolve_mem_target(fn_ctx, &args[0], false)?;
+        let tid = self.read_raw_u32(tex_res.target, tex_res.addr, 4)?;
 
         // arg1: pointer to `metal::sampler { uint32_t state; }` -> load `state`
         // and map `(state & 3) | ((state >> 6) & 4)` -> `sid` in `0..7`.
-        let samp_p = ptr_prov(self.module, &args[1], fn_ctx.prov);
-        let samp_addr = self.emit_operand(fn_ctx, &args[1], samp_p)?;
-        let state = self.read_raw_u32(samp_p, samp_addr, 4)?;
+        let samp_res = self.resolve_mem_target(fn_ctx, &args[1], false)?;
+        let state = self.read_raw_u32(samp_res.target, samp_res.addr, 4)?;
         let c3 = self.const_u32(3);
         let c4 = self.const_u32(4);
         let c6 = self.const_u32(6);
@@ -2593,8 +2565,13 @@ impl<'a> PsbEmitter<'a> {
         if name.contains("atomic_compare_exchange_weak_explicit") {
             // `(atomic_T *obj, T *expected, T desired, mem_order succ, mem_order fail) -> bool`
             let is_float = name.contains("atomic_float");
-            let exp_p = ptr_prov(self.module, &args[1], fn_ctx.prov);
-            let exp_addr = self.emit_operand(fn_ctx, &args[1], exp_p)?;
+            let exp_res = if let Operand::Value(ev) = &args[1]
+                && fn_ctx.typed_locals.contains_key(ev)
+            {
+                None
+            } else {
+                Some(self.resolve_mem_target(fn_ctx, &args[1], false)?)
+            };
             let exp_u32 = if let Operand::Value(ev) = &args[1]
                 && let Some(&(var_id, ref elem_spv)) = fn_ctx.typed_locals.get(ev)
             {
@@ -2611,7 +2588,8 @@ impl<'a> PsbEmitter<'a> {
                     loaded
                 }
             } else {
-                self.read_raw_u32(exp_p, exp_addr, 4)?
+                let r = exp_res.unwrap();
+                self.read_raw_u32(r.target, r.addr, 4)?
             };
 
             let desired_raw = self.emit_operand(fn_ctx, &args[2], Provenance::Unknown)?;
@@ -2646,7 +2624,8 @@ impl<'a> PsbEmitter<'a> {
                     .store(var_id, store_v, None, [])
                     .map_err(|e| emit_err(format!("cmpxchg store expected local: {e}")))?;
             } else {
-                self.write_raw_u32(exp_p, exp_addr, orig_u32, 4)?;
+                let r = exp_res.unwrap();
+                self.write_raw_u32(r.target, r.addr, orig_u32, 4)?;
             }
 
             let ok = self

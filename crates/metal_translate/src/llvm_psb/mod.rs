@@ -1591,4 +1591,494 @@ kernel void test_nested_private_ptr(device float *out [[buffer(0)]],
             }
         }
     }
+
+    /// Extract the sorted byte sizes (`words * 4`) of all `StorageClass::Private`
+    /// word-array variables (`OpVariable %ptr Private` pointing to `OpTypeArray %uint N`)
+    /// from `spirv-dis` output.
+    fn private_word_array_byte_sizes(dis: &str) -> Vec<u32> {
+        let mut const_u32: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        let mut arr_len: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        let mut ptr_to_arr: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        let mut sizes: Vec<u32> = Vec::new();
+        for line in dis.lines() {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.len() >= 5 && toks[1] == "=" && toks[2] == "OpConstant" {
+                if let Ok(v) = toks[4].parse::<u32>() {
+                    const_u32.insert(toks[0], v);
+                }
+            } else if toks.len() >= 5 && toks[1] == "=" && toks[2] == "OpTypeArray" {
+                if let Some(&n) = const_u32.get(toks[4]) {
+                    arr_len.insert(toks[0], n);
+                }
+            } else if toks.len() >= 5
+                && toks[1] == "="
+                && toks[2] == "OpTypePointer"
+                && toks[3] == "Private"
+            {
+                if let Some(&n) = arr_len.get(toks[4]) {
+                    ptr_to_arr.insert(toks[0], n);
+                }
+            } else if toks.len() >= 5
+                && toks[1] == "="
+                && toks[2] == "OpVariable"
+                && toks[4] == "Private"
+            {
+                if let Some(&n) = ptr_to_arr.get(toks[3]) {
+                    sizes.push(n * 4);
+                }
+            }
+        }
+        sizes.sort_unstable();
+        sizes
+    }
+
+    #[test]
+    fn scratch_disjoint_allocas_emit_separate_private_variables() {
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Header {
+    float a;
+    float b;
+    float c;
+    float d;
+    float e;
+    float f;
+    float g;
+    float h;
+};
+
+__attribute__((noinline))
+static void fill_header(thread Header *h, float v) {
+    h->a = v;
+    h->b = v * 2.0f;
+    h->c = v * 3.0f;
+    h->d = v * 4.0f;
+    h->e = v * 5.0f;
+    h->f = v * 6.0f;
+    h->g = v * 7.0f;
+    h->h = v * 8.0f;
+}
+
+__attribute__((noinline))
+static float read_dyn_table(thread float *tbl, uint idx) {
+    tbl[idx & 63u] = float(idx) * 0.5f;
+    return tbl[(idx ^ 1u) & 63u];
+}
+
+kernel void test_disjoint_scratch(device float *out [[buffer(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    Header h;
+    float table[64];
+    fill_header(&h, float(gid));
+    table[0] = 1.0f;
+    float t = read_dyn_table(table, gid);
+    out[gid] = h.a + h.b + h.c + h.d + h.e + h.f + h.g + h.h + t;
+}
+"#;
+        let bc = crate::clang_msl::compile_msl_to_bc(src, &[]).expect("clang compile");
+        let mut module = decode_bitcode(&bc).expect("decode bc");
+        unsink_mixed_pointer_loads(&mut module).expect("unsink");
+        let art = translate_llvm_psb_kernel(&module, "test_disjoint_scratch")
+            .expect("translate test_disjoint_scratch");
+        validate_spirv_vulkan13(&art.name, &art.words).expect("spirv-val");
+        let dis = disassemble_spirv(&art.words).expect("disassemble");
+        let sizes = private_word_array_byte_sizes(&dis);
+        // Expect `Header` (48 B + 4 B guard = 52 B) and `table[64]` (272 B + 4 B guard = 276 B)
+        // in SEPARATE Private variables (not merged into a single >= 304 B array).
+        assert!(
+            sizes.contains(&52) && sizes.contains(&276),
+            "expected disjoint Header (52 B) and table[64] (276 B) Private arrays, got {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn scratch_icmp_merges_two_allocas_but_null_compare_stays_disjoint() {
+        // Two allocas compared against each other must merge into one partition.
+        let src_merge = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+__attribute__((noinline))
+static float cmp_ptrs(thread float *a, thread float *b, uint idx) {
+    a[idx & 15u] = 1.0f;
+    b[idx & 15u] = 2.0f;
+    return (a == b) ? a[0] : b[0];
+}
+
+kernel void test_ptr_icmp_merge(device float *out [[buffer(0)]],
+                                uint gid [[thread_position_in_grid]]) {
+    float arr_a[16];
+    float arr_b[16];
+    arr_a[0] = float(gid);
+    arr_b[0] = float(gid) + 1.0f;
+    out[gid] = cmp_ptrs(arr_a, arr_b, gid);
+}
+"#;
+        let bc_m = crate::clang_msl::compile_msl_to_bc(src_merge, &[]).expect("clang compile merge");
+        let mut mod_m = decode_bitcode(&bc_m).expect("decode bc merge");
+        unsink_mixed_pointer_loads(&mut mod_m).expect("unsink merge");
+        let art_m = translate_llvm_psb_kernel(&mod_m, "test_ptr_icmp_merge")
+            .expect("translate test_ptr_icmp_merge");
+        validate_spirv_vulkan13(&art_m.name, &art_m.words).expect("spirv-val merge");
+        let dis_m = disassemble_spirv(&art_m.words).expect("disassemble merge");
+        let sizes_m = private_word_array_byte_sizes(&dis_m);
+        assert!(
+            sizes_m.contains(&148),
+            "expected pointer comparison `a == b` to merge arr_a (64B) + arr_b (64B) into one 148B Private array (144B + 4B guard), got {sizes_m:?}"
+        );
+
+        // Comparing each pointer against nullptr must NOT merge disjoint allocas.
+        let src_null = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+__attribute__((noinline))
+static float cmp_null(thread float *a, thread float *b, uint idx) {
+    float acc = 0.0f;
+    if (a != nullptr) {
+        a[idx & 15u] = 1.0f;
+        acc += a[0];
+    }
+    if (b != nullptr) {
+        b[idx & 15u] = 2.0f;
+        acc += b[0];
+    }
+    return acc;
+}
+
+kernel void test_ptr_null_disjoint(device float *out [[buffer(0)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    float arr_a[16];
+    float arr_b[16];
+    arr_a[0] = float(gid);
+    arr_b[0] = float(gid) + 1.0f;
+    out[gid] = cmp_null(arr_a, arr_b, gid);
+}
+"#;
+        let bc_n = crate::clang_msl::compile_msl_to_bc(src_null, &[]).expect("clang compile null");
+        let mut mod_n = decode_bitcode(&bc_n).expect("decode bc null");
+        unsink_mixed_pointer_loads(&mut mod_n).expect("unsink null");
+        let art_n = translate_llvm_psb_kernel(&mod_n, "test_ptr_null_disjoint")
+            .expect("translate test_ptr_null_disjoint");
+        validate_spirv_vulkan13(&art_n.name, &art_n.words).expect("spirv-val null");
+        let dis_n = disassemble_spirv(&art_n.words).expect("disassemble null");
+        let sizes_n = private_word_array_byte_sizes(&dis_n);
+        assert_eq!(
+            sizes_n.iter().filter(|&&s| s == 84).count(),
+            2,
+            "expected nullptr comparisons to keep arr_a and arr_b as two separate 84B Private arrays (80B + 4B guard), got {sizes_n:?}"
+        );
+    }
+
+    #[test]
+    fn scratch_split_dom_icmp_guarded_splits_but_unguarded_signed_idx_aborts() {
+        // Guarded `idx >= 0 && idx < 128` proves tail index is non-negative -> Split (head=32B, tail=512B).
+        let src_guarded = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct SplitTarget {
+    float4 head_v;
+    int tag;
+    int pad[3];
+    float tail[128];
+};
+
+__attribute__((noinline))
+static void write_tail_guarded(thread SplitTarget *s, int idx, float val) {
+    s->head_v.x = val;
+    if (idx >= 0 && idx < 128) {
+        s->tail[idx] = val + 1.0f;
+    }
+}
+
+kernel void test_split_dom_icmp(device float *out [[buffer(0)]],
+                                device const int *indices [[buffer(1)]],
+                                uint gid [[thread_position_in_grid]]) {
+    SplitTarget s;
+    s.head_v = float4(0.0f);
+    s.tag = 0;
+    s.tail[0] = 0.0f;
+    int idx = indices[gid];
+    write_tail_guarded(&s, idx, float(gid));
+    out[gid] = s.head_v.x + s.tail[gid & 127u];
+}
+"#;
+        let bc_g = crate::clang_msl::compile_msl_to_bc(src_guarded, &[]).expect("clang compile guarded");
+        let mut mod_g = decode_bitcode(&bc_g).expect("decode guarded");
+        unsink_mixed_pointer_loads(&mut mod_g).expect("unsink guarded");
+        let art_g = translate_llvm_psb_kernel(&mod_g, "test_split_dom_icmp")
+            .expect("translate test_split_dom_icmp");
+        validate_spirv_vulkan13(&art_g.name, &art_g.words).expect("spirv-val guarded");
+        let dis_g = disassemble_spirv(&art_g.words).expect("disassemble guarded");
+        let sizes_g = private_word_array_byte_sizes(&dis_g);
+        assert!(
+            sizes_g.contains(&516) && !sizes_g.contains(&564),
+            "expected dominating ICmp `idx >= 0` to Split into head=36B + tail=516B (incl. 4B guard), got {sizes_g:?}"
+        );
+
+        // Unguarded signed `idx` could be negative (reaching into `head`) -> must NOT split (Single 560B).
+        let src_unguarded = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct SplitTarget {
+    float4 head_v;
+    int tag;
+    int pad[3];
+    float tail[128];
+};
+
+__attribute__((noinline))
+static void write_tail_unguarded(thread SplitTarget *s, int idx, float val) {
+    s->head_v.x = val;
+    s->tail[idx] = val + 1.0f;
+}
+
+kernel void test_split_unguarded_abort(device float *out [[buffer(0)]],
+                                       device const int *indices [[buffer(1)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    SplitTarget s;
+    s.head_v = float4(0.0f);
+    s.tag = 0;
+    s.tail[0] = 0.0f;
+    int idx = indices[gid];
+    write_tail_unguarded(&s, idx, float(gid));
+    out[gid] = s.head_v.x + s.tail[gid & 127u];
+}
+"#;
+        let bc_u = crate::clang_msl::compile_msl_to_bc(src_unguarded, &[]).expect("clang compile unguarded");
+        let mut mod_u = decode_bitcode(&bc_u).expect("decode unguarded");
+        unsink_mixed_pointer_loads(&mut mod_u).expect("unsink unguarded");
+        let art_u = translate_llvm_psb_kernel(&mod_u, "test_split_unguarded_abort")
+            .expect("translate test_split_unguarded_abort");
+        validate_spirv_vulkan13(&art_u.name, &art_u.words).expect("spirv-val unguarded");
+        let dis_u = disassemble_spirv(&art_u.words).expect("disassemble unguarded");
+        let sizes_u = private_word_array_byte_sizes(&dis_u);
+        assert!(
+            sizes_u.contains(&564) && !sizes_u.contains(&516),
+            "expected unguarded signed GEP index to soundly abort Split (Single 564B), got {sizes_u:?}"
+        );
+    }
+
+    #[test]
+    fn scratch_split_shader_data_intra_tail_ptr_and_counter_splits_soundly() {
+        // Models Cycles `ShaderData`: 64B header (fields + `num_closure` counter)
+        // + trailing `Closure[16]` (768B, 48B each), with:
+        // 1. intra-tail pointer store/load (`bsdf->extra = &sd->closure[i + 1]`),
+        // 2. `select(cond, &sd->N, &sc->N)` head/tail load (`HeadExactOrTail`),
+        // 3. co-inductive non-negative `sd->num_closure` including a callee
+        //    decrement guarded by a prior `num_closure++` at the callsite.
+        let src_ok = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct ExtraData {
+    float f0;
+    float f82;
+    float pad[2];
+};
+
+struct alignas(16) Closure {
+    float4 weight;
+    float4 N;
+    int type;
+    int pad;
+    thread void *extra;
+};
+
+struct alignas(16) MockShaderData {
+    float4 P;
+    float4 N;
+    float4 Ng;
+    int num_closure;
+    int pad[3];
+    Closure closure[16];
+};
+
+__attribute__((noinline))
+static void attach_extra(thread Closure *bsdf, thread ExtraData *extra) {
+    bsdf->extra = (thread void *)extra;
+}
+
+__attribute__((noinline))
+static void add_transparent(thread MockShaderData *sd, float4 w) {
+    int idx = sd->num_closure;
+    sd->closure[idx].weight = w;
+    sd->closure[idx].type = 30;
+    sd->num_closure = idx + 1;
+}
+
+__attribute__((noinline))
+static void undo_and_transparent(thread MockShaderData *sd, float4 w) {
+    sd->num_closure = sd->num_closure - 1;
+    add_transparent(sd, w);
+}
+
+__attribute__((noinline))
+static float eval_surface(thread const MockShaderData *sd,
+                          thread const Closure *sc,
+                          bool use_sd_n) {
+    thread const float4 *n_ptr = use_sd_n ? &sd->N : &sc->N;
+    float4 n = *n_ptr;
+    thread const ExtraData *e = (thread const ExtraData *)sc->extra;
+    return n.x + e->f0 + e->f82;
+}
+
+kernel void test_shader_data_split(device float *out [[buffer(0)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    MockShaderData sd;
+    sd.P = float4(float(gid), 0.0f, 0.0f, 1.0f);
+    sd.N = float4(0.0f, 1.0f, 0.0f, 0.0f);
+    sd.Ng = float4(0.0f, 0.0f, 1.0f, 0.0f);
+    sd.num_closure = 0;
+
+    int i0 = sd.num_closure;
+    sd.num_closure = i0 + 1;
+    thread Closure *c0 = &sd.closure[i0];
+    c0->weight = float4(0.5f);
+    c0->N = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    c0->type = 1;
+
+    int i1 = sd.num_closure;
+    sd.num_closure = i1 + 1;
+    thread ExtraData *ex = (thread ExtraData *)&sd.closure[i1];
+    ex->f0 = 0.9f;
+    ex->f82 = 0.2f;
+    attach_extra(c0, ex);
+
+    if ((gid & 1u) != 0u) {
+        undo_and_transparent(&sd, float4(1.0f));
+    }
+
+    out[gid] = eval_surface(&sd, c0, (gid & 2u) != 0u) + sd.closure[0].weight.x;
+}
+"#;
+        let bc_ok = crate::clang_msl::compile_msl_to_bc(src_ok, &[]).expect("clang compile ok");
+        let mut mod_ok = decode_bitcode(&bc_ok).expect("decode ok");
+        unsink_mixed_pointer_loads(&mut mod_ok).expect("unsink ok");
+        let art_ok = translate_llvm_psb_kernel(&mod_ok, "test_shader_data_split")
+            .expect("translate test_shader_data_split");
+        validate_spirv_vulkan13(&art_ok.name, &art_ok.words).expect("spirv-val ok");
+        let dis_ok = disassemble_spirv(&art_ok.words).expect("disassemble ok");
+        let sizes_ok = private_word_array_byte_sizes(&dis_ok);
+        assert!(
+            sizes_ok.contains(&68) && sizes_ok.contains(&772),
+            "expected MockShaderData with intra-tail ptr, HeadExactOrTail select, and verified num_closure decrement to Split into head=68B + tail=772B (incl. 4B guard), got {sizes_ok:?}"
+        );
+
+        // Negative test 1: storing a pointer to `Head` (`&sd.N`) into `Tail`
+        // (`c0->extra`) violates the intra-tail pointer invariant -> must abort split.
+        let src_bad_ptr = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct alignas(16) Closure {
+    float4 weight;
+    float4 N;
+    int type;
+    int pad;
+    thread void *extra;
+};
+
+struct alignas(16) MockShaderData {
+    float4 P;
+    float4 N;
+    float4 Ng;
+    int num_closure;
+    int pad[3];
+    Closure closure[16];
+};
+
+__attribute__((noinline))
+static void store_head_ptr_in_tail(thread Closure *bsdf, thread float4 *head_field) {
+    bsdf->extra = (thread void *)head_field;
+}
+
+__attribute__((noinline))
+static float load_extra_x(thread const Closure *bsdf) {
+    thread const float4 *p = (thread const float4 *)bsdf->extra;
+    return p->x;
+}
+
+kernel void test_shader_data_head_ptr_aborts_split(device float *out [[buffer(0)]],
+                                                   uint gid [[thread_position_in_grid]]) {
+    MockShaderData sd;
+    sd.P = float4(float(gid), 0.0f, 0.0f, 1.0f);
+    sd.N = float4(0.25f, 1.0f, 0.0f, 0.0f);
+    sd.Ng = float4(0.0f, 0.0f, 1.0f, 0.0f);
+    sd.num_closure = 0;
+    thread Closure *c0 = &sd.closure[gid & 15u];
+    store_head_ptr_in_tail(c0, &sd.N);
+    out[gid] = load_extra_x(c0);
+}
+"#;
+        let bc_bad = crate::clang_msl::compile_msl_to_bc(src_bad_ptr, &[]).expect("clang compile bad ptr");
+        let mut mod_bad = decode_bitcode(&bc_bad).expect("decode bad ptr");
+        unsink_mixed_pointer_loads(&mut mod_bad).expect("unsink bad ptr");
+        let art_bad = translate_llvm_psb_kernel(&mod_bad, "test_shader_data_head_ptr_aborts_split")
+            .expect("translate test_shader_data_head_ptr_aborts_split");
+        validate_spirv_vulkan13(&art_bad.name, &art_bad.words).expect("spirv-val bad ptr");
+        let dis_bad = disassemble_spirv(&art_bad.words).expect("disassemble bad ptr");
+        let sizes_bad = private_word_array_byte_sizes(&dis_bad);
+        assert!(
+            sizes_bad.contains(&852) && !sizes_bad.contains(&772),
+            "expected storing a Head pointer into Tail to soundly abort Split (Single 852B), got {sizes_bad:?}"
+        );
+
+        // Negative test 2: unguarded decrement of `num_closure` from 0 (no prior
+        // `>= 1` establishment) could go negative and index into `Head` -> must abort split.
+        let src_bad_dec = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct alignas(16) Closure {
+    float4 weight;
+    float4 N;
+    int type;
+    int pad[3];
+};
+
+struct alignas(16) MockShaderData {
+    float4 P;
+    float4 N;
+    float4 Ng;
+    int num_closure;
+    int pad[3];
+    Closure closure[16];
+};
+
+__attribute__((noinline))
+static void unguarded_dec_write(thread MockShaderData *sd, float4 w) {
+    sd->num_closure = sd->num_closure - 1;
+    int idx = sd->num_closure;
+    sd->closure[idx].weight = w;
+}
+
+kernel void test_shader_data_unguarded_dec_aborts_split(device float *out [[buffer(0)]],
+                                                        uint gid [[thread_position_in_grid]]) {
+    MockShaderData sd;
+    sd.P = float4(float(gid), 0.0f, 0.0f, 1.0f);
+    sd.N = float4(0.0f, 1.0f, 0.0f, 0.0f);
+    sd.Ng = float4(0.0f, 0.0f, 1.0f, 0.0f);
+    sd.num_closure = 0;
+    unguarded_dec_write(&sd, float4(1.0f));
+    out[gid] = sd.N.y + sd.closure[0].weight.x;
+}
+"#;
+        let bc_dec = crate::clang_msl::compile_msl_to_bc(src_bad_dec, &[]).expect("clang compile bad dec");
+        let mut mod_dec = decode_bitcode(&bc_dec).expect("decode bad dec");
+        unsink_mixed_pointer_loads(&mut mod_dec).expect("unsink bad dec");
+        let art_dec = translate_llvm_psb_kernel(&mod_dec, "test_shader_data_unguarded_dec_aborts_split")
+            .expect("translate test_shader_data_unguarded_dec_aborts_split");
+        validate_spirv_vulkan13(&art_dec.name, &art_dec.words).expect("spirv-val bad dec");
+        let dis_dec = disassemble_spirv(&art_dec.words).expect("disassemble bad dec");
+        let sizes_dec = private_word_array_byte_sizes(&dis_dec);
+        assert!(
+            sizes_dec.contains(&852) && !sizes_dec.contains(&772),
+            "expected unguarded decrement from 0 to soundly abort Split (Single 852B), got {sizes_dec:?}"
+        );
+    }
 }
