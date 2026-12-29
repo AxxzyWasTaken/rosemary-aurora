@@ -702,6 +702,10 @@ pub fn host_uuid() -> Option<[u8; 16]> {
     (unsafe { libc::gethostuuid(out.as_mut_ptr(), &wait) } == 0).then_some(out)
 }
 
+pub fn boot_uuid() -> Option<[u8; 16]> {
+    crate::system::parse_uuid(&sysctl::string_by_name(c"kern.bootsessionuuid")?)
+}
+
 pub fn peer(fd: RawFd) -> Option<Peer> {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: two writable ids.

@@ -652,6 +652,12 @@ pub fn host_uuid() -> Option<[u8; 16]> {
         .find_map(|path| crate::system::parse_uuid(&std::fs::read_to_string(path).ok()?))
 }
 
+/// The kernel's per-boot random UUID.
+pub fn boot_uuid() -> Option<[u8; 16]> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    crate::system::parse_uuid(&text)
+}
+
 pub fn peer(fd: RawFd) -> Option<Peer> {
     // SAFETY: `fd` is expected to be an open file descriptor
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };

@@ -144,6 +144,10 @@ pub fn host_uuid() -> Option<[u8; 16]> {
     None
 }
 
+pub fn boot_uuid() -> Option<[u8; 16]> {
+    None
+}
+
 pub fn packages() -> Option<u32> {
     None
 }

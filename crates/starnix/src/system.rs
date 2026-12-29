@@ -151,8 +151,31 @@ pub fn host_uuid() -> Option<[u8; 16]> {
     sys::host_uuid()
 }
 
+/// A UUID that names this boot session and changes on reboot.
+pub fn boot_uuid() -> Option<[u8; 16]> {
+    sys::boot_uuid()
+}
+
+/// Format sixteen UUID bytes as uppercase RFC 4122 `8-4-4-4-12` text, matching
+/// Darwin's `IOPlatformUUID` and `kern.bootsessionuuid`.
+pub fn format_uuid_upper(bytes: [u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(36);
+    for (i, byte) in bytes.into_iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
 /// Sixteen bytes from 32 hex digits, with or without a UUID's dashes.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let mut digits = text.trim().bytes().filter(|&b| b != b'-');
     let mut out = [0u8; 16];
@@ -184,6 +207,20 @@ mod tests {
         assert_eq!(parse_uuid("0123"), None);
         assert_eq!(parse_uuid("0123456789abcdef0123456789abcdef00"), None);
         assert_eq!(parse_uuid("g123456789abcdef0123456789abcdef"), None);
+    }
+
+    #[test]
+    fn a_uuid_formats_uppercase_with_dashes() {
+        let bytes = parse_uuid("01234567-89ab-cdef-0123-456789abcdef").unwrap();
+        assert_eq!(
+            format_uuid_upper(bytes),
+            "01234567-89AB-CDEF-0123-456789ABCDEF"
+        );
+    }
+
+    #[test]
+    fn boot_uuid_is_stable_across_calls() {
+        assert_eq!(boot_uuid(), boot_uuid());
     }
 
     #[test]

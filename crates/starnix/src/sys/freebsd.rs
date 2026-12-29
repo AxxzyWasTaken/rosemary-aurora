@@ -463,6 +463,10 @@ pub fn host_uuid() -> Option<[u8; 16]> {
     crate::system::parse_uuid(&sysctl::string_by_name(c"kern.hostuuid")?)
 }
 
+pub fn boot_uuid() -> Option<[u8; 16]> {
+    None
+}
+
 pub fn peer(fd: RawFd) -> Option<Peer> {
     // SAFETY: `xucred` is plain data, valid when zeroed.
     let mut cred: libc::xucred = unsafe { std::mem::zeroed() };

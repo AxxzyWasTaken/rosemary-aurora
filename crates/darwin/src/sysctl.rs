@@ -22,8 +22,9 @@ const KERN_BOOTTIME: i32 = 21;
 pub const KERN_OSVERSION: i32 = 65;
 const KERN_OSPRODUCTVERSION: i32 = 138;
 const KERN_OSPRODUCTVERSIONCOMPAT: i32 = 137;
-/// Darwin numbers this at boot (`OID_AUTO`); this is this module's number.
+/// Darwin numbers these at boot (`OID_AUTO`); these are this module's numbers.
 const KERN_MEMORYSTATUS_LEVEL: i32 = 139;
+const KERN_BOOTSESSIONUUID: i32 = 140;
 
 /// `CTL_VM` second-level identifiers.
 const VM_SWAPUSAGE: i32 = 5;
@@ -367,6 +368,14 @@ const KEYS: &[Key] = &[
         name: "kern.memorystatus_level",
         mib: &[CTL_KERN, KERN_MEMORYSTATUS_LEVEL],
         source: Source::Host(|| Some(Value::U32(memorystatus_level()))),
+    },
+    Key {
+        name: "kern.bootsessionuuid",
+        mib: &[CTL_KERN, KERN_BOOTSESSIONUUID],
+        source: Source::Host(|| {
+            starnix::system::boot_uuid()
+                .map(|uuid| Value::Str(starnix::system::format_uuid_upper(uuid)))
+        }),
     },
     Key {
         name: "vm.swapusage",
@@ -2067,5 +2076,20 @@ mod tests {
         assert_eq!(bytes.len(), 16);
         let seconds = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
         assert!(seconds > 0);
+    }
+
+    #[test]
+    fn boot_session_uuid_matches_starnix_and_is_uppercase() {
+        let expected = starnix::system::boot_uuid().map(starnix::system::format_uuid_upper);
+        let actual = ask_name("kern.bootsessionuuid");
+        match expected {
+            Some(uuid) => {
+                let bytes = actual.expect("kern.bootsessionuuid must answer when boot_uuid exists");
+                assert_eq!(bytes.len(), 37);
+                assert_eq!(bytes.last(), Some(&0));
+                assert_eq!(&bytes[..36], uuid.as_bytes());
+            }
+            None => assert!(actual.is_none()),
+        }
     }
 }
