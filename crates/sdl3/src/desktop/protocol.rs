@@ -15,7 +15,7 @@ use crate::Rect;
 use crate::video::{Event, HitTestResult, PinchPhase, ScrollPhase};
 
 /// Both ends are this crate; a host of another build is refused.
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 
 /// `Wire` for an enum of struct-like and unit variants, each under its tag.
 macro_rules! wire_enum {
@@ -78,6 +78,64 @@ server::wire_struct!(State {
     relative,
     text_input
 });
+
+/// One MIME representation carried across the virtual desktop clipboard IPC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClipboardEntry {
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+server::wire_struct!(ClipboardEntry { mime, data });
+
+/// A list of clipboard MIME entries, with a bounded allocation check on decode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClipboardEntries(pub Vec<ClipboardEntry>);
+
+impl Wire for ClipboardEntries {
+    fn put(&self, out: &mut Encoder) {
+        (self.0.len() as u32).put(out);
+        for entry in &self.0 {
+            entry.put(out);
+        }
+    }
+    fn take(input: &mut Decoder<'_>) -> Result<Self, Malformed> {
+        let len = u32::take(input)? as usize;
+        // Each entry takes at least two length prefixes (8 bytes).
+        if len > server::codec::MAX_FRAME / 8 {
+            return Err(Malformed);
+        }
+        let mut items = Vec::with_capacity(len.min(64));
+        for _ in 0..len {
+            items.push(input.take()?);
+        }
+        Ok(Self(items))
+    }
+}
+
+/// A list of MIME type strings, with a bounded allocation check on decode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MimeList(pub Vec<String>);
+
+impl Wire for MimeList {
+    fn put(&self, out: &mut Encoder) {
+        (self.0.len() as u32).put(out);
+        for mime in &self.0 {
+            mime.put(out);
+        }
+    }
+    fn take(input: &mut Decoder<'_>) -> Result<Self, Malformed> {
+        let len = u32::take(input)? as usize;
+        // Each string takes at least one length prefix (4 bytes).
+        if len > server::codec::MAX_FRAME / 4 {
+            return Err(Malformed);
+        }
+        let mut items = Vec::with_capacity(len.min(64));
+        for _ in 0..len {
+            items.push(input.take()?);
+        }
+        Ok(Self(items))
+    }
+}
 
 /// The cursor a guest wants shown over its windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -233,6 +291,17 @@ pub(crate) enum Request {
     Clipboard,
     /// Whether the clipboard holds text, without fetching it.
     HasClipboardText,
+    SetClipboardData {
+        entries: ClipboardEntries,
+    },
+    ClearClipboard,
+    ClipboardData {
+        mime: String,
+    },
+    HasClipboardData {
+        mime: String,
+    },
+    ClipboardMimeTypes,
     /// What the window's hit test made of the point in [`Message::Probe`].
     Probed {
         serial: u32,
@@ -286,12 +355,17 @@ wire_enum!(Request {
     29 => Clipboard,
     30 => Probed { serial, hit },
     31 => HasClipboardText,
+    32 => SetClipboardData { entries },
+    33 => ClearClipboard,
+    34 => ClipboardData { mime },
+    35 => HasClipboardData { mime },
+    36 => ClipboardMimeTypes,
     #[cfg(test)]
-    32 => Inject { event },
+    37 => Inject { event },
     #[cfg(test)]
-    33 => Shown { x, y },
+    38 => Shown { x, y },
     #[cfg(test)]
-    34 => Sync,
+    39 => Sync,
 });
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,6 +383,12 @@ pub(crate) enum Reply {
     Clipboard {
         text: Option<Vec<u8>>,
     },
+    ClipboardData {
+        data: Option<Vec<u8>>,
+    },
+    ClipboardMimeTypes {
+        mimes: Option<MimeList>,
+    },
     #[cfg(test)]
     Pixel {
         blue: u8,
@@ -323,8 +403,10 @@ wire_enum!(Reply {
     2 => Done { ok },
     3 => Created { window },
     4 => Clipboard { text },
+    5 => ClipboardData { data },
+    6 => ClipboardMimeTypes { mimes },
     #[cfg(test)]
-    5 => Pixel { blue, green, red, alpha },
+    7 => Pixel { blue, green, red, alpha },
 });
 
 impl Request {
@@ -363,6 +445,11 @@ impl Request {
             | Request::SetClipboard { .. }
             | Request::Clipboard
             | Request::HasClipboardText
+            | Request::SetClipboardData { .. }
+            | Request::ClearClipboard
+            | Request::ClipboardData { .. }
+            | Request::HasClipboardData { .. }
+            | Request::ClipboardMimeTypes
             | Request::Probed { .. } => None,
             #[cfg(test)]
             Request::Inject { .. } | Request::Shown { .. } | Request::Sync => None,
@@ -926,6 +1013,59 @@ mod tests {
     fn a_tag_nobody_sends_is_refused() {
         assert_eq!(decode::<Reply>(&[200]), Err(Malformed));
         assert_eq!(decode::<HitTestResult>(&[10]), Err(Malformed));
+    }
+
+    #[test]
+    fn rich_clipboard_requests_and_replies_round_trip() {
+        let requests = [
+            Request::SetClipboardData {
+                entries: ClipboardEntries(vec![
+                    ClipboardEntry {
+                        mime: "text/html".into(),
+                        data: b"<b>hi</b>".to_vec(),
+                    },
+                    ClipboardEntry {
+                        mime: "image/png".into(),
+                        data: vec![0x89, b'P', b'N', b'G'],
+                    },
+                ]),
+            },
+            Request::ClearClipboard,
+            Request::ClipboardData {
+                mime: "image/png".into(),
+            },
+            Request::HasClipboardData {
+                mime: "text/rtf".into(),
+            },
+            Request::ClipboardMimeTypes,
+        ];
+        for request in requests {
+            assert_eq!(decode::<Request>(&encode(&request)), Ok(request));
+        }
+
+        let replies = [
+            Reply::ClipboardData {
+                data: Some(vec![1, 2, 3]),
+            },
+            Reply::ClipboardData { data: None },
+            Reply::ClipboardMimeTypes {
+                mimes: Some(MimeList(vec![
+                    "text/plain;charset=utf-8".into(),
+                    "image/png".into(),
+                ])),
+            },
+            Reply::ClipboardMimeTypes { mimes: None },
+        ];
+        for reply in replies {
+            assert_eq!(decode::<Reply>(&encode(&reply)), Ok(reply));
+        }
+
+        // Oversized claimed list counts are rejected before allocation.
+        assert_eq!(
+            decode::<ClipboardEntries>(&encode(&u32::MAX)),
+            Err(Malformed)
+        );
+        assert_eq!(decode::<MimeList>(&encode(&u32::MAX)), Err(Malformed));
     }
 
     #[test]

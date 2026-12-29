@@ -23,7 +23,9 @@ use server::codec;
 use server::location;
 
 use super::compose::{self, Buffer, Layer, Target};
-use super::protocol::{self, CursorChoice, Message, Reply, Request, State, window_of};
+use super::protocol::{
+    self, ClipboardEntries, CursorChoice, Message, MimeList, Reply, Request, State, window_of,
+};
 use super::scene::{Scene, WindowId, union};
 use super::shared::{Shared, copy_top_left};
 use super::waker::Waker;
@@ -984,6 +986,25 @@ impl Host {
                 text: crate::clipboard::text(),
             },
             Request::HasClipboardText => done(crate::clipboard::has_text() == Some(true)),
+            Request::SetClipboardData {
+                entries: ClipboardEntries(entries),
+            } => {
+                let pairs: Vec<(String, Vec<u8>)> = entries
+                    .into_iter()
+                    .map(|entry| (entry.mime, entry.data))
+                    .collect();
+                done(crate::clipboard::set_data(&pairs))
+            }
+            Request::ClearClipboard => done(crate::clipboard::clear()),
+            Request::ClipboardData { mime } => Reply::ClipboardData {
+                data: crate::clipboard::data(&mime),
+            },
+            Request::HasClipboardData { mime } => {
+                done(crate::clipboard::has_data(&mime) == Some(true))
+            }
+            Request::ClipboardMimeTypes => Reply::ClipboardMimeTypes {
+                mimes: crate::clipboard::mime_types().map(MimeList),
+            },
             Request::Probed { serial, hit } => {
                 let ours = self
                     .probe
@@ -1516,5 +1537,81 @@ mod tests {
             peer.post(&message);
         }
         assert_eq!(Vec::from(peer.queue), [motion(1.0), press, motion(5.0)]);
+    }
+
+    const CLIPBOARD_HOST_ENV: &str = "ROSEMARY_DESKTOP_CLIPBOARD_TEST_HOST";
+
+    #[test]
+    fn clipboard_host_helper() {
+        let Some(directory) = std::env::var_os(CLIPBOARD_HOST_ENV) else {
+            return;
+        };
+        let directory = PathBuf::from(directory);
+        run(&Options {
+            directory: directory.clone(),
+            extent: Extent::Sized(320, 200),
+            linger: Duration::from_millis(200),
+        })
+        .expect("desktop host");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn launch_clipboard_host(directory: &Path, extent: Extent) -> io::Result<()> {
+        std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "desktop::host::tests::clipboard_host_helper",
+                "--test-threads=1",
+            ])
+            .env(CLIPBOARD_HOST_ENV, directory)
+            .env(crate::desktop::ENV, extent.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(drop)
+    }
+
+    #[test]
+    fn rich_clipboard_round_trips_over_virtual_desktop_ipc() {
+        if !crate::isolated::run_here_on_dummy_desktop("320x200") {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("rosemary-desktop-clip-test-{}", std::process::id()));
+        crate::desktop::configure(crate::desktop::Config {
+            directory: dir,
+            launch: Some(launch_clipboard_host),
+        });
+        let window = video::create_window(c"clip", 100, 50, flags::HIDDEN).expect("desktop window");
+
+        assert!(crate::clipboard::clear());
+        assert_eq!(crate::clipboard::mime_types(), Some(Vec::new()));
+
+        let html = b"<em>virtual</em>".to_vec();
+        let png = b"\x89PNG\r\n\x1a\nvirtual-png".to_vec();
+        let text = b"virtual".to_vec();
+        assert!(crate::clipboard::set_data(&[
+            ("text/plain;charset=utf-8".into(), text.clone()),
+            ("text/html".into(), html.clone()),
+            ("image/png".into(), png.clone()),
+        ]));
+
+        assert_eq!(crate::clipboard::has_text(), Some(true));
+        assert_eq!(crate::clipboard::text(), Some(text));
+        assert_eq!(crate::clipboard::has_data("text/html"), Some(true));
+        assert_eq!(crate::clipboard::data("text/html"), Some(html));
+        assert_eq!(crate::clipboard::has_data("image/png"), Some(true));
+        assert_eq!(crate::clipboard::data("image/png"), Some(png));
+        assert_eq!(crate::clipboard::has_data("image/tiff"), Some(false));
+        let mimes = crate::clipboard::mime_types().expect("desktop mime types");
+        assert!(mimes.iter().any(|m| m == "text/html"));
+        assert!(mimes.iter().any(|m| m == "image/png"));
+
+        assert!(crate::clipboard::clear());
+        assert_eq!(crate::clipboard::mime_types(), Some(Vec::new()));
+        assert_eq!(crate::clipboard::has_data("image/png"), Some(false));
+
+        video::destroy_window(window);
     }
 }

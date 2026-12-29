@@ -57,6 +57,13 @@ pub type AudioStream = *mut c_void;
 /// `SDL_AudioStreamCallback`: `(userdata, stream, additional, total)`.
 pub type AudioStreamCallback = Option<unsafe extern "C" fn(*mut c_void, AudioStream, c_int, c_int)>;
 
+/// `SDL_ClipboardDataCallback`: `(userdata, mime_type, size) -> data`.
+type ClipboardDataCallback =
+    Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut usize) -> *const c_void>;
+
+/// `SDL_ClipboardCleanupCallback`: `(userdata)`.
+type ClipboardCleanupCallback = Option<unsafe extern "C" fn(*mut c_void)>;
+
 /// `SDL_AudioSpec`. Three fields and no padding on either host.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +423,23 @@ struct Api {
     SDL_GetAudioStreamData: Option<unsafe extern "C" fn(AudioStream, *mut c_void, c_int) -> c_int>,
     SDL_GetAudioStreamAvailable: Option<unsafe extern "C" fn(AudioStream) -> c_int>,
     SDL_FlushAudioStream: Option<unsafe extern "C" fn(AudioStream) -> bool>,
+
+    SDL_SetClipboardText: Option<unsafe extern "C" fn(*const c_char) -> bool>,
+    SDL_GetClipboardText: Option<unsafe extern "C" fn() -> *mut c_char>,
+    SDL_HasClipboardText: Option<unsafe extern "C" fn() -> bool>,
+    SDL_SetClipboardData: Option<
+        unsafe extern "C" fn(
+            ClipboardDataCallback,
+            ClipboardCleanupCallback,
+            *mut c_void,
+            *const *const c_char,
+            usize,
+        ) -> bool,
+    >,
+    SDL_ClearClipboardData: Option<unsafe extern "C" fn() -> bool>,
+    SDL_GetClipboardData: Option<unsafe extern "C" fn(*const c_char, *mut usize) -> *mut c_void>,
+    SDL_HasClipboardData: Option<unsafe extern "C" fn(*const c_char) -> bool>,
+    SDL_GetClipboardMimeTypes: Option<unsafe extern "C" fn(*mut usize) -> *mut *mut c_char>,
 }
 
 /// The library, opened once.
@@ -653,6 +677,14 @@ fn api() -> Option<&'static Api> {
             SDL_GetAudioStreamData,
             SDL_GetAudioStreamAvailable,
             SDL_FlushAudioStream,
+            SDL_SetClipboardText,
+            SDL_GetClipboardText,
+            SDL_HasClipboardText,
+            SDL_SetClipboardData,
+            SDL_ClearClipboardData,
+            SDL_GetClipboardData,
+            SDL_HasClipboardData,
+            SDL_GetClipboardMimeTypes,
         ))
     })
     .as_ref()
@@ -1312,9 +1344,70 @@ pub unsafe fn gamepad_button(gamepad: Gamepad, button: c_int) -> bool {
     }
 }
 
-/// The desktop clipboard, as UTF-8 text.
+/// The desktop clipboard, supporting both UTF-8 text and arbitrary MIME payloads.
 pub mod clipboard {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+
+    /// Fallback MIME types probed when an older SDL3 lacks `SDL_GetClipboardMimeTypes`.
+    const PROBE_MIMES: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "UTF8_STRING",
+        "text/html",
+        "text/rtf",
+        "application/rtf",
+        "image/png",
+        "image/tiff",
+    ];
+
+    struct Offer {
+        entries: Vec<(String, Vec<u8>)>,
+        cleaned: Arc<AtomicBool>,
+    }
+
+    unsafe extern "C" fn data_callback(
+        userdata: *mut c_void,
+        mime_type: *const c_char,
+        size: *mut usize,
+    ) -> *const c_void {
+        if !size.is_null() {
+            // SAFETY: SDL provides a writable `size_t` out-parameter.
+            unsafe { *size = 0 };
+        }
+        if userdata.is_null() || mime_type.is_null() {
+            return std::ptr::null();
+        }
+        // SAFETY: `userdata` is a live `Box<Offer>` until `cleanup_callback` runs.
+        let offer = unsafe { &*(userdata.cast::<Offer>()) };
+        // SAFETY: SDL passes a NUL-terminated MIME type string.
+        let Ok(requested) = (unsafe { CStr::from_ptr(mime_type) }).to_str() else {
+            return std::ptr::null();
+        };
+        let Some((_, bytes)) = offer.entries.iter().find(|(mime, _)| mime == requested) else {
+            return std::ptr::null();
+        };
+        if bytes.is_empty() {
+            return std::ptr::null();
+        }
+        if !size.is_null() {
+            // SAFETY: SDL provides a writable `size_t` out-parameter.
+            unsafe { *size = bytes.len() };
+        }
+        bytes.as_ptr().cast()
+    }
+
+    unsafe extern "C" fn cleanup_callback(userdata: *mut c_void) {
+        if userdata.is_null() {
+            return;
+        }
+        // SAFETY: `userdata` came from `Box::into_raw` in `set_data` and SDL
+        // invokes `cleanup_callback` at most once per accepted offer.
+        let offer = unsafe { Box::from_raw(userdata.cast::<Offer>()) };
+        offer.cleaned.store(true, Ordering::Release);
+    }
 
     pub fn set_text(text: &[u8]) -> bool {
         if let Some(done) = crate::desktop::set_clipboard(text) {
@@ -1323,13 +1416,7 @@ pub mod clipboard {
         let Ok(text) = CString::new(text) else {
             return false;
         };
-        let Some(handle) = library() else {
-            return false;
-        };
-        // SAFETY: SDL3 declares this exact prototype.
-        let Some(set) = (unsafe {
-            entry::<unsafe extern "C" fn(*const c_char) -> bool>(handle, "SDL_SetClipboardText")
-        }) else {
+        let Some(set) = api().and_then(|a| a.SDL_SetClipboardText) else {
             return false;
         };
         // SAFETY: SDL copies the NUL-terminated text during the call.
@@ -1340,12 +1427,9 @@ pub mod clipboard {
         if let Some(text) = crate::desktop::clipboard() {
             return text;
         }
-        let handle = library()?;
-        // SAFETY: SDL3 declares this exact prototype.
-        let get = unsafe {
-            entry::<unsafe extern "C" fn() -> *mut c_char>(handle, "SDL_GetClipboardText")?
-        };
-        let free = api()?.SDL_free?;
+        let api = api()?;
+        let get = api.SDL_GetClipboardText?;
+        let free = api.SDL_free?;
         // SAFETY: SDL returns either null or a NUL-terminated allocation that
         // `SDL_free` owns and accepts.
         let text = unsafe { get() };
@@ -1364,11 +1448,267 @@ pub mod clipboard {
         if let Some(has) = crate::desktop::has_clipboard_text() {
             return Some(has);
         }
-        let handle = library()?;
-        // SAFETY: SDL3 declares this exact prototype.
-        let has =
-            unsafe { entry::<unsafe extern "C" fn() -> bool>(handle, "SDL_HasClipboardText")? };
+        let has = api()?.SDL_HasClipboardText?;
+        // SAFETY: takes no arguments.
         Some(unsafe { has() })
+    }
+
+    /// Clear all clipboard representations.
+    pub fn clear() -> bool {
+        if let Some(done) = crate::desktop::clear_clipboard() {
+            return done;
+        }
+        if let Some(clear) = api().and_then(|a| a.SDL_ClearClipboardData) {
+            // SAFETY: takes no arguments.
+            return unsafe { clear() };
+        }
+        set_text(b"")
+    }
+
+    /// Publish one or more `(mime_type, bytes)` representations together to the
+    /// clipboard. An empty slice clears the clipboard.
+    pub fn set_data(entries: &[(String, Vec<u8>)]) -> bool {
+        if entries.is_empty() {
+            return clear();
+        }
+        let mut deduped: Vec<(String, Vec<u8>)> = Vec::with_capacity(entries.len());
+        let mut c_mimes: Vec<CString> = Vec::with_capacity(entries.len());
+        for (mime, bytes) in entries {
+            if mime.is_empty() {
+                continue;
+            }
+            let Ok(c_mime) = CString::new(mime.as_str()) else {
+                continue;
+            };
+            if let Some(slot) = deduped.iter_mut().find(|(existing, _)| existing == mime) {
+                slot.1 = bytes.clone();
+            } else {
+                deduped.push((mime.clone(), bytes.clone()));
+                c_mimes.push(c_mime);
+            }
+        }
+        if deduped.is_empty() {
+            return false;
+        }
+        if let Some(done) = crate::desktop::set_clipboard_data(&deduped) {
+            return done;
+        }
+        let Some(set) = api().and_then(|a| a.SDL_SetClipboardData) else {
+            return false;
+        };
+        let ptrs: Vec<*const c_char> = c_mimes.iter().map(|s| s.as_ptr()).collect();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let userdata = Box::into_raw(Box::new(Offer {
+            entries: deduped,
+            cleaned: Arc::clone(&cleaned),
+        }))
+        .cast::<c_void>();
+        // SAFETY: SDL copies `ptrs` during the call and takes ownership of
+        // `userdata` on success, calling `cleanup_callback` when replaced or cleared.
+        let ok = unsafe {
+            set(
+                Some(data_callback),
+                Some(cleanup_callback),
+                userdata,
+                ptrs.as_ptr(),
+                ptrs.len(),
+            )
+        };
+        if !ok && !cleaned.load(Ordering::Acquire) {
+            // SDL rejected the offer without invoking cleanup, so reclaim it here.
+            // SAFETY: `userdata` came from `Box::into_raw` above and was not freed.
+            drop(unsafe { Box::from_raw(userdata.cast::<Offer>()) });
+        }
+        ok
+    }
+
+    /// Read the clipboard payload for `mime`, if offered.
+    pub fn data(mime: &str) -> Option<Vec<u8>> {
+        if let Some(bytes) = crate::desktop::clipboard_data(mime) {
+            return bytes;
+        }
+        let mime = CString::new(mime).ok()?;
+        let api = api()?;
+        let get = api.SDL_GetClipboardData?;
+        let free = api.SDL_free?;
+        let mut size: usize = 0;
+        // SAFETY: `mime` is NUL-terminated and `size` is writable; SDL returns
+        // either null or an allocation owned by `SDL_free`.
+        let ptr = unsafe { get(mime.as_ptr(), &mut size) };
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = match size {
+            0 => Vec::new(),
+            // SAFETY: SDL guarantees `ptr` holds `size` readable bytes.
+            _ => unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec(),
+        };
+        // SAFETY: `ptr` was returned by `SDL_GetClipboardData`.
+        unsafe { free(ptr) };
+        Some(bytes)
+    }
+
+    /// Whether the clipboard currently offers `mime`.
+    ///
+    /// Returns `None` if SDL or its clipboard entry point is unavailable.
+    pub fn has_data(mime: &str) -> Option<bool> {
+        if let Some(has) = crate::desktop::has_clipboard_data(mime) {
+            return Some(has);
+        }
+        let mime = CString::new(mime).ok()?;
+        let has = api()?.SDL_HasClipboardData?;
+        // SAFETY: `mime` is NUL-terminated.
+        Some(unsafe { has(mime.as_ptr()) })
+    }
+
+    /// The MIME types currently offered by the clipboard.
+    ///
+    /// Returns `None` when the clipboard/video backend is unavailable, and
+    /// `Some(vec![])` when the backend is active and the clipboard is empty.
+    pub fn mime_types() -> Option<Vec<String>> {
+        if let Some(mimes) = crate::desktop::clipboard_mime_types() {
+            return mimes;
+        }
+        let api = api()?;
+        if let (Some(get), Some(free)) = (api.SDL_GetClipboardMimeTypes, api.SDL_free) {
+            let mut count: usize = 0;
+            // SAFETY: `count` is writable; SDL returns either null or a single
+            // `SDL_free`-owned allocation holding a null-terminated pointer array.
+            let raw = unsafe { get(&mut count) };
+            if raw.is_null() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                // SAFETY: `raw` holds `count` string pointers before its null sentinel.
+                let item = unsafe { *raw.add(i) };
+                if item.is_null() {
+                    break;
+                }
+                if let Ok(s) = unsafe { CStr::from_ptr(item) }.to_str() {
+                    out.push(s.to_owned());
+                }
+            }
+            // SAFETY: `raw` was returned by `SDL_GetClipboardMimeTypes`.
+            unsafe { free(raw.cast()) };
+            return Some(out);
+        }
+        if api.SDL_HasClipboardData.is_some() {
+            let mut out = Vec::new();
+            for mime in PROBE_MIMES {
+                if has_data(mime) == Some(true) {
+                    out.push((*mime).to_owned());
+                }
+            }
+            return Some(out);
+        }
+        if has_text() == Some(true) {
+            return Some(vec!["text/plain;charset=utf-8".to_owned()]);
+        }
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn multi_mime_clipboard_round_trips_and_clears() {
+            if !crate::isolated::run_here_with_dummy_video() {
+                return;
+            }
+            if !available() || !video::init_video() {
+                return;
+            }
+            assert!(clear());
+            assert_eq!(mime_types(), Some(Vec::new()));
+            assert_eq!(has_text(), Some(false));
+            assert_eq!(has_data("image/png"), Some(false));
+
+            let png = b"\x89PNG\r\n\x1a\nfake-png-payload".to_vec();
+            let html = b"<b>bold</b>".to_vec();
+            let rtf = br"{\rtf1\ansi bold}".to_vec();
+            let plain = b"bold".to_vec();
+            assert!(set_data(&[
+                ("text/plain;charset=utf-8".into(), plain.clone()),
+                ("text/plain".into(), plain.clone()),
+                ("text/html".into(), html.clone()),
+                ("text/rtf".into(), rtf.clone()),
+                ("application/rtf".into(), rtf.clone()),
+                ("image/png".into(), png.clone()),
+            ]));
+
+            assert_eq!(has_text(), Some(true));
+            assert_eq!(text(), Some(plain.clone()));
+            assert_eq!(has_data("text/html"), Some(true));
+            assert_eq!(data("text/html"), Some(html));
+            assert_eq!(has_data("text/rtf"), Some(true));
+            assert_eq!(data("text/rtf"), Some(rtf.clone()));
+            assert_eq!(data("application/rtf"), Some(rtf));
+            assert_eq!(has_data("image/png"), Some(true));
+            assert_eq!(data("image/png"), Some(png));
+            assert_eq!(has_data("image/tiff"), Some(false));
+            assert_eq!(data("image/tiff"), None);
+
+            let mimes = mime_types().expect("mime types available");
+            assert!(mimes.iter().any(|m| m == "text/plain;charset=utf-8"));
+            assert!(mimes.iter().any(|m| m == "text/html"));
+            assert!(mimes.iter().any(|m| m == "text/rtf"));
+            assert!(mimes.iter().any(|m| m == "image/png"));
+
+            // Replacing with a new offer frees the old one cleanly and updates types.
+            let tiff = b"II*\x00fake-tiff".to_vec();
+            assert!(set_data(&[("image/tiff".into(), tiff.clone())]));
+            assert_eq!(has_data("image/tiff"), Some(true));
+            assert_eq!(data("image/tiff"), Some(tiff));
+            assert_eq!(has_data("text/html"), Some(false));
+            assert_eq!(has_text(), Some(false));
+
+            // Empty slice clears the clipboard.
+            assert!(set_data(&[]));
+            assert_eq!(mime_types(), Some(Vec::new()));
+            assert_eq!(has_data("image/tiff"), Some(false));
+        }
+
+        #[test]
+        fn set_text_is_visible_through_mime_types_and_data() {
+            if !crate::isolated::run_here_with_dummy_video() {
+                return;
+            }
+            if !available() || !video::init_video() {
+                return;
+            }
+            assert!(set_text(b"hello clipboard"));
+            assert_eq!(has_text(), Some(true));
+            assert_eq!(text(), Some(b"hello clipboard".to_vec()));
+            let mimes = mime_types().expect("mime types available");
+            assert!(
+                mimes.iter().any(|m| m.starts_with("text/plain")),
+                "expected a text/plain MIME type, got {mimes:?}"
+            );
+            let fetched = mimes
+                .iter()
+                .find(|m| m.starts_with("text/plain"))
+                .and_then(|m| data(m));
+            assert_eq!(fetched, Some(b"hello clipboard".to_vec()));
+        }
+
+        #[test]
+        fn uninitialized_video_reports_unavailable_without_leaking() {
+            if !crate::isolated::run_here_with_dummy_video() {
+                return;
+            }
+            if !available() {
+                return;
+            }
+            // Before video init, SDL rejects clipboard offers cleanly.
+            assert!(!set_data(&[(
+                "text/html".into(),
+                b"<p>no video</p>".to_vec()
+            )]));
+            assert_eq!(mime_types(), None);
+            assert_eq!(data("text/html"), None);
+        }
     }
 }
 
@@ -1914,14 +2254,15 @@ pub mod video {
 
     /// Cocoa can recognize a zoomed frame even without SDL's maximize flag.
     pub fn window_is_zoomed(window: Window) -> bool {
-        if window_flags(window) & flags::MAXIMIZED != 0 {
-            return true;
-        }
+        let maximized = window_flags(window) & flags::MAXIMIZED != 0;
         #[cfg(target_os = "macos")]
-        if crate::cocoa::is_zoomed(window) {
-            return true;
+        {
+            maximized || crate::cocoa::is_zoomed(window)
         }
-        false
+        #[cfg(not(target_os = "macos"))]
+        {
+            maximized
+        }
     }
 
     /// `SDL_GLAttr`, in declaration order - the enum has no assigned values, so
@@ -3993,7 +4334,8 @@ pub mod video {
         let window = match crate::desktop::active() {
             true => crate::desktop::create_window(title, width, height, flags, None)?,
             false => {
-                let (width, height) = guest_to_host_size_on_display(primary_display(), width, height);
+                let (width, height) =
+                    guest_to_host_size_on_display(primary_display(), width, height);
                 create_native_window(title, width, height, flags)?
             }
         };
@@ -4721,8 +5063,16 @@ pub mod video {
             return false;
         };
         let inv = 1.0 / window_point_scale(window);
-        let width = if width > 0 { scale_dim(width, inv) } else { width };
-        let height = if height > 0 { scale_dim(height, inv) } else { height };
+        let width = if width > 0 {
+            scale_dim(width, inv)
+        } else {
+            width
+        };
+        let height = if height > 0 {
+            scale_dim(height, inv)
+        } else {
+            height
+        };
         // SAFETY: a window this crate created.
         unsafe { f(window, width, height) }
     }
@@ -5269,8 +5619,7 @@ pub mod video {
         let f = api()?.SDL_GetDisplayUsableBounds?;
         let mut rect = Rect::default();
         // SAFETY: a display id and a writable rect.
-        unsafe { f(display, &mut rect) }
-            .then(|| scale_rect(rect, display_point_scale(display)))
+        unsafe { f(display, &mut rect) }.then(|| scale_rect(rect, display_point_scale(display)))
     }
 
     /// As [`window_pixel_density`], for a display with no window on it.
@@ -5444,7 +5793,10 @@ pub mod video {
         if (factor - 1.0).abs() < f64::EPSILON {
             return (x, y);
         }
-        ((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32)
+        (
+            (f64::from(x) * factor) as f32,
+            (f64::from(y) * factor) as f32,
+        )
     }
 
     fn refresh_rate_override() -> Option<f32> {
@@ -6402,7 +6754,11 @@ pub mod video {
         // SAFETY: two writable floats.
         let buttons = unsafe { f(&mut x, &mut y) };
         let factor = display_point_scale(primary_display());
-        Some(((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32, buttons))
+        Some((
+            (f64::from(x) * factor) as f32,
+            (f64::from(y) * factor) as f32,
+            buttons,
+        ))
     }
 
     /// The pointer in the focused window's coordinates, and held buttons.
@@ -6415,7 +6771,11 @@ pub mod video {
         // SAFETY: two writable floats.
         let buttons = unsafe { f(&mut x, &mut y) };
         let factor = display_point_scale(primary_display());
-        Some(((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32, buttons))
+        Some((
+            (f64::from(x) * factor) as f32,
+            (f64::from(y) * factor) as f32,
+            buttons,
+        ))
     }
 
     pub fn warp_mouse_global(x: f32, y: f32) -> bool {

@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use server::codec;
 
 use super::protocol::{
-    self, Anchor, CursorChoice, Message, Reply, Request, State, about, window_of,
+    self, Anchor, ClipboardEntries, ClipboardEntry, CursorChoice, Message, MimeList, Reply,
+    Request, State, about, window_of,
 };
 use super::scene::WindowId;
 use super::shared::Shared;
@@ -992,6 +993,67 @@ pub(crate) fn clipboard() -> Option<Option<Vec<u8>>> {
 pub(crate) fn has_clipboard_text() -> Option<bool> {
     UP.load(Ordering::Acquire)
         .then(|| done(Request::HasClipboardText))
+}
+
+pub(crate) fn set_clipboard_data(entries: &[(String, Vec<u8>)]) -> Option<bool> {
+    if !UP.load(Ordering::Acquire) {
+        return None;
+    }
+    let entries = ClipboardEntries(
+        entries
+            .iter()
+            .map(|(mime, data)| ClipboardEntry {
+                mime: mime.clone(),
+                data: data.clone(),
+            })
+            .collect(),
+    );
+    Some(done(Request::SetClipboardData { entries }))
+}
+
+pub(crate) fn clear_clipboard() -> Option<bool> {
+    UP.load(Ordering::Acquire)
+        .then(|| done(Request::ClearClipboard))
+}
+
+/// `Some(None)` is a clipboard without `mime`.
+pub(crate) fn clipboard_data(mime: &str) -> Option<Option<Vec<u8>>> {
+    if !UP.load(Ordering::Acquire) {
+        return None;
+    }
+    match call(&Request::ClipboardData {
+        mime: mime.to_owned(),
+    }) {
+        Some(Reply::ClipboardData { data }) => Some(data),
+        Some(Reply::Refused { why }) => {
+            eprintln!("rosemary: sdl3: the virtual desktop kept its clipboard: {why}");
+            Some(None)
+        }
+        _ => Some(None),
+    }
+}
+
+pub(crate) fn has_clipboard_data(mime: &str) -> Option<bool> {
+    UP.load(Ordering::Acquire).then(|| {
+        done(Request::HasClipboardData {
+            mime: mime.to_owned(),
+        })
+    })
+}
+
+/// `Some(None)` means the host clipboard backend was unavailable or refused.
+pub(crate) fn clipboard_mime_types() -> Option<Option<Vec<String>>> {
+    if !UP.load(Ordering::Acquire) {
+        return None;
+    }
+    match call(&Request::ClipboardMimeTypes) {
+        Some(Reply::ClipboardMimeTypes { mimes }) => Some(mimes.map(|MimeList(list)| list)),
+        Some(Reply::Refused { why }) => {
+            eprintln!("rosemary: sdl3: the virtual desktop kept its clipboard: {why}");
+            Some(None)
+        }
+        _ => Some(None),
+    }
 }
 
 /// `cursor` is one of SDL's own, made for this process.
