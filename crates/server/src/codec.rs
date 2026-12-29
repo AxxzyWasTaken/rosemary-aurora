@@ -10,6 +10,13 @@ use std::io::{self, Read, Write};
 /// real one is a process list, a few hundred bytes per process.
 pub const MAX_FRAME: usize = 16 << 20;
 
+const FRAME_HEADER: usize = size_of::<u32>();
+
+/// Cap on upfront `List` allocation before decoding elements, so a corrupt
+/// count in a large frame cannot reserve gigabytes for wide element types
+/// before the first element fails.
+const MAX_LIST_PREALLOC_BYTES: usize = 64 << 10;
+
 /// A message that ended early or held a value its type cannot have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
@@ -113,7 +120,9 @@ impl Wire for bool {
 }
 
 fn put_len(out: &mut Encoder, len: usize) {
-    (len as u32).put(out);
+    u32::try_from(len)
+        .expect("wire length exceeds u32::MAX")
+        .put(out);
 }
 
 fn take_len(input: &mut Decoder<'_>) -> Result<usize, Malformed> {
@@ -144,7 +153,9 @@ impl Wire for String {
     }
     fn take(input: &mut Decoder<'_>) -> Result<Self, Malformed> {
         let len = take_len(input)?;
-        String::from_utf8(input.raw(len)?.to_vec()).map_err(|_| Malformed)
+        std::str::from_utf8(input.raw(len)?)
+            .map(str::to_owned)
+            .map_err(|_| Malformed)
     }
 }
 
@@ -178,7 +189,8 @@ impl<T: Wire> Wire for List<T> {
     }
     fn take(input: &mut Decoder<'_>) -> Result<Self, Malformed> {
         let len = take_len(input)?;
-        let mut items = Vec::with_capacity(len);
+        let cap = len.min(MAX_LIST_PREALLOC_BYTES / size_of::<T>().max(1));
+        let mut items = Vec::with_capacity(cap);
         for _ in 0..len {
             items.push(T::take(input)?);
         }
@@ -230,7 +242,7 @@ pub fn write_frame(stream: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     }
     // One write, so a frame is never interleaved with another thread's even
     // if a caller forgets the lock.
-    let mut frame = Vec::with_capacity(4 + payload.len());
+    let mut frame = Vec::with_capacity(FRAME_HEADER + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(payload);
     stream.write_all(&frame)
@@ -238,11 +250,18 @@ pub fn write_frame(stream: &mut impl Write, payload: &[u8]) -> io::Result<()> {
 
 /// Read one frame, or `None` at a clean end of stream.
 pub fn read_frame(stream: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
-    let mut len = [0u8; 4];
-    match stream.read_exact(&mut len) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let mut len = [0u8; FRAME_HEADER];
+    let mut read = 0;
+    while read == 0 {
+        match stream.read(&mut len) {
+            Ok(0) => return Ok(None),
+            Ok(n) => read = n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if read < len.len() {
+        stream.read_exact(&mut len[read..])?;
     }
     let len = u32::from_le_bytes(len) as usize;
     if len > MAX_FRAME {
@@ -304,5 +323,212 @@ mod tests {
         assert_eq!(read_frame(&mut reader).unwrap().unwrap(), b"one");
         assert_eq!(read_frame(&mut reader).unwrap().unwrap(), b"");
         assert!(read_frame(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn numbers_and_bools_round_trip_and_invalid_bools_are_refused() {
+        macro_rules! check_bounds {
+            ($($ty:ty),*) => {$(
+                for value in [<$ty>::MIN, 0, <$ty>::MAX] {
+                    assert_eq!(decode::<$ty>(&encode(&value)).unwrap(), value);
+                }
+            )*};
+        }
+        check_bounds!(u8, u16, u32, u64, i8, i16, i32, i64);
+
+        for value in [
+            0.0f32,
+            -0.0,
+            f32::MIN,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            assert_eq!(
+                decode::<f32>(&encode(&value)).unwrap().to_bits(),
+                value.to_bits()
+            );
+        }
+
+        assert!(!decode::<bool>(&encode(&false)).unwrap());
+        assert!(decode::<bool>(&encode(&true)).unwrap());
+        assert_eq!(decode::<bool>(&[]), Err(Malformed));
+        assert_eq!(decode::<bool>(&[2]), Err(Malformed));
+        assert_eq!(decode::<bool>(&[0xff]), Err(Malformed));
+    }
+
+    #[test]
+    fn strings_and_borrowed_bytes_validate_utf8_and_bounds() {
+        for text in ["", "ascii", "rosemary-\u{1f33f}"] {
+            assert_eq!(decode::<String>(&encode(&text.to_owned())).unwrap(), text);
+        }
+        let invalid_utf8 = encode(&vec![0xffu8, 0xfe]);
+        assert_eq!(decode::<String>(&invalid_utf8), Err(Malformed));
+
+        let mut enc = Encoder::default();
+        enc.put(&b"first".to_vec()).put(&Vec::<u8>::new());
+        let mut dec = Decoder::new(&enc.bytes);
+        assert!(!dec.finished());
+        assert_eq!(dec.bytes().unwrap(), b"first");
+        assert_eq!(dec.bytes().unwrap(), b"");
+        assert!(dec.finished());
+
+        let mut truncated_len = Decoder::new(&[1, 2]);
+        assert_eq!(truncated_len.bytes(), Err(Malformed));
+        let mut short_body = Decoder::new(&[4, 0, 0, 0, b'a', b'b']);
+        assert_eq!(short_body.bytes(), Err(Malformed));
+    }
+
+    #[test]
+    fn options_and_lists_refuse_invalid_tags_and_truncated_elements() {
+        assert_eq!(decode::<Option<u32>>(&encode(&None::<u32>)).unwrap(), None);
+        assert_eq!(
+            decode::<Option<u32>>(&encode(&Some(9u32))).unwrap(),
+            Some(9)
+        );
+        assert_eq!(decode::<Option<u32>>(&[2]), Err(Malformed));
+        assert_eq!(decode::<Option<u32>>(&[1, 0, 0]), Err(Malformed));
+        assert_eq!(decode::<Option<u32>>(&[0, 0]), Err(Malformed));
+
+        assert_eq!(
+            decode::<List<u32>>(&encode(&List::<u32>(Vec::new())))
+                .unwrap()
+                .0,
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            decode::<List<u32>>(&encode(&List(vec![1u32, 2, 3])))
+                .unwrap()
+                .0,
+            vec![1, 2, 3]
+        );
+        // Two u32 elements claimed, but only six bytes remain.
+        let mut truncated = encode(&2u32);
+        truncated.extend_from_slice(&[1, 0, 0, 0, 2, 0]);
+        assert_eq!(decode::<List<u32>>(&truncated).err(), Some(Malformed));
+    }
+
+    #[test]
+    fn a_wide_list_with_a_corrupt_count_does_not_over_allocate() {
+        #[allow(dead_code)]
+        struct Wide([u8; 256 * 1024]);
+        impl Wire for Wide {
+            fn put(&self, out: &mut Encoder) {
+                false.put(out);
+            }
+            fn take(input: &mut Decoder<'_>) -> Result<Self, Malformed> {
+                let _ = bool::take(input)?;
+                Err(Malformed)
+            }
+        }
+        // Without a preallocation cap, 1 MiB of remaining bytes would request
+        // 256 GiB up front before failing on the first invalid element.
+        let count: u32 = 1 << 20;
+        let mut bytes = Vec::with_capacity(FRAME_HEADER + count as usize);
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.resize(FRAME_HEADER + count as usize, 2);
+        assert_eq!(decode::<List<Wide>>(&bytes).err(), Some(Malformed));
+    }
+
+    #[test]
+    fn read_frame_rejects_truncated_header_and_truncated_payload() {
+        for partial in [&[1u8][..], &[1, 2], &[1, 2, 3]] {
+            let mut reader = partial;
+            let err = read_frame(&mut reader).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+
+        let mut trailing = Vec::new();
+        write_frame(&mut trailing, b"ok").unwrap();
+        trailing.extend_from_slice(&[5, 0]);
+        let mut reader = trailing.as_slice();
+        assert_eq!(read_frame(&mut reader).unwrap().unwrap(), b"ok");
+        assert_eq!(
+            read_frame(&mut reader).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        let mut short_payload = 5u32.to_le_bytes().to_vec();
+        short_payload.extend_from_slice(b"abc");
+        let mut reader = short_payload.as_slice();
+        assert_eq!(
+            read_frame(&mut reader).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn read_frame_handles_short_reads_and_interrupts() {
+        struct Fragmented<'a> {
+            bytes: &'a [u8],
+            interrupt_next: bool,
+        }
+
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.interrupt_next = true;
+                if self.bytes.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.bytes[0];
+                self.bytes = &self.bytes[1..];
+                Ok(1)
+            }
+        }
+
+        let mut wire = Vec::new();
+        write_frame(&mut wire, b"hello").unwrap();
+        write_frame(&mut wire, b"").unwrap();
+        let mut reader = Fragmented {
+            bytes: &wire,
+            interrupt_next: true,
+        };
+        assert_eq!(read_frame(&mut reader).unwrap().unwrap(), b"hello");
+        assert_eq!(read_frame(&mut reader).unwrap().unwrap(), b"");
+        assert!(read_frame(&mut reader).unwrap().is_none());
+
+        struct Failing(io::ErrorKind);
+        impl Read for Failing {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(self.0))
+            }
+        }
+        assert_eq!(
+            read_frame(&mut Failing(io::ErrorKind::TimedOut))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn frame_size_limit_is_enforced_on_read_and_write() {
+        let mut wire = Vec::new();
+        let oversized = vec![0u8; MAX_FRAME + 1];
+        let err = write_frame(&mut wire, &oversized).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(wire.is_empty());
+
+        let exact = vec![0x5au8; MAX_FRAME];
+        write_frame(&mut wire, &exact).unwrap();
+        let mut reader = wire.as_slice();
+        assert_eq!(read_frame(&mut reader).unwrap().unwrap().len(), MAX_FRAME);
+        assert!(read_frame(&mut reader).unwrap().is_none());
+
+        for bad_len in [(MAX_FRAME + 1) as u32, u32::MAX] {
+            let header = bad_len.to_le_bytes();
+            let mut reader = header.as_slice();
+            let err = read_frame(&mut reader).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(
+            io::Error::from(Malformed).kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
