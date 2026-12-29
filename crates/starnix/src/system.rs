@@ -35,6 +35,15 @@ pub struct Swap {
     pub free: u64,
 }
 
+/// One CPU performance tier, ordered from fastest to slowest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerfLevel {
+    pub physical_cpus: u32,
+    pub physical_cpus_max: u32,
+    pub logical_cpus: u32,
+    pub logical_cpus_max: u32,
+}
+
 /// The sysctl through which the Rosemary hypervisor companion says what its
 /// kernel maps and protects memory in, an `int`. Any other kernel answers `ENOENT`.
 pub const HV_PAGE_SIZE_SYSCTL: &core::ffi::CStr = c"rosemary.hv.page_size";
@@ -102,6 +111,11 @@ pub fn physical_cores() -> Option<u32> {
     sys::physical_cores()
 }
 
+/// Distinct CPU performance tiers, fastest first, where the host exposes them.
+pub fn perf_levels() -> Option<Vec<PerfLevel>> {
+    sys::perf_levels()
+}
+
 /// The CPU's marketing name.
 pub fn cpu_brand() -> Option<String> {
     sys::cpu_brand()
@@ -137,8 +151,31 @@ pub fn host_uuid() -> Option<[u8; 16]> {
     sys::host_uuid()
 }
 
+/// A UUID that names this boot session and changes on reboot.
+pub fn boot_uuid() -> Option<[u8; 16]> {
+    sys::boot_uuid()
+}
+
+/// Format sixteen UUID bytes as uppercase RFC 4122 `8-4-4-4-12` text, matching
+/// Darwin's `IOPlatformUUID` and `kern.bootsessionuuid`.
+pub fn format_uuid_upper(bytes: [u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(36);
+    for (i, byte) in bytes.into_iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
 /// Sixteen bytes from 32 hex digits, with or without a UUID's dashes.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let mut digits = text.trim().bytes().filter(|&b| b != b'-');
     let mut out = [0u8; 16];
@@ -173,9 +210,37 @@ mod tests {
     }
 
     #[test]
+    fn a_uuid_formats_uppercase_with_dashes() {
+        let bytes = parse_uuid("01234567-89ab-cdef-0123-456789abcdef").unwrap();
+        assert_eq!(
+            format_uuid_upper(bytes),
+            "01234567-89AB-CDEF-0123-456789ABCDEF"
+        );
+    }
+
+    #[test]
+    fn boot_uuid_is_stable_across_calls() {
+        assert_eq!(boot_uuid(), boot_uuid());
+    }
+
+    #[test]
     fn there_is_at_least_one_core() {
         assert!(physical_cores().is_none_or(|cores| cores >= 1));
         assert!(packages().is_none_or(|packages| packages >= 1));
+    }
+
+    #[test]
+    fn perf_levels_have_consistent_counts() {
+        if let Some(levels) = perf_levels() {
+            assert!(!levels.is_empty());
+            for level in levels {
+                assert!(level.physical_cpus >= 1);
+                assert!(level.physical_cpus <= level.logical_cpus);
+                assert!(level.logical_cpus <= level.logical_cpus_max);
+                assert!(level.physical_cpus <= level.physical_cpus_max);
+                assert!(level.physical_cpus_max <= level.logical_cpus_max);
+            }
+        }
     }
 
     #[test]

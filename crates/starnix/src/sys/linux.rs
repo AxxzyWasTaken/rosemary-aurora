@@ -15,7 +15,7 @@ use crate::process::{
     Thread, Usage,
 };
 use crate::socket::Peer;
-use crate::system::{CpuTicks, Memory, Swap, page_size};
+use crate::system::{CpuTicks, Memory, PerfLevel, Swap, page_size};
 
 /// `/proc/<pid>/stat` from the state onwards, split on whitespace.
 ///
@@ -428,6 +428,156 @@ pub fn physical_cores() -> Option<u32> {
     (!cores.is_empty()).then_some(cores.len() as u32)
 }
 
+#[derive(Debug)]
+struct CpuTopology {
+    id: u32,
+    core_key: String,
+    capacity: Option<u32>,
+    online: bool,
+}
+
+/// Parse a Linux sysfs CPU list such as `0-3,6,8-9`.
+fn parse_cpu_list(text: &str) -> std::collections::BTreeSet<u32> {
+    let mut ids = std::collections::BTreeSet::new();
+    for part in text.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>())
+                && start <= end
+            {
+                ids.extend(start..=end);
+            }
+        } else if let Ok(id) = part.parse::<u32>() {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+fn summarize_tier<'a>(members: impl Iterator<Item = &'a CpuTopology>) -> Option<PerfLevel> {
+    let mut online_logical = 0u32;
+    let mut max_logical = 0u32;
+    let mut online_cores = std::collections::BTreeSet::new();
+    let mut max_cores = std::collections::BTreeSet::new();
+    for cpu in members {
+        max_logical += 1;
+        max_cores.insert(cpu.core_key.as_str());
+        if cpu.online {
+            online_logical += 1;
+            online_cores.insert(cpu.core_key.as_str());
+        }
+    }
+    if online_logical == 0 {
+        return None;
+    }
+    let physical = (online_cores.len() as u32).clamp(1, online_logical);
+    let physical_max = (max_cores.len() as u32).clamp(physical, max_logical);
+    Some(PerfLevel {
+        physical_cpus: physical,
+        physical_cpus_max: physical_max,
+        logical_cpus: online_logical,
+        logical_cpus_max: max_logical,
+    })
+}
+
+fn perf_levels_from_topology(
+    cpus: &[CpuTopology],
+    core_ids: Option<&std::collections::BTreeSet<u32>>,
+    atom_ids: Option<&std::collections::BTreeSet<u32>>,
+) -> Option<Vec<PerfLevel>> {
+    let online_count = cpus.iter().filter(|cpu| cpu.online).count();
+    if online_count == 0 {
+        return None;
+    }
+
+    // Heterogeneous ARM/RISC-V kernels publish per-CPU `cpu_capacity`, highest first.
+    if cpus
+        .iter()
+        .filter(|cpu| cpu.online)
+        .all(|cpu| cpu.capacity.is_some())
+    {
+        let mut by_capacity: std::collections::BTreeMap<std::cmp::Reverse<u32>, Vec<&CpuTopology>> =
+            std::collections::BTreeMap::new();
+        for cpu in cpus {
+            if let Some(cap) = cpu.capacity {
+                by_capacity
+                    .entry(std::cmp::Reverse(cap))
+                    .or_default()
+                    .push(cpu);
+            }
+        }
+        let levels: Vec<PerfLevel> = by_capacity
+            .into_values()
+            .filter_map(|group| summarize_tier(group.into_iter()))
+            .collect();
+        if !levels.is_empty() {
+            return Some(levels);
+        }
+    }
+
+    // Hybrid x86-64 kernels separate P-cores and E-cores under PMU sysfs nodes.
+    if let (Some(core_ids), Some(atom_ids)) = (core_ids, atom_ids)
+        && !core_ids.is_empty()
+        && !atom_ids.is_empty()
+    {
+        let covered = cpus
+            .iter()
+            .filter(|cpu| cpu.online)
+            .all(|cpu| core_ids.contains(&cpu.id) ^ atom_ids.contains(&cpu.id));
+        if covered {
+            let p_tier = summarize_tier(cpus.iter().filter(|cpu| core_ids.contains(&cpu.id)));
+            let e_tier = summarize_tier(cpus.iter().filter(|cpu| atom_ids.contains(&cpu.id)));
+            if let (Some(p_tier), Some(e_tier)) = (p_tier, e_tier) {
+                return Some(vec![p_tier, e_tier]);
+            }
+        }
+    }
+
+    None
+}
+
+/// CPU performance tiers from sysfs `cpu_capacity` or hybrid PMU CPU lists.
+pub fn perf_levels() -> Option<Vec<PerfLevel>> {
+    let mut entries = Vec::new();
+    for cpu in cpus()? {
+        let id = cpu
+            .file_name()?
+            .to_str()?
+            .strip_prefix("cpu")?
+            .parse::<u32>()
+            .ok()?;
+        let online = std::fs::read_to_string(cpu.join("online"))
+            .map(|text| text.trim() != "0")
+            .unwrap_or(true);
+        let core_key = std::fs::read_to_string(cpu.join("topology/thread_siblings_list"))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| id.to_string());
+        let capacity = std::fs::read_to_string(cpu.join("cpu_capacity"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|&cap| cap > 0);
+        entries.push(CpuTopology {
+            id,
+            core_key,
+            capacity,
+            online,
+        });
+    }
+    let read_list = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|text| parse_cpu_list(&text))
+    };
+    let core_ids = read_list("/sys/devices/cpu_core/cpus");
+    let atom_ids = read_list("/sys/devices/cpu_atom/cpus");
+    perf_levels_from_topology(&entries, core_ids.as_ref(), atom_ids.as_ref())
+}
+
 /// Each `cpuN` directory in sysfs.
 fn cpus() -> Option<impl Iterator<Item = PathBuf>> {
     let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
@@ -500,6 +650,12 @@ pub fn host_uuid() -> Option<[u8; 16]> {
     ["/etc/machine-id", "/var/lib/dbus/machine-id"]
         .into_iter()
         .find_map(|path| crate::system::parse_uuid(&std::fs::read_to_string(path).ok()?))
+}
+
+/// The kernel's per-boot random UUID.
+pub fn boot_uuid() -> Option<[u8; 16]> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    crate::system::parse_uuid(&text)
 }
 
 pub fn peer(fd: RawFd) -> Option<Peer> {
@@ -666,4 +822,138 @@ pub fn enter_total_store_order() -> bool {
     // SAFETY: as above.
     let model = unsafe { libc::prctl(PR_GET_MEM_MODEL, UNUSED, UNUSED, UNUSED, UNUSED) };
     set == 0 && model as libc::c_ulong == PR_SET_MEM_MODEL_TSO
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_cpu_lists() {
+        let got: Vec<u32> = parse_cpu_list("0-3, 6, 8-9\n").into_iter().collect();
+        assert_eq!(got, vec![0, 1, 2, 3, 6, 8, 9]);
+        assert!(parse_cpu_list("").is_empty());
+    }
+
+    #[test]
+    fn groups_capacities_fastest_first() {
+        let mut cpus = Vec::new();
+        for id in 0..4 {
+            cpus.push(CpuTopology {
+                id,
+                core_key: id.to_string(),
+                capacity: Some(522),
+                online: true,
+            });
+        }
+        for id in 4..10 {
+            cpus.push(CpuTopology {
+                id,
+                core_key: id.to_string(),
+                capacity: Some(1024),
+                online: true,
+            });
+        }
+        assert_eq!(
+            perf_levels_from_topology(&cpus, None, None),
+            Some(vec![
+                PerfLevel {
+                    physical_cpus: 6,
+                    physical_cpus_max: 6,
+                    logical_cpus: 6,
+                    logical_cpus_max: 6,
+                },
+                PerfLevel {
+                    physical_cpus: 4,
+                    physical_cpus_max: 4,
+                    logical_cpus: 4,
+                    logical_cpus_max: 4,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn separates_hybrid_x86_core_and_atom_with_smt() {
+        let mut cpus = Vec::new();
+        for core in 0..6 {
+            let key = format!("{},{}", core * 2, core * 2 + 1);
+            for offset in 0..2 {
+                cpus.push(CpuTopology {
+                    id: core * 2 + offset,
+                    core_key: key.clone(),
+                    capacity: None,
+                    online: true,
+                });
+            }
+        }
+        for id in 12..16 {
+            cpus.push(CpuTopology {
+                id,
+                core_key: id.to_string(),
+                capacity: None,
+                online: true,
+            });
+        }
+        let core_ids = parse_cpu_list("0-11");
+        let atom_ids = parse_cpu_list("12-15");
+        assert_eq!(
+            perf_levels_from_topology(&cpus, Some(&core_ids), Some(&atom_ids)),
+            Some(vec![
+                PerfLevel {
+                    physical_cpus: 6,
+                    physical_cpus_max: 6,
+                    logical_cpus: 12,
+                    logical_cpus_max: 12,
+                },
+                PerfLevel {
+                    physical_cpus: 4,
+                    physical_cpus_max: 4,
+                    logical_cpus: 4,
+                    logical_cpus_max: 4,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn tracks_offline_cpus_in_max_counts() {
+        let cpus = vec![
+            CpuTopology {
+                id: 0,
+                core_key: "0".to_string(),
+                capacity: Some(500),
+                online: true,
+            },
+            CpuTopology {
+                id: 1,
+                core_key: "1".to_string(),
+                capacity: Some(1024),
+                online: true,
+            },
+            CpuTopology {
+                id: 2,
+                core_key: "2".to_string(),
+                capacity: Some(1024),
+                online: false,
+            },
+        ];
+        assert_eq!(
+            perf_levels_from_topology(&cpus, None, None),
+            Some(vec![
+                PerfLevel {
+                    physical_cpus: 1,
+                    physical_cpus_max: 2,
+                    logical_cpus: 1,
+                    logical_cpus_max: 2,
+                },
+                PerfLevel {
+                    physical_cpus: 1,
+                    physical_cpus_max: 1,
+                    logical_cpus: 1,
+                    logical_cpus_max: 1,
+                },
+            ])
+        );
+    }
 }

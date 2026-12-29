@@ -2142,6 +2142,7 @@ dependencies = [
  "libc",
  "objc",
  "sdl3",
+ "starnix",
 ]
 
 [[package]]
