@@ -16,6 +16,14 @@ use clap::Args;
 const SCHEMA_VERSION: u32 = 1;
 const ROSEMARY_DEVICE: &str = "/dev/rosemary";
 const ROSEMARY_ABI_VERSION: u32 = 1;
+const ROSEMARY_DKMS_VERSION: &str = "1";
+const ROSEMARY_DKMS_TREE: &str = "/var/lib/dkms/rosemary";
+const ROSEMARY_DKMS_SRC_CONF: &str = "/usr/src/rosemary-1/dkms.conf";
+const MODULES_LOAD_DIRS: &[&str] = &[
+    "/etc/modules-load.d",
+    "/run/modules-load.d",
+    "/usr/lib/modules-load.d",
+];
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const ROSEMARY_INFO_KPTI: u64 = 1 << 0;
 
@@ -740,7 +748,7 @@ fn diagnose(probe: &dyn Probe, options: &Options) -> Report {
     let checks = vec![
         // 1. Platform & Kernel
         check_platform_host(probe, &os, &arch, kernel.as_deref()),
-        check_dev_rosemary(probe, &os, &arch),
+        check_dev_rosemary(probe, &os, &arch, kernel.as_deref()),
         // 2. Graphics / Metal-over-Vulkan
         check_vulkan_icds(probe, &os),
         check_vulkan_loader(probe, &os),
@@ -805,7 +813,282 @@ fn check_platform_host(probe: &dyn Probe, os: &str, arch: &str, kernel: Option<&
     }
 }
 
-fn check_dev_rosemary(probe: &dyn Probe, os: &str, arch: &str) -> Check {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KernelCompiler {
+    Unknown,
+    Gcc,
+    Clang { lld: bool },
+}
+
+fn extract_proc_version_compiler(proc_version: &str) -> Option<&str> {
+    // Format: "Linux version <rel> (<by>@<host>) (<compiler>) <uts_version>"
+    let mut depth = 0usize;
+    let mut group_idx = 0usize;
+    let mut start = None;
+    for (idx, ch) in proc_version.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    group_idx += 1;
+                    if group_idx == 2 {
+                        start = Some(idx + 1);
+                    }
+                }
+                depth += 1;
+            }
+            ')' => {
+                if depth == 0 {
+                    continue;
+                }
+                depth -= 1;
+                if depth == 0 && group_idx == 2 {
+                    return start.map(|s| &proc_version[s..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn detect_kernel_compiler(probe: &dyn Probe, kernel: Option<&str>) -> KernelCompiler {
+    if let Some(rel) = kernel {
+        let base = PathBuf::from(format!("/lib/modules/{rel}/build"));
+        for candidate in [base.join("include/config/auto.conf"), base.join(".config")] {
+            if let Some(contents) = probe.read_to_string(&candidate) {
+                let mut is_clang = false;
+                let mut is_gcc = false;
+                let mut is_lld = false;
+                for line in contents.lines() {
+                    match line.trim() {
+                        "CONFIG_CC_IS_CLANG=y" => is_clang = true,
+                        "CONFIG_CC_IS_GCC=y" => is_gcc = true,
+                        "CONFIG_LD_IS_LLD=y" => is_lld = true,
+                        _ => {}
+                    }
+                }
+                if is_clang {
+                    return KernelCompiler::Clang { lld: is_lld };
+                }
+                if is_gcc {
+                    return KernelCompiler::Gcc;
+                }
+            }
+        }
+    }
+
+    if let Some(proc_version) = probe.read_to_string(Path::new("/proc/version"))
+        && let Some(compiler) = extract_proc_version_compiler(&proc_version)
+    {
+        let lower = compiler.to_ascii_lowercase();
+        if lower.contains("clang") {
+            let lld = compiler.contains("LLD") || lower.contains("ld.lld");
+            return KernelCompiler::Clang { lld };
+        }
+        if lower.contains("gcc") {
+            return KernelCompiler::Gcc;
+        }
+    }
+
+    KernelCompiler::Unknown
+}
+
+fn is_rosemary_module_installed(probe: &dyn Probe, kernel: Option<&str>) -> bool {
+    let Some(rel) = kernel else {
+        return false;
+    };
+    let dep_path = PathBuf::from(format!("/lib/modules/{rel}/modules.dep"));
+    let Some(contents) = probe.read_to_string(&dep_path) else {
+        return false;
+    };
+    contents.lines().any(|line| {
+        let Some(module_path) = line.split(':').next().map(str::trim) else {
+            return false;
+        };
+        let Some(file_name) = Path::new(module_path).file_name().and_then(OsStr::to_str) else {
+            return false;
+        };
+        file_name == "rosemary.ko" || file_name.starts_with("rosemary.ko.")
+    })
+}
+
+fn has_modules_load_entry(probe: &dyn Probe) -> bool {
+    for dir in MODULES_LOAD_DIRS {
+        let Some(entries) = probe.read_dir_entries(Path::new(dir)) else {
+            continue;
+        };
+        for entry in entries {
+            if !entry.name.ends_with(".conf")
+                || !matches!(entry.kind, EntryKind::File | EntryKind::Symlink)
+            {
+                continue;
+            }
+            let Some(contents) = probe.read_to_string(&entry.path) else {
+                continue;
+            };
+            if contents.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with('#')
+                    && !trimmed.starts_with(';')
+                    && trimmed == "rosemary"
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_missing_rosemary_device(probe: &dyn Probe, kernel: Option<&str>) -> Check {
+    let module_installed = is_rosemary_module_installed(probe, kernel);
+    let autoload_configured = has_modules_load_entry(probe);
+
+    if module_installed {
+        let kernel_label = kernel.unwrap_or("the running kernel");
+        let mut details = vec![
+            "Darwin arm64 code needs TPIDRRO_EL0 persistence from kernel/linux/rosemary.ko"
+                .to_string(),
+            format!("rosemary module is installed for {kernel_label} in modules.dep"),
+        ];
+        if !autoload_configured {
+            details.push("no rosemary entry found in modules-load.d".to_string());
+        }
+        let hint = if autoload_configured {
+            "Load the module: sudo modprobe rosemary (check dmesg if loading fails)".to_string()
+        } else {
+            "Load the module: sudo modprobe rosemary (auto-load on boot: echo rosemary | sudo tee /etc/modules-load.d/rosemary.conf)".to_string()
+        };
+        return Check {
+            id: "platform.dev_rosemary",
+            category: CAT_PLATFORM,
+            name: "Kernel module (/dev/rosemary)",
+            status: Status::Warn,
+            summary: format!(
+                "{ROSEMARY_DEVICE} not found (rosemary module installed for {kernel_label} but not loaded; native arm64 disabled; x86-64 emulation still works)"
+            ),
+            detail: Some(details.join("; ")),
+            hint: Some(hint),
+        };
+    }
+
+    let headers_missing = kernel.is_some_and(|rel| {
+        let mod_root = PathBuf::from(format!("/lib/modules/{rel}"));
+        probe.stat_path(&mod_root).is_some()
+            && !probe
+                .stat_path(&mod_root.join("build"))
+                .is_some_and(|info| info.resolved_kind == Some(EntryKind::Dir))
+    });
+    let compiler = detect_kernel_compiler(probe, kernel);
+    let dkms_installed = probe.find_in_path("dkms").is_some();
+    let dkms_registered = probe.stat_path(Path::new(ROSEMARY_DKMS_TREE)).is_some()
+        || probe.stat_path(Path::new(ROSEMARY_DKMS_SRC_CONF)).is_some();
+
+    let mut details = vec![
+        "Darwin arm64 code needs TPIDRRO_EL0 persistence from kernel/linux/rosemary.ko".to_string(),
+    ];
+    if let Some(rel) = kernel
+        && headers_missing
+    {
+        details.push(format!(
+            "kernel headers missing at /lib/modules/{rel}/build"
+        ));
+    }
+
+    let mut missing_llvm_tools: Vec<&'static str> = Vec::new();
+    match compiler {
+        KernelCompiler::Clang { lld } => {
+            if probe.find_in_path("clang").is_none() {
+                missing_llvm_tools.push("clang");
+            }
+            if lld && probe.find_in_path("ld.lld").is_none() {
+                missing_llvm_tools.push("ld.lld");
+            }
+            let toolchain = if lld { "LLVM=1" } else { "CC=clang" };
+            let compiler_label = if lld { "clang/LLD" } else { "clang" };
+            details.push(format!(
+                "kernel built with {compiler_label} (kernel/linux/Makefile auto-selects {toolchain})"
+            ));
+            if !missing_llvm_tools.is_empty() {
+                details.push(format!(
+                    "missing build tool(s) in PATH: {}",
+                    missing_llvm_tools.join(", ")
+                ));
+            }
+        }
+        KernelCompiler::Gcc | KernelCompiler::Unknown => {}
+    }
+
+    if dkms_registered {
+        match kernel {
+            Some(rel) => details.push(format!(
+                "rosemary DKMS source is registered but not built for kernel {rel}"
+            )),
+            None => details.push(
+                "rosemary DKMS source is registered but not built for this kernel".to_string(),
+            ),
+        }
+    } else if !dkms_installed {
+        details.push("dkms not found in PATH".to_string());
+    }
+
+    let headers_prefix = match kernel {
+        Some(rel) if headers_missing => format!("Install kernel headers for {rel}, then "),
+        _ => String::new(),
+    };
+    let autoload_clause = if autoload_configured {
+        ""
+    } else {
+        "; auto-load on boot: echo rosemary | sudo tee /etc/modules-load.d/rosemary.conf"
+    };
+
+    let mut hint = if dkms_registered {
+        format!(
+            "{headers_prefix}rebuild via DKMS: sudo dkms install rosemary/{ROSEMARY_DKMS_VERSION} && sudo modprobe rosemary{autoload_clause}"
+        )
+    } else if dkms_installed {
+        format!(
+            "{headers_prefix}install via DKMS: sudo cp -r kernel/linux /usr/src/rosemary-{ROSEMARY_DKMS_VERSION} && sudo dkms install rosemary/{ROSEMARY_DKMS_VERSION} && sudo modprobe rosemary{autoload_clause} (or one-off: make -C kernel/linux && sudo insmod kernel/linux/rosemary.ko)"
+        )
+    } else {
+        format!(
+            "{headers_prefix}install dkms and register kernel/linux (sudo cp -r kernel/linux /usr/src/rosemary-{ROSEMARY_DKMS_VERSION} && sudo dkms install rosemary/{ROSEMARY_DKMS_VERSION} && sudo modprobe rosemary{autoload_clause}), or build once: make -C kernel/linux && sudo insmod kernel/linux/rosemary.ko"
+        )
+    };
+    if headers_prefix.is_empty()
+        && let Some(first) = hint.get_mut(0..1)
+    {
+        first.make_ascii_uppercase();
+    }
+
+    if let KernelCompiler::Clang { lld } = compiler {
+        if !missing_llvm_tools.is_empty() {
+            hint.push_str(&format!(
+                "; clang-built kernel requires installing {}",
+                missing_llvm_tools.join(" and ")
+            ));
+        } else {
+            let toolchain = if lld { "LLVM=1" } else { "CC=clang" };
+            hint.push_str(&format!(
+                "; clang-built kernel detected (kernel/linux/Makefile auto-selects {toolchain})"
+            ));
+        }
+    }
+
+    Check {
+        id: "platform.dev_rosemary",
+        category: CAT_PLATFORM,
+        name: "Kernel module (/dev/rosemary)",
+        status: Status::Warn,
+        summary: format!(
+            "{ROSEMARY_DEVICE} not found (native arm64 disabled; x86-64 emulation still works)"
+        ),
+        detail: Some(details.join("; ")),
+        hint: Some(hint),
+    }
+}
+
+fn check_dev_rosemary(probe: &dyn Probe, os: &str, arch: &str, kernel: Option<&str>) -> Check {
     if os != "linux" {
         return Check {
             id: "platform.dev_rosemary",
@@ -888,23 +1171,7 @@ fn check_dev_rosemary(probe: &dyn Probe, os: &str, arch: &str) -> Check {
                 hint: None,
             }
         }
-        DeviceProbe::Missing => Check {
-            id: "platform.dev_rosemary",
-            category: CAT_PLATFORM,
-            name: "Kernel module (/dev/rosemary)",
-            status: Status::Warn,
-            summary: format!(
-                "{ROSEMARY_DEVICE} not found (native arm64 disabled; x86-64 emulation still works)"
-            ),
-            detail: Some(
-                "Darwin arm64 code needs TPIDRRO_EL0 persistence from kernel/linux/rosemary.ko"
-                    .to_string(),
-            ),
-            hint: Some(
-                "Build and load the kernel module: make -C kernel/linux && sudo insmod kernel/linux/rosemary.ko (or via DKMS: sudo modprobe rosemary)"
-                    .to_string(),
-            ),
-        },
+        DeviceProbe::Missing => check_missing_rosemary_device(probe, kernel),
         DeviceProbe::PermissionDenied {
             readable,
             writable,
@@ -929,7 +1196,7 @@ fn check_dev_rosemary(probe: &dyn Probe, os: &str, arch: &str) -> Check {
                         .to_string(),
                 ),
                 hint: Some(
-                    "Add a udev rule: SUBSYSTEM==\"misc\", KERNEL==\"rosemary\", MODE=\"0666\" (then reload with sudo udevadm control --reload-rules && sudo udevadm trigger /dev/rosemary), or temporarily: sudo chmod 0666 /dev/rosemary"
+                    "Add /etc/udev/rules.d/99-rosemary.rules with: SUBSYSTEM==\"misc\", KERNEL==\"rosemary\", MODE=\"0666\" (then reload with sudo udevadm control --reload-rules && sudo udevadm trigger /dev/rosemary), or temporarily: sudo chmod 0666 /dev/rosemary"
                         .to_string(),
                 ),
             }
@@ -3070,11 +3337,14 @@ GPU0:
     fn dev_rosemary_checks_cover_aarch64_permissions_kpti_abi_missing_and_x86_64_info() {
         let mut probe = MockProbe::healthy_linux_aarch64();
 
-        // Missing -> Warn with kernel module build/load hint.
+        // Missing -> Warn with kernel module build/DKMS hint.
         probe.device = Some(DeviceProbe::Missing);
-        let c = check_dev_rosemary(&probe, "linux", "aarch64");
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
         assert_eq!(c.status, Status::Warn);
-        assert!(c.hint.as_deref().unwrap().contains("rosemary.ko"));
+        let hint = c.hint.as_deref().unwrap();
+        assert!(hint.contains("rosemary.ko"));
+        assert!(hint.contains("dkms install rosemary/1"));
+        assert!(hint.contains("/etc/modules-load.d/rosemary.conf"));
 
         // Permission denied -> Fail with udev rule hint.
         probe.device = Some(DeviceProbe::PermissionDenied {
@@ -3082,18 +3352,19 @@ GPU0:
             writable: false,
             mode: Some(0o644),
         });
-        let c = check_dev_rosemary(&probe, "linux", "aarch64");
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
         assert_eq!(c.status, Status::Fail);
         assert!(c.summary.contains("readable only"));
         assert!(c.summary.contains("0644"));
         assert!(c.hint.as_deref().unwrap().contains("KERNEL==\"rosemary\""));
+        assert!(c.hint.as_deref().unwrap().contains("99-rosemary.rules"));
 
         // KPTI active -> Warn.
         probe.device = Some(DeviceProbe::Accessible {
             abi_version: Some(1),
             kpti: Some(true),
         });
-        let c = check_dev_rosemary(&probe, "linux", "aarch64");
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
         assert_eq!(c.status, Status::Warn);
         assert!(c.summary.contains("KPTI"));
 
@@ -3102,23 +3373,145 @@ GPU0:
             abi_version: Some(2),
             kpti: Some(false),
         });
-        let c = check_dev_rosemary(&probe, "linux", "aarch64");
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
         assert_eq!(c.status, Status::Warn);
         assert!(c.summary.contains("ABI v2"));
 
         // Not a character device -> Fail.
         probe.device = Some(DeviceProbe::NotACharDevice);
-        let c = check_dev_rosemary(&probe, "linux", "aarch64");
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
         assert_eq!(c.status, Status::Fail);
 
         // x86_64 Linux -> Info.
-        let c = check_dev_rosemary(&probe, "linux", "x86_64");
+        let c = check_dev_rosemary(&probe, "linux", "x86_64", probe.kernel.as_deref());
         assert_eq!(c.status, Status::Info);
         assert!(c.summary.contains("x86_64"));
 
         // macOS -> Info.
-        let c = check_dev_rosemary(&probe, "macos", "aarch64");
+        let c = check_dev_rosemary(&probe, "macos", "aarch64", probe.kernel.as_deref());
         assert_eq!(c.status, Status::Info);
+    }
+
+    #[test]
+    fn dev_rosemary_missing_detects_installed_module_and_autoload_state() {
+        let mut probe = MockProbe::healthy_linux_aarch64();
+        probe.kernel = Some("7.4.0-aurora26".into());
+        probe.device = Some(DeviceProbe::Missing);
+
+        // Unrelated module name must not trigger the installed-module path.
+        probe.files.insert(
+            PathBuf::from("/lib/modules/7.4.0-aurora26/modules.dep"),
+            "updates/dkms/rosemary_other.ko.zst:\n".into(),
+        );
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
+        assert!(!c.summary.contains("installed"));
+
+        // Compressed DKMS module installed, but not loaded and no modules-load.d entry.
+        probe.files.insert(
+            PathBuf::from("/lib/modules/7.4.0-aurora26/modules.dep"),
+            "kernel/fs/ext4/ext4.ko.zst:\nupdates/dkms/rosemary.ko.zst:\n".into(),
+        );
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.summary.contains("installed for 7.4.0-aurora26"));
+        let hint = c.hint.as_deref().unwrap();
+        assert!(hint.contains("sudo modprobe rosemary"));
+        assert!(hint.contains("/etc/modules-load.d/rosemary.conf"));
+        assert!(
+            c.detail
+                .as_deref()
+                .unwrap()
+                .contains("no rosemary entry found in modules-load.d")
+        );
+
+        // With modules-load.d entry configured, hint focuses on loading and dmesg.
+        probe.add_dir_entry("/etc/modules-load.d", "rosemary.conf", EntryKind::File);
+        probe.files.insert(
+            PathBuf::from("/etc/modules-load.d/rosemary.conf"),
+            "# autoload rosemary\nrosemary\n".into(),
+        );
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
+        let hint = c.hint.as_deref().unwrap();
+        assert!(hint.contains("sudo modprobe rosemary"));
+        assert!(!hint.contains("modules-load.d"));
+    }
+
+    #[test]
+    fn dev_rosemary_missing_detects_clang_kernel_and_missing_tools() {
+        let mut probe = MockProbe::healthy_linux_aarch64();
+        probe.kernel = Some("7.4.0-aurora26".into());
+        probe.device = Some(DeviceProbe::Missing);
+        probe.set_binary("dkms", "/usr/bin/dkms");
+        probe.set_binary("clang", "/usr/bin/clang");
+        probe.set_binary("ld.lld", "/usr/bin/ld.lld");
+        probe.set_dir("/lib/modules/7.4.0-aurora26", false, 0o755, 0, (1, 60));
+        probe.set_dir(
+            "/lib/modules/7.4.0-aurora26/build",
+            false,
+            0o755,
+            0,
+            (1, 61),
+        );
+        probe.files.insert(
+            PathBuf::from("/lib/modules/7.4.0-aurora26/build/include/config/auto.conf"),
+            "CONFIG_CC_IS_CLANG=y\nCONFIG_LD_IS_LLD=y\n".into(),
+        );
+
+        // Clang+LLD kernel with clang & ld.lld present.
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
+        assert_eq!(c.status, Status::Warn);
+        let detail = c.detail.as_deref().unwrap();
+        let hint = c.hint.as_deref().unwrap();
+        assert!(detail.contains("clang/LLD"));
+        assert!(detail.contains("LLVM=1"));
+        assert!(hint.contains("LLVM=1"));
+        assert!(hint.contains("sudo dkms install rosemary/1"));
+
+        // Missing ld.lld on clang/LLD kernel -> calls out ld.lld specifically.
+        probe.binaries.remove("ld.lld");
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
+        assert!(c.detail.as_deref().unwrap().contains("ld.lld"));
+        assert!(c.hint.as_deref().unwrap().contains("installing ld.lld"));
+
+        // Clang without LLD (GNU ld) -> recommends CC=clang and does not require ld.lld.
+        probe.files.insert(
+            PathBuf::from("/lib/modules/7.4.0-aurora26/build/include/config/auto.conf"),
+            "CONFIG_CC_IS_CLANG=y\nCONFIG_LD_IS_BFD=y\n".into(),
+        );
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
+        assert!(c.detail.as_deref().unwrap().contains("CC=clang"));
+        assert!(!c.hint.as_deref().unwrap().contains("ld.lld"));
+
+        // Fallback to /proc/version (with nested parens) when headers are absent.
+        probe.files.clear();
+        probe
+            .paths
+            .remove(&PathBuf::from("/lib/modules/7.4.0-aurora26/build"));
+        probe.set_dir(ROSEMARY_DKMS_TREE, false, 0o755, 0, (1, 62));
+        probe.files.insert(
+            PathBuf::from("/proc/version"),
+            "Linux version 7.4.0-aurora26 (aurora@aurora) (clang version 22.1.6 (https://github.com/llvm/llvm-project abc), LLD 22.1.6 (https://github.com/llvm/llvm-project abc)) #1 SMP PREEMPT_DYNAMIC".into(),
+        );
+        let c = check_dev_rosemary(&probe, "linux", "aarch64", probe.kernel.as_deref());
+        let detail = c.detail.as_deref().unwrap();
+        let hint = c.hint.as_deref().unwrap();
+        assert!(detail.contains("kernel headers missing"));
+        assert!(detail.contains("DKMS source is registered"));
+        assert!(
+            hint.starts_with("Install kernel headers for 7.4.0-aurora26, then rebuild via DKMS")
+        );
+        assert!(hint.contains("installing ld.lld"));
+
+        // GCC kernel with "clang" in the release string must not false-positive.
+        probe.files.insert(
+            PathBuf::from("/proc/version"),
+            "Linux version 7.4.0-clang-test (builder@host) (gcc (GCC) 15.1.0, GNU ld 2.44) #1 SMP"
+                .into(),
+        );
+        assert_eq!(
+            detect_kernel_compiler(&probe, Some("7.4.0-clang-test")),
+            KernelCompiler::Gcc
+        );
     }
 
     #[test]
