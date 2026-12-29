@@ -124,12 +124,27 @@ make -C kernel/linux
 sudo insmod kernel/linux/rosemary.ko
 ```
 
-Or install it through DKMS, so that kernel updates rebuild it (and Secure Boot hosts sign it with the DKMS key):
+`kernel/linux/Makefile` detects clang-built kernels (`CONFIG_CC_IS_CLANG=y`) from the target kernel headers and
+selects `LLVM=1` (when linked with `ld.lld`) or `CC=clang` automatically, while preserving default GCC builds
+and explicit `LLVM=...` or `CC=...` overrides. Clang-built kernels require `clang` (and `lld` for `LLVM=1`).
+
+Or install it through DKMS so kernel updates rebuild it automatically (and Secure Boot hosts sign it with the
+DKMS key), and configure `modules-load.d` so it loads on boot:
 
 ```sh
+make -C kernel/linux clean
 sudo cp -r kernel/linux /usr/src/rosemary-1
 sudo dkms install rosemary/1
 sudo modprobe rosemary
+echo rosemary | sudo tee /etc/modules-load.d/rosemary.conf
+```
+
+The module registers `/dev/rosemary` with mode `0666` so unprivileged users can open it. If your distribution's
+udev policy restricts `misc` device permissions, add a udev rule:
+
+```sh
+echo 'SUBSYSTEM=="misc", KERNEL=="rosemary", MODE="0666"' | sudo tee /etc/udev/rules.d/99-rosemary.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger /dev/rosemary
 ```
 
 Rosemary checks the module on start-up, before it picks a backend: it sets a value and reads it back after a
