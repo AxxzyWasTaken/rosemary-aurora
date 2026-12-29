@@ -10,6 +10,7 @@ exports.workspace = true
 objc.workspace = true
 corefoundation.workspace = true
 sdl3.workspace = true
+starnix.workspace = true
 libc.workspace = true
 
 [lints]

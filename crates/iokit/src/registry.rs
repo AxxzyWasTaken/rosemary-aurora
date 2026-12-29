@@ -24,6 +24,65 @@ const BAD_ARGUMENT: IOReturn = 0xe000_02c2u32 as i32;
 /// `io_name_t` buffer length in `<IOKit/IOTypes.h>`.
 const IO_NAME_LEN: usize = 128;
 
+/// Synthetic `io_service_t` for the root `IOPlatformExpertDevice` entry.
+/// Kept disjoint from positive SDL joystick instance ids, `ROOT_POWER_DOMAIN`,
+/// and iterator handles (`0x8000_0000+`).
+const PLATFORM_EXPERT_DEVICE: IoObject = 0x504c_4154;
+
+const DEFAULT_MODEL: &str = "Mac15,3";
+const PLATFORM_EXPERT_CLASS: &str = "IOPlatformExpertDevice";
+const ROOT_POWER_DOMAIN_CLASS: &str = "IOPMrootDomain";
+const HID_DEVICE_CLASS: &str = "IOHIDDevice";
+const ITERATOR_CLASS: &str = "OSIterator";
+
+fn platform_model() -> String {
+    std::env::var("ROSEMARY_DARWIN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
+}
+
+fn platform_uuid() -> Option<String> {
+    starnix::system::host_uuid().map(starnix::system::format_uuid_upper)
+}
+
+/// Deterministic 10-character uppercase alphanumeric serial derived from
+/// `host_uuid`, matching Apple silicon serial syntax (e.g. `Mac15,3`).
+// FIXME (ACCURACY): Non-macOS hosts do not expose an unprivileged hardware
+// serial number (`/sys/class/dmi/id/product_serial` is root-only on Linux).
+// Derive a stable per-host synthetic serial from `host_uuid` so callers
+// querying `IOPlatformSerialNumber` receive a consistent machine identifier
+// across runs instead of a missing property.
+fn platform_serial_number() -> Option<String> {
+    starnix::system::host_uuid().map(derive_serial_number)
+}
+
+fn derive_serial_number(uuid: [u8; 16]) -> String {
+    // 32-symbol uppercase alphanumeric alphabet (5 bits per character).
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKLMNPQRSTVWXY";
+    const SERIAL_LEN: usize = 10;
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    const MIX_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const MIX_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
+
+    let mut state = FNV_OFFSET;
+    for &byte in b"rosemary:IOPlatformSerialNumber:".iter().chain(&uuid) {
+        state ^= u64::from(byte);
+        state = state.wrapping_mul(FNV_PRIME);
+    }
+    // SplitMix64 finalizer so every output character depends on all UUID bytes.
+    state ^= state >> 30;
+    state = state.wrapping_mul(MIX_MUL_1);
+    state ^= state >> 27;
+    state = state.wrapping_mul(MIX_MUL_2);
+    state ^= state >> 31;
+
+    let mut out = String::with_capacity(SERIAL_LEN);
+    for i in 0..SERIAL_LEN {
+        let index = ((state >> (i * 5)) & 0x1f) as usize;
+        out.push(ALPHABET[index] as char);
+    }
+    out
+}
+
 /// Iterator handles are kept separate from the positive SDL instance ids used
 /// as synthetic `io_service_t`s.
 static NEXT_ITERATOR: AtomicU32 = AtomicU32::new(0x8000_0000);
@@ -110,6 +169,31 @@ unsafe fn consume(matching: CFTypeRef) {
     }
 }
 
+unsafe fn platform_matches(get: impl Fn(&[u8]) -> CFTypeRef) -> bool {
+    for key in [
+        b"VendorID".as_slice(),
+        b"ProductID".as_slice(),
+        b"DeviceUsagePage".as_slice(),
+        b"DeviceUsage".as_slice(),
+        b"BSD Name".as_slice(),
+    ] {
+        if !get(key).is_null() {
+            return false;
+        }
+    }
+    if let Some(id) = unsafe { collections::number(get(b"IORegistryEntryID")) }
+        && id.as_i64() != PLATFORM_EXPERT_DEVICE as i64
+    {
+        return false;
+    }
+    if let Some(name) = unsafe { corefoundation::string::as_string(get(b"IONameMatch")) }
+        && name.utf8() != platform_model().as_bytes()
+    {
+        return false;
+    }
+    true
+}
+
 unsafe fn matching_services(matching: CFTypeRef) -> Vec<u32> {
     if matching.is_null() {
         return crate::api::services();
@@ -120,43 +204,56 @@ unsafe fn matching_services(matching: CFTypeRef) -> Vec<u32> {
         unsafe { corefoundation::api::CFRelease(key) };
         value
     };
+    let mut matched = Vec::new();
     let provider = get(b"IOProviderClass");
-    if let Some(provider) = unsafe { corefoundation::string::as_string(provider) }
-        && ![b"IOHIDDevice".as_slice(), b"IOHIDDevice2".as_slice()]
-            .contains(&provider.utf8().as_slice())
+    if let Some(provider) = unsafe { corefoundation::string::as_string(provider) } {
+        let class = provider.utf8();
+        if class.as_slice() == PLATFORM_EXPERT_CLASS.as_bytes() {
+            if unsafe { platform_matches(get) } {
+                matched.push(PLATFORM_EXPERT_DEVICE);
+            }
+            return matched;
+        }
+        if ![b"IOHIDDevice".as_slice(), b"IOHIDDevice2".as_slice()].contains(&class.as_slice()) {
+            return Vec::new();
+        }
+    } else if (!get(b"IORegistryEntryID").is_null() || !get(b"IONameMatch").is_null())
+        && unsafe { platform_matches(get) }
     {
-        return Vec::new();
+        matched.push(PLATFORM_EXPERT_DEVICE);
     }
-    crate::hid::Device::discover()
-        .into_iter()
-        .filter(|device| {
-            for (key, actual) in [
-                (b"IORegistryEntryID".as_slice(), device.id as i64),
-                (b"VendorID".as_slice(), device.vendor as i64),
-                (b"ProductID".as_slice(), device.product as i64),
-                (
-                    b"DeviceUsagePage".as_slice(),
-                    device.elements[0].page as i64,
-                ),
-                (b"DeviceUsage".as_slice(), device.elements[0].usage as i64),
-            ] {
-                if let Some(value) = unsafe { collections::number(get(key)) }
-                    && value.as_i64() != actual
-                {
-                    return false;
+    matched.extend(
+        crate::hid::Device::discover()
+            .into_iter()
+            .filter(|device| {
+                for (key, actual) in [
+                    (b"IORegistryEntryID".as_slice(), device.id as i64),
+                    (b"VendorID".as_slice(), device.vendor as i64),
+                    (b"ProductID".as_slice(), device.product as i64),
+                    (
+                        b"DeviceUsagePage".as_slice(),
+                        device.elements[0].page as i64,
+                    ),
+                    (b"DeviceUsage".as_slice(), device.elements[0].usage as i64),
+                ] {
+                    if let Some(value) = unsafe { collections::number(get(key)) }
+                        && value.as_i64() != actual
+                    {
+                        return false;
+                    }
                 }
-            }
-            for key in [b"IONameMatch".as_slice(), b"BSD Name".as_slice()] {
-                if let Some(value) = unsafe { corefoundation::string::as_string(get(key)) }
-                    && value.utf8() != device.name.as_bytes()
-                {
-                    return false;
+                for key in [b"IONameMatch".as_slice(), b"BSD Name".as_slice()] {
+                    if let Some(value) = unsafe { corefoundation::string::as_string(get(key)) }
+                        && value.utf8() != device.name.as_bytes()
+                    {
+                        return false;
+                    }
                 }
-            }
-            true
-        })
-        .map(|d| d.id)
-        .collect()
+                true
+            })
+            .map(|d| d.id),
+    );
+    matched
 }
 
 /// `kern_return_t IOServiceGetMatchingServices(port, matching, io_iterator_t *)`.
@@ -253,8 +350,17 @@ pub unsafe extern "C" fn IOObjectIsEqualTo(a: IoObject, b: IoObject) -> u32 {
 }
 
 /// `io_registry_entry_t IORegistryEntryFromPath(port, const io_string_t path)`.
-pub unsafe extern "C" fn IORegistryEntryFromPath(_port: u32, _path: *const c_char) -> IoObject {
-    0
+pub unsafe extern "C" fn IORegistryEntryFromPath(_port: u32, path: *const c_char) -> IoObject {
+    // SAFETY: the caller's obligation; null or a NUL-terminated path.
+    let Some(bytes) = (unsafe { corefoundation::string::cstr_bytes(path) }) else {
+        return 0;
+    };
+    // On macOS, the root of both the IOService and IODeviceTree planes is the
+    // IOPlatformExpertDevice entry.
+    match bytes {
+        b"IOService:/" | b"IODeviceTree:/" => PLATFORM_EXPERT_DEVICE,
+        _ => 0,
+    }
 }
 
 pub unsafe extern "C" fn IORegistryEntryGetParentEntry(
@@ -288,12 +394,16 @@ pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_ch
     if name.is_null() {
         return BAD_ARGUMENT;
     }
-    let Some(device) = crate::api::device_for_service(entry) else {
+    let text = if entry == PLATFORM_EXPERT_DEVICE {
+        platform_model()
+    } else if let Some(device) = crate::api::device_for_service(entry) {
+        device.name.clone()
+    } else {
         // SAFETY: `io_name_t` is a writable 128-byte char buffer.
         unsafe { name.write(0) };
         return NO_DEVICE;
     };
-    let bytes = device.name.as_bytes();
+    let bytes = text.as_bytes();
     let len = bytes.len().min(IO_NAME_LEN - 1);
     // SAFETY: caller provides an `io_name_t` (`char[128]`).
     unsafe {
@@ -301,6 +411,62 @@ pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_ch
         name.add(len).write(0);
     }
     SUCCESS
+}
+
+fn platform_property(key: &[u8]) -> CFTypeRef {
+    match key {
+        b"IOPlatformUUID" => platform_uuid().map_or(std::ptr::null_mut(), |uuid| {
+            corefoundation::string::from_bytes(uuid.as_bytes(), false)
+        }),
+        b"IOPlatformSerialNumber" => platform_serial_number().map_or(std::ptr::null_mut(), |s| {
+            corefoundation::string::from_bytes(s.as_bytes(), false)
+        }),
+        b"model" => {
+            // macOS stores `IOPlatformExpertDevice`'s `model` as NUL-terminated CFData.
+            let mut bytes = platform_model().into_bytes();
+            bytes.push(0);
+            collections::new_data(bytes)
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+fn platform_properties() -> CFTypeRef {
+    let mut entries: Vec<(&[u8], CFTypeRef)> =
+        vec![(b"model".as_slice(), platform_property(b"model"))];
+    for key in [
+        b"IOPlatformUUID".as_slice(),
+        b"IOPlatformSerialNumber".as_slice(),
+    ] {
+        let value = platform_property(key);
+        if !value.is_null() {
+            entries.push((key, value));
+        }
+    }
+    let keys: Vec<_> = entries
+        .iter()
+        .map(|(key, _)| corefoundation::string::from_bytes(key, false))
+        .collect();
+    let pairs: Vec<_> = keys
+        .iter()
+        .zip(&entries)
+        .map(|(key, (_, value))| (*key, *value))
+        .collect();
+    let properties = collections::new_dictionary(
+        &pairs,
+        Policy::from_key_callbacks(),
+        Policy::from_type_callbacks(),
+        false,
+    );
+    for key in keys {
+        // SAFETY: the dictionary retained each key.
+        unsafe { corefoundation::api::CFRelease(key) };
+    }
+    for (_, value) in entries {
+        // SAFETY: the dictionary retained every property value.
+        unsafe { corefoundation::api::CFRelease(value) };
+    }
+    properties
 }
 
 fn property(device: &crate::hid::Device, key: &[u8]) -> CFTypeRef {
@@ -433,9 +599,13 @@ pub unsafe extern "C" fn IORegistryEntryCreateCFProperty(
     let key = unsafe { corefoundation::string::as_string(key) }
         .map(|s| s.utf8())
         .unwrap_or_default();
-    let value = crate::api::device_for_service(entry)
-        .map(|device| property(&device, &key))
-        .unwrap_or(std::ptr::null_mut());
+    let value = if entry == PLATFORM_EXPERT_DEVICE {
+        platform_property(&key)
+    } else {
+        crate::api::device_for_service(entry)
+            .map(|device| property(&device, &key))
+            .unwrap_or(std::ptr::null_mut())
+    };
     crate::trace_hid(format_args!(
         "IORegistryEntryCreateCFProperty entry={entry} key={} -> {}",
         String::from_utf8_lossy(&key),
@@ -467,16 +637,23 @@ pub unsafe extern "C" fn IORegistryEntryCreateCFProperties(
     _allocator: CFTypeRef,
     _options: u32,
 ) -> KernReturn {
-    let values = crate::api::device_for_service(entry).map(|device| registry_properties(&device));
+    let values = if entry == PLATFORM_EXPERT_DEVICE {
+        Some(platform_properties())
+    } else {
+        crate::api::device_for_service(entry).map(|device| registry_properties(&device))
+    };
     crate::trace_hid(format_args!(
         "IORegistryEntryCreateCFProperties entry={entry} -> {}",
         values.is_some()
     ));
     if let Some(values) = values {
-        if !properties.is_null() {
-            // SAFETY: an out parameter the caller sized.
-            unsafe { properties.write(values) };
+        if properties.is_null() {
+            // SAFETY: freshly created dictionary with no out-parameter to own it.
+            unsafe { corefoundation::api::CFRelease(values) };
+            return BAD_ARGUMENT;
         }
+        // SAFETY: an out parameter the caller sized.
+        unsafe { properties.write(values) };
         SUCCESS
     } else if !properties.is_null() {
         // SAFETY: an out parameter the caller sized.
@@ -638,11 +815,42 @@ pub unsafe extern "C" fn IORegistryEntryCreateIterator(
 }
 
 /// `boolean_t IOObjectConformsTo(io_object_t, const io_name_t className)`:
-/// reports HID classes for live controller services.
+/// reports class conformance for the platform expert, root power domain, and
+/// live HID controller services.
 pub unsafe extern "C" fn IOObjectConformsTo(object: IoObject, class: *const c_char) -> u32 {
-    let class = unsafe { corefoundation::string::cstr_bytes(class) };
-    (class.is_some_and(|c| c == b"IOHIDDevice" || c == b"IOHIDDevice2")
-        && crate::api::device_for_service(object).is_some()) as u32
+    let Some(class) = (unsafe { corefoundation::string::cstr_bytes(class) }) else {
+        return 0;
+    };
+    let is_service_base = matches!(class, b"IOService" | b"IORegistryEntry" | b"OSObject");
+    let conforms = match object {
+        0 => false,
+        PLATFORM_EXPERT_DEVICE => class == PLATFORM_EXPERT_CLASS.as_bytes() || is_service_base,
+        ROOT_POWER_DOMAIN => class == ROOT_POWER_DOMAIN_CLASS.as_bytes() || is_service_base,
+        id if crate::api::device_for_service(id).is_some() => {
+            matches!(class, b"IOHIDDevice" | b"IOHIDDevice2") || is_service_base
+        }
+        _ => false,
+    };
+    u32::from(conforms)
+}
+
+/// `CFStringRef IOObjectCopyClass(io_object_t)`.
+pub unsafe extern "C" fn IOObjectCopyClass(object: IoObject) -> CFTypeRef {
+    let class = match object {
+        0 => return std::ptr::null(),
+        PLATFORM_EXPERT_DEVICE => PLATFORM_EXPERT_CLASS,
+        ROOT_POWER_DOMAIN => ROOT_POWER_DOMAIN_CLASS,
+        id if ITERATORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id) =>
+        {
+            ITERATOR_CLASS
+        }
+        id if crate::api::device_for_service(id).is_some() => HID_DEVICE_CLASS,
+        _ => return std::ptr::null(),
+    };
+    corefoundation::string::from_bytes(class.as_bytes(), false)
 }
 
 /// `kIOReturnUnsupported`.
@@ -870,6 +1078,7 @@ exports::exports! {
         "IOBSDNameMatching" => IOBSDNameMatching,
         "IORegistryEntryCreateIterator" => IORegistryEntryCreateIterator,
         "IOObjectConformsTo" => IOObjectConformsTo,
+        "IOObjectCopyClass" => IOObjectCopyClass,
         "IOCreatePlugInInterfaceForService" => IOCreatePlugInInterfaceForService,
         "IODestroyPlugInInterface" => IODestroyPlugInInterface,
         "IORegisterForSystemPower" => IORegisterForSystemPower,
@@ -929,5 +1138,204 @@ mod tests {
             );
             assert_eq!(notifier, ROOT_POWER_DOMAIN);
         }
+    }
+
+    #[test]
+    fn platform_expert_is_reachable_by_path_and_matching() {
+        corefoundation::bootstrap();
+        unsafe {
+            assert_eq!(IORegistryEntryFromPath(0, std::ptr::null()), 0);
+            assert_eq!(
+                IORegistryEntryFromPath(0, c"IOService:/nonexistent".as_ptr()),
+                0
+            );
+
+            let from_service_root = IORegistryEntryFromPath(0, c"IOService:/".as_ptr());
+            let from_device_tree = IORegistryEntryFromPath(0, c"IODeviceTree:/".as_ptr());
+            assert_eq!(from_service_root, PLATFORM_EXPERT_DEVICE);
+            assert_eq!(from_device_tree, PLATFORM_EXPERT_DEVICE);
+
+            let matched = IOServiceGetMatchingService(
+                0,
+                IOServiceMatching(c"IOPlatformExpertDevice".as_ptr()),
+            );
+            assert_eq!(matched, PLATFORM_EXPERT_DEVICE);
+
+            let mut iterator = 0;
+            assert_eq!(
+                IOServiceGetMatchingServices(
+                    0,
+                    IOServiceMatching(c"IOPlatformExpertDevice".as_ptr()),
+                    &mut iterator,
+                ),
+                SUCCESS
+            );
+            assert_ne!(iterator, 0);
+            assert_eq!(IOIteratorNext(iterator), PLATFORM_EXPERT_DEVICE);
+            assert_eq!(IOIteratorNext(iterator), 0);
+            let iter_class = IOObjectCopyClass(iterator);
+            assert_eq!(
+                corefoundation::string::as_string(iter_class).map(|s| s.utf8()),
+                Some(ITERATOR_CLASS.as_bytes().to_vec())
+            );
+            corefoundation::api::CFRelease(iter_class);
+            assert_eq!(IOObjectRelease(iterator), SUCCESS);
+
+            let mut entry_id = 0u64;
+            assert_eq!(
+                IORegistryEntryGetRegistryEntryID(matched, &mut entry_id),
+                SUCCESS
+            );
+            assert_eq!(
+                IOServiceGetMatchingService(0, IORegistryEntryIDMatching(entry_id)),
+                PLATFORM_EXPERT_DEVICE
+            );
+
+            let model = platform_model();
+            let model_cstr = std::ffi::CString::new(model.as_str()).unwrap();
+            assert_eq!(
+                IOServiceGetMatchingService(0, IOServiceNameMatching(model_cstr.as_ptr())),
+                PLATFORM_EXPERT_DEVICE
+            );
+
+            let mut name = [0 as c_char; IO_NAME_LEN];
+            assert_eq!(IORegistryEntryGetName(matched, name.as_mut_ptr()), SUCCESS);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(name.as_ptr()).to_str().unwrap(),
+                model
+            );
+
+            assert_eq!(
+                IOObjectConformsTo(matched, c"IOPlatformExpertDevice".as_ptr()),
+                1
+            );
+            assert_eq!(IOObjectConformsTo(matched, c"IOService".as_ptr()), 1);
+            assert_eq!(IOObjectConformsTo(matched, c"IOHIDDevice".as_ptr()), 0);
+
+            let class = IOObjectCopyClass(matched);
+            assert_eq!(
+                corefoundation::string::as_string(class).map(|s| s.utf8()),
+                Some(PLATFORM_EXPERT_CLASS.as_bytes().to_vec())
+            );
+            corefoundation::api::CFRelease(class);
+
+            assert_eq!(IOObjectRelease(matched), SUCCESS);
+        }
+    }
+
+    #[test]
+    fn platform_expert_properties_are_stable_and_match_host_uuid() {
+        corefoundation::bootstrap();
+        unsafe {
+            let entry = IORegistryEntryFromPath(0, c"IOService:/".as_ptr());
+            assert_ne!(entry, 0);
+
+            let uuid_key = corefoundation::string::from_bytes(b"IOPlatformUUID", false);
+            let serial_key = corefoundation::string::from_bytes(b"IOPlatformSerialNumber", false);
+            let model_key = corefoundation::string::from_bytes(b"model", false);
+
+            let uuid_1 = IORegistryEntryCreateCFProperty(entry, uuid_key, std::ptr::null(), 0);
+            let uuid_2 = IORegistryEntrySearchCFProperty(
+                entry,
+                c"IOService".as_ptr(),
+                uuid_key,
+                std::ptr::null(),
+                0,
+            );
+            let serial_1 = IORegistryEntryCreateCFProperty(entry, serial_key, std::ptr::null(), 0);
+            let serial_2 = IORegistryEntryCreateCFProperty(entry, serial_key, std::ptr::null(), 0);
+            let model_val = IORegistryEntryCreateCFProperty(entry, model_key, std::ptr::null(), 0);
+
+            let expected_uuid =
+                starnix::system::host_uuid().map(starnix::system::format_uuid_upper);
+            match expected_uuid {
+                Some(expected) => {
+                    assert!(!uuid_1.is_null());
+                    let text_1 = corefoundation::string::as_string(uuid_1)
+                        .expect("IOPlatformUUID must be a CFString")
+                        .utf8();
+                    let text_2 = corefoundation::string::as_string(uuid_2)
+                        .expect("searched IOPlatformUUID must be a CFString")
+                        .utf8();
+                    assert_eq!(text_1, expected.as_bytes());
+                    assert_eq!(text_1, text_2);
+                    assert_eq!(text_1.len(), 36);
+
+                    assert!(!serial_1.is_null());
+                    let s1 = corefoundation::string::as_string(serial_1)
+                        .expect("IOPlatformSerialNumber must be a CFString")
+                        .utf8();
+                    let s2 = corefoundation::string::as_string(serial_2)
+                        .expect("repeated IOPlatformSerialNumber must be a CFString")
+                        .utf8();
+                    assert_eq!(s1, s2);
+                    assert_eq!(s1.len(), 10);
+                    assert!(
+                        s1.iter()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    );
+
+                    corefoundation::api::CFRelease(uuid_1);
+                    corefoundation::api::CFRelease(uuid_2);
+                    corefoundation::api::CFRelease(serial_1);
+                    corefoundation::api::CFRelease(serial_2);
+                }
+                None => {
+                    assert!(uuid_1.is_null());
+                    assert!(uuid_2.is_null());
+                    assert!(serial_1.is_null());
+                    assert!(serial_2.is_null());
+                }
+            }
+
+            assert!(!model_val.is_null());
+            let mut expected_model = platform_model().into_bytes();
+            expected_model.push(0);
+            assert_eq!(
+                collections::data(model_val).map(|b| b.as_slice()),
+                Some(expected_model.as_slice())
+            );
+            corefoundation::api::CFRelease(model_val);
+
+            let mut dict = std::ptr::null();
+            assert_eq!(
+                IORegistryEntryCreateCFProperties(entry, &mut dict, std::ptr::null(), 0),
+                SUCCESS
+            );
+            assert!(!dict.is_null());
+            assert!(!corefoundation::api::CFDictionaryGetValue(dict, model_key).is_null());
+            assert_eq!(
+                !corefoundation::api::CFDictionaryGetValue(dict, uuid_key).is_null(),
+                starnix::system::host_uuid().is_some()
+            );
+            assert_eq!(
+                !corefoundation::api::CFDictionaryGetValue(dict, serial_key).is_null(),
+                starnix::system::host_uuid().is_some()
+            );
+
+            corefoundation::api::CFRelease(dict);
+            corefoundation::api::CFRelease(uuid_key);
+            corefoundation::api::CFRelease(serial_key);
+            corefoundation::api::CFRelease(model_key);
+        }
+    }
+
+    #[test]
+    fn derived_serial_number_is_deterministic_and_sensitive_to_input() {
+        let a = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let mut b = a;
+        b[15] ^= 1;
+        let serial_a = derive_serial_number(a);
+        assert_eq!(serial_a, derive_serial_number(a));
+        assert_eq!(serial_a.len(), 10);
+        assert!(
+            serial_a
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        );
+        assert_ne!(serial_a, derive_serial_number(b));
     }
 }
