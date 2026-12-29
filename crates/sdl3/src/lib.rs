@@ -2254,14 +2254,15 @@ pub mod video {
 
     /// Cocoa can recognize a zoomed frame even without SDL's maximize flag.
     pub fn window_is_zoomed(window: Window) -> bool {
-        if window_flags(window) & flags::MAXIMIZED != 0 {
-            return true;
-        }
+        let maximized = window_flags(window) & flags::MAXIMIZED != 0;
         #[cfg(target_os = "macos")]
-        if crate::cocoa::is_zoomed(window) {
-            return true;
+        {
+            maximized || crate::cocoa::is_zoomed(window)
         }
-        false
+        #[cfg(not(target_os = "macos"))]
+        {
+            maximized
+        }
     }
 
     /// `SDL_GLAttr`, in declaration order - the enum has no assigned values, so
@@ -4333,7 +4334,8 @@ pub mod video {
         let window = match crate::desktop::active() {
             true => crate::desktop::create_window(title, width, height, flags, None)?,
             false => {
-                let (width, height) = guest_to_host_size_on_display(primary_display(), width, height);
+                let (width, height) =
+                    guest_to_host_size_on_display(primary_display(), width, height);
                 create_native_window(title, width, height, flags)?
             }
         };
@@ -5061,8 +5063,16 @@ pub mod video {
             return false;
         };
         let inv = 1.0 / window_point_scale(window);
-        let width = if width > 0 { scale_dim(width, inv) } else { width };
-        let height = if height > 0 { scale_dim(height, inv) } else { height };
+        let width = if width > 0 {
+            scale_dim(width, inv)
+        } else {
+            width
+        };
+        let height = if height > 0 {
+            scale_dim(height, inv)
+        } else {
+            height
+        };
         // SAFETY: a window this crate created.
         unsafe { f(window, width, height) }
     }
@@ -5609,8 +5619,7 @@ pub mod video {
         let f = api()?.SDL_GetDisplayUsableBounds?;
         let mut rect = Rect::default();
         // SAFETY: a display id and a writable rect.
-        unsafe { f(display, &mut rect) }
-            .then(|| scale_rect(rect, display_point_scale(display)))
+        unsafe { f(display, &mut rect) }.then(|| scale_rect(rect, display_point_scale(display)))
     }
 
     /// As [`window_pixel_density`], for a display with no window on it.
@@ -5784,7 +5793,10 @@ pub mod video {
         if (factor - 1.0).abs() < f64::EPSILON {
             return (x, y);
         }
-        ((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32)
+        (
+            (f64::from(x) * factor) as f32,
+            (f64::from(y) * factor) as f32,
+        )
     }
 
     fn refresh_rate_override() -> Option<f32> {
@@ -6742,7 +6754,11 @@ pub mod video {
         // SAFETY: two writable floats.
         let buttons = unsafe { f(&mut x, &mut y) };
         let factor = display_point_scale(primary_display());
-        Some(((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32, buttons))
+        Some((
+            (f64::from(x) * factor) as f32,
+            (f64::from(y) * factor) as f32,
+            buttons,
+        ))
     }
 
     /// The pointer in the focused window's coordinates, and held buttons.
@@ -6755,7 +6771,11 @@ pub mod video {
         // SAFETY: two writable floats.
         let buttons = unsafe { f(&mut x, &mut y) };
         let factor = display_point_scale(primary_display());
-        Some(((f64::from(x) * factor) as f32, (f64::from(y) * factor) as f32, buttons))
+        Some((
+            (f64::from(x) * factor) as f32,
+            (f64::from(y) * factor) as f32,
+            buttons,
+        ))
     }
 
     pub fn warp_mouse_global(x: f32, y: f32) -> bool {

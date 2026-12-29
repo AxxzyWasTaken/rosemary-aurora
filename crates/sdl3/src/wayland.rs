@@ -405,7 +405,13 @@ impl ScrollGroup {
                     false => ScrollPhase::Began,
                 };
                 let ended = *active_axes == 0;
-                (Some(ScrollMeta { precise: true, phase }), ended)
+                (
+                    Some(ScrollMeta {
+                        precise: true,
+                        phase,
+                    }),
+                    ended,
+                )
             } else {
                 *active_axes = 0;
                 (
@@ -517,7 +523,9 @@ pub fn take_scroll_meta() -> ScrollMeta {
 /// Whether a precise scroll gesture ended once every queued scroll from it has
 /// been taken by [`take_scroll_meta`].
 pub fn take_scroll_end() -> bool {
-    with_state(|state| state.scrolls.is_empty() && std::mem::replace(&mut state.scroll_ended, false))
+    with_state(|state| {
+        state.scrolls.is_empty() && std::mem::replace(&mut state.scroll_ended, false)
+    })
 }
 
 /// Where a pointer is on `surface`, surface-local, or `None` when none is
