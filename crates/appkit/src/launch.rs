@@ -131,6 +131,15 @@ pub(crate) fn hand_over(pid: i32, urls: &[String]) -> bool {
     darwin::appmailbox::send(pid, &encode(&Message::Open(urls.to_vec()))).is_ok()
 }
 
+/// Hand `urls` (`GURL` / `odoc`, or `rapp` when empty) to the running
+/// application `pid` under `server_dir`, without starting or configuring this
+/// process's own server client.
+pub fn deliver_open_in(server_dir: &Path, pid: i32, urls: &[String]) -> Result<(), String> {
+    let payload = encode(&Message::Open(urls.to_vec()));
+    darwin::appmailbox::send_in(server_dir, pid, &payload)
+        .map_err(|e| format!("could not hand open event to pid {pid}: {e}"))
+}
+
 /// Bring the running application `pid` forward.
 pub(crate) fn activate(pid: i32) -> bool {
     darwin::appmailbox::send(pid, &encode(&Message::Activate)).is_ok()

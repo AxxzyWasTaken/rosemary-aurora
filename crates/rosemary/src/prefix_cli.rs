@@ -23,7 +23,7 @@ usage: rosemary prefix create [PREFIX] [--arch ARCH] [--spec FILE] [--bundle FIL
        rosemary prefix update [PREFIX] [--allow-downgrade]
        rosemary prefix sync-apps [--prefix DIR] [--app PATH ...] [--applications-dir DIR]
                                  [--icons-dir DIR] [--rosemary-bin PATH]
-                                 [--dry-run] [--no-prune] [--remove]
+                                 [--allow-system-schemes] [--dry-run] [--no-prune] [--remove]
        rosemary prefix cache list|gc";
 
 /// The prefix directory this command uses when nobody named one.

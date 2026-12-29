@@ -24,6 +24,256 @@ const MANAGED_KEY: &str = "X-Rosemary-Managed";
 const PREFIX_KEY: &str = "X-Rosemary-Prefix";
 const BUNDLE_ID_KEY: &str = "X-Rosemary-BundleId";
 
+/// Host/system URL schemes skipped by default when generating XDG
+/// `x-scheme-handler/*` entries so macOS apps do not hijack the host's web
+/// browser, mail client, or file manager.
+const SYSTEM_URL_SCHEMES: &[&str] = &[
+    "about",
+    "admin",
+    "afp",
+    "blob",
+    "callto",
+    "chrome",
+    "computer",
+    "data",
+    "dav",
+    "davs",
+    "file",
+    "ftp",
+    "ftps",
+    "ghelp",
+    "help",
+    "http",
+    "https",
+    "info",
+    "irc",
+    "ircs",
+    "javascript",
+    "ldap",
+    "ldaps",
+    "magnet",
+    "mailto",
+    "man",
+    "network",
+    "news",
+    "nfs",
+    "nntp",
+    "rdp",
+    "recent",
+    "sftp",
+    "smb",
+    "sms",
+    "ssh",
+    "tel",
+    "trash",
+    "urn",
+    "view-source",
+    "vnc",
+    "webcal",
+    "ws",
+    "wss",
+];
+
+/// Overly broad UTIs that do not name a specific document format and must not
+/// be emitted into Linux XDG `MimeType=` entries.
+const GENERIC_UTIS: &[&str] = &[
+    "com.apple.bundle",
+    "com.apple.package",
+    "public.3d-content",
+    "public.archive",
+    "public.audio",
+    "public.audiovisual-content",
+    "public.composite-content",
+    "public.content",
+    "public.data",
+    "public.directory",
+    "public.executable",
+    "public.file-url",
+    "public.folder",
+    "public.image",
+    "public.item",
+    "public.movie",
+    "public.symlink",
+    "public.text",
+    "public.unix-executable",
+    "public.url",
+    "public.volume",
+];
+
+/// Well-known Uniform Type Identifiers mapped to an unambiguous Freedesktop
+/// MIME type and associated filename extensions.
+const UTI_MIME_AND_EXTENSIONS: &[(&str, &str, &[&str])] = &[
+    ("public.plain-text", "text/plain", &["txt"]),
+    ("public.utf8-plain-text", "text/plain", &["txt"]),
+    ("public.html", "text/html", &["html", "htm"]),
+    ("public.xml", "application/xml", &["xml"]),
+    ("public.json", "application/json", &["json"]),
+    ("public.yaml", "application/yaml", &["yaml", "yml"]),
+    ("public.rtf", "application/rtf", &["rtf"]),
+    ("public.comma-separated-values-text", "text/csv", &["csv"]),
+    (
+        "net.daringfireball.markdown",
+        "text/markdown",
+        &["md", "markdown"],
+    ),
+    ("public.vcard", "text/vcard", &["vcf"]),
+    ("com.adobe.pdf", "application/pdf", &["pdf"]),
+    ("org.idpf.epub-container", "application/epub+zip", &["epub"]),
+    ("public.png", "image/png", &["png"]),
+    ("public.jpeg", "image/jpeg", &["jpg", "jpeg"]),
+    ("com.compuserve.gif", "image/gif", &["gif"]),
+    ("public.tiff", "image/tiff", &["tif", "tiff"]),
+    ("com.microsoft.bmp", "image/bmp", &["bmp"]),
+    ("public.svg-image", "image/svg+xml", &["svg"]),
+    ("org.webmproject.webp", "image/webp", &["webp"]),
+    (
+        "com.adobe.photoshop-image",
+        "image/vnd.adobe.photoshop",
+        &["psd"],
+    ),
+    ("public.heic", "image/heif", &["heic"]),
+    ("public.heif", "image/heif", &["heif"]),
+    ("com.ilm.openexr-image", "image/x-exr", &["exr"]),
+    ("public.mp3", "audio/mpeg", &["mp3"]),
+    ("com.microsoft.waveform-audio", "audio/wav", &["wav"]),
+    ("org.xiph.flac", "audio/flac", &["flac"]),
+    ("org.xiph.ogg-vorbis", "audio/ogg", &["ogg"]),
+    ("public.aiff-audio", "audio/x-aiff", &["aiff", "aif"]),
+    ("public.mpeg-4-audio", "audio/mp4", &["m4a"]),
+    ("public.midi-audio", "audio/midi", &["mid", "midi"]),
+    ("public.mpeg-4", "video/mp4", &["mp4"]),
+    ("com.apple.quicktime-movie", "video/quicktime", &["mov"]),
+    ("org.matroska.mkv", "video/x-matroska", &["mkv"]),
+    ("org.webmproject.webm", "video/webm", &["webm"]),
+    ("public.avi", "video/x-msvideo", &["avi"]),
+    ("public.zip-archive", "application/zip", &["zip"]),
+    ("public.tar-archive", "application/x-tar", &["tar"]),
+    ("org.gnu.gnu-tar-archive", "application/x-tar", &["tar"]),
+    ("org.gnu.gnu-zip-archive", "application/gzip", &["gz"]),
+    ("public.bzip2-archive", "application/x-bzip2", &["bz2"]),
+    ("org.tukaani.xz-archive", "application/x-xz", &["xz"]),
+    (
+        "org.7-zip.7-zip-archive",
+        "application/x-7z-compressed",
+        &["7z"],
+    ),
+    (
+        "org.blenderfoundation.blender-file",
+        "application/x-blender",
+        &["blend"],
+    ),
+    ("public.step", "model/step", &["step", "stp"]),
+    ("com.autodesk.step", "model/step", &["step", "stp"]),
+    ("public.iges", "model/iges", &["iges", "igs"]),
+    ("com.autodesk.iges", "model/iges", &["iges", "igs"]),
+    (
+        "public.standard-tesselated-geometry-format",
+        "model/stl",
+        &["stl"],
+    ),
+    ("public.geometry-definition-format", "model/obj", &["obj"]),
+    ("org.khronos.gltf", "model/gltf+json", &["gltf"]),
+    ("org.khronos.glb", "model/gltf-binary", &["glb"]),
+    ("com.microsoft.3mf", "model/3mf", &["3mf"]),
+    ("public.3mf", "model/3mf", &["3mf"]),
+    ("com.autodesk.dxf", "image/vnd.dxf", &["dxf"]),
+    ("com.autodesk.dwg", "image/vnd.dwg", &["dwg"]),
+    (
+        "org.khronos.collada.digital-asset-exchange",
+        "model/vnd.collada+xml",
+        &["dae"],
+    ),
+];
+
+/// Well-known filename extensions mapped to unambiguous Freedesktop MIME types.
+/// Extensions not listed here fall back to `application/x-extension-<ext>`.
+const EXTENSION_MIME_MAP: &[(&str, &str)] = &[
+    // CAD & 3D
+    ("blend", "application/x-blender"),
+    ("step", "model/step"),
+    ("stp", "model/step"),
+    ("iges", "model/iges"),
+    ("igs", "model/iges"),
+    ("stl", "model/stl"),
+    ("obj", "model/obj"),
+    ("gltf", "model/gltf+json"),
+    ("glb", "model/gltf-binary"),
+    ("3mf", "model/3mf"),
+    ("dxf", "image/vnd.dxf"),
+    ("dwg", "image/vnd.dwg"),
+    ("dae", "model/vnd.collada+xml"),
+    // Images
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("svg", "image/svg+xml"),
+    ("tif", "image/tiff"),
+    ("tiff", "image/tiff"),
+    ("bmp", "image/bmp"),
+    ("ico", "image/vnd.microsoft.icon"),
+    ("psd", "image/vnd.adobe.photoshop"),
+    ("heic", "image/heif"),
+    ("heif", "image/heif"),
+    ("exr", "image/x-exr"),
+    ("tga", "image/x-tga"),
+    // Documents & text
+    ("pdf", "application/pdf"),
+    ("txt", "text/plain"),
+    ("md", "text/markdown"),
+    ("markdown", "text/markdown"),
+    ("html", "text/html"),
+    ("htm", "text/html"),
+    ("xml", "application/xml"),
+    ("json", "application/json"),
+    ("yaml", "application/yaml"),
+    ("yml", "application/yaml"),
+    ("csv", "text/csv"),
+    ("rtf", "application/rtf"),
+    ("vcf", "text/vcard"),
+    ("epub", "application/epub+zip"),
+    (
+        "docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    (
+        "xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    (
+        "pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+    ("odt", "application/vnd.oasis.opendocument.text"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
+    // Audio & video
+    ("mp3", "audio/mpeg"),
+    ("wav", "audio/wav"),
+    ("flac", "audio/flac"),
+    ("ogg", "audio/ogg"),
+    ("m4a", "audio/mp4"),
+    ("aac", "audio/aac"),
+    ("aiff", "audio/x-aiff"),
+    ("aif", "audio/x-aiff"),
+    ("mid", "audio/midi"),
+    ("midi", "audio/midi"),
+    ("mp4", "video/mp4"),
+    ("mov", "video/quicktime"),
+    ("mkv", "video/x-matroska"),
+    ("webm", "video/webm"),
+    ("avi", "video/x-msvideo"),
+    // Archives
+    ("zip", "application/zip"),
+    ("tar", "application/x-tar"),
+    ("gz", "application/gzip"),
+    ("bz2", "application/x-bzip2"),
+    ("xz", "application/x-xz"),
+    ("7z", "application/x-7z-compressed"),
+    ("rar", "application/vnd.rar"),
+];
+
 /// Embedded PNG chunk types in `.icns` containers, ordered from highest
 /// resolution / preferred Retina representation downwards.
 const ICNS_PNG_CHUNKS: &[[u8; 4]] = &[
@@ -108,6 +358,10 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     rosemary_bin: Option<PathBuf>,
 
+    /// Also emit x-scheme-handler/* entries for system URL schemes (http, https, file, mailto, ...)
+    #[arg(long)]
+    allow_system_schemes: bool,
+
     /// Print planned actions without writing or deleting any files
     #[arg(long)]
     dry_run: bool,
@@ -129,6 +383,7 @@ pub struct Options {
     pub applications_dir: PathBuf,
     pub icons_dir: PathBuf,
     pub rosemary_bin: String,
+    pub allow_system_schemes: bool,
     pub dry_run: bool,
     pub no_prune: bool,
     pub remove: bool,
@@ -146,12 +401,34 @@ pub struct Report {
     pub collisions: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SchemeClaim {
+    pub scheme: String,
+    pub role_priority: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtensionClaim {
+    pub extension: String,
+    pub role_priority: u8,
+    pub handler_rank: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BundleAssociations {
+    pub url_schemes: Vec<SchemeClaim>,
+    pub extensions: Vec<ExtensionClaim>,
+    pub mime_types: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct DiscoveredApp {
     name: String,
     bundle_id: String,
     bundle_path: PathBuf,
     categories: Vec<&'static str>,
+    mime_types: Vec<String>,
+    no_display: bool,
     icon: Option<ExtractedIcon>,
 }
 
@@ -198,15 +475,7 @@ pub fn command(args: &[OsString]) -> ExitCode {
 }
 
 fn resolve_options(cli: Cli) -> Result<Options, String> {
-    let prefix_raw = match cli.prefix {
-        Some(dir) => dir,
-        None => match prefix::layout::setting_from(std::env::var_os("ROSEMARY_PREFIX")) {
-            prefix::layout::Setting::At(dir) => dir,
-            prefix::layout::Setting::Off => crate::prefix_cli::default_prefix()
-                .ok_or("no $HOME or $XDG_DATA_HOME; pass --prefix DIR to select a prefix")?,
-        },
-    };
-    let prefix = normalize_path(&prefix_raw);
+    let prefix = resolve_prefix_dir(cli.prefix)?;
 
     let xdg_data_home = std::env::var_os("XDG_DATA_HOME");
     let home = std::env::var_os("HOME");
@@ -234,11 +503,25 @@ fn resolve_options(cli: Cli) -> Result<Options, String> {
         applications_dir,
         icons_dir,
         rosemary_bin,
+        allow_system_schemes: cli.allow_system_schemes,
         dry_run: cli.dry_run,
         no_prune: cli.no_prune,
         remove: cli.remove,
         update_desktop_caches: !custom_dirs,
     })
+}
+
+/// Resolve `--prefix DIR`, `ROSEMARY_PREFIX`, or the default Rosemary prefix.
+pub(crate) fn resolve_prefix_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    let prefix_raw = match explicit {
+        Some(dir) => dir,
+        None => match prefix::layout::setting_from(std::env::var_os("ROSEMARY_PREFIX")) {
+            prefix::layout::Setting::At(dir) => dir,
+            prefix::layout::Setting::Off => crate::prefix_cli::default_prefix()
+                .ok_or("no $HOME or $XDG_DATA_HOME; pass --prefix DIR to select a prefix")?,
+        },
+    };
+    Ok(normalize_path(&prefix_raw))
 }
 
 fn default_xdg_dir(
@@ -283,7 +566,7 @@ fn resolve_rosemary_bin(explicit: Option<&Path>) -> Result<String, String> {
     Ok(raw)
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path)
         .or_else(|_| std::path::absolute(path))
         .unwrap_or_else(|_| path.to_path_buf())
@@ -313,7 +596,11 @@ pub fn run(options: &Options) -> Result<Report, String> {
         ));
     }
 
-    let apps = discover_apps(&options.prefix, &options.extra_apps)?;
+    let apps = discover_apps(
+        &options.prefix,
+        &options.extra_apps,
+        options.allow_system_schemes,
+    )?;
     let mut report = Report::default();
     let mut used_slugs = HashSet::new();
     let mut desired_desktops = HashSet::new();
@@ -409,6 +696,8 @@ pub fn run(options: &Options) -> Result<Report, String> {
             &options.rosemary_bin,
             icon_name.as_deref(),
             &app.categories,
+            &app.mime_types,
+            app.no_display,
         )?;
 
         if options.dry_run {
@@ -618,7 +907,7 @@ fn refresh_desktop_caches(
     }
 }
 
-fn discover_apps(prefix_dir: &Path, extra_apps: &[PathBuf]) -> Result<Vec<DiscoveredApp>, String> {
+pub(crate) fn collect_prefix_scan_dirs(prefix_dir: &Path) -> Vec<PathBuf> {
     let mut scan_roots = Vec::new();
     let mut seen_roots = HashSet::new();
 
@@ -641,6 +930,15 @@ fn discover_apps(prefix_dir: &Path, extra_apps: &[PathBuf]) -> Result<Vec<Discov
             }
         }
     }
+    scan_roots
+}
+
+fn discover_apps(
+    prefix_dir: &Path,
+    extra_apps: &[PathBuf],
+    allow_system_schemes: bool,
+) -> Result<Vec<DiscoveredApp>, String> {
+    let scan_roots = collect_prefix_scan_dirs(prefix_dir);
 
     let mut apps = Vec::new();
     let mut seen_bundles = HashSet::new();
@@ -663,7 +961,7 @@ fn discover_apps(prefix_dir: &Path, extra_apps: &[PathBuf]) -> Result<Vec<Discov
             if !seen_bundles.insert(canonical.clone()) {
                 continue;
             }
-            match inspect_bundle(&canonical, false) {
+            match inspect_bundle(&canonical, false, allow_system_schemes) {
                 Ok(Some(app)) => {
                     if !app.bundle_id.is_empty()
                         && !seen_bundle_ids.insert(app.bundle_id.to_ascii_lowercase())
@@ -694,7 +992,7 @@ fn discover_apps(prefix_dir: &Path, extra_apps: &[PathBuf]) -> Result<Vec<Discov
         if !seen_bundles.insert(canonical.clone()) {
             continue;
         }
-        let app = inspect_bundle(&canonical, true)?.ok_or_else(|| {
+        let app = inspect_bundle(&canonical, true, allow_system_schemes)?.ok_or_else(|| {
             format!(
                 "--app bundle has no usable display name: {}",
                 explicit_path.display()
@@ -731,23 +1029,27 @@ fn push_scan_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathB
     }
 }
 
-fn is_hidden_name(name: &OsStr) -> bool {
+pub(crate) fn is_hidden_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| s.starts_with('.'))
 }
 
-fn has_app_extension(path: &Path) -> bool {
+pub(crate) fn has_app_extension(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
-fn ascii_lower_path_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
+pub(crate) fn ascii_lower_path_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
     let ka = a.to_string_lossy().to_ascii_lowercase();
     let kb = b.to_string_lossy().to_ascii_lowercase();
     ka.cmp(&kb).then_with(|| a.cmp(b))
 }
 
-fn inspect_bundle(bundle_path: &Path, explicit: bool) -> Result<Option<DiscoveredApp>, String> {
+fn inspect_bundle(
+    bundle_path: &Path,
+    explicit: bool,
+    allow_system_schemes: bool,
+) -> Result<Option<DiscoveredApp>, String> {
     let info_path = bundle_path.join("Contents/Info.plist");
     if !info_path.is_file() {
         if explicit {
@@ -767,9 +1069,16 @@ fn inspect_bundle(bundle_path: &Path, explicit: bool) -> Result<Option<Discovere
         ));
     }
 
-    if !explicit && is_background_only(&info) {
+    let associations = extract_bundle_associations(&info, allow_system_schemes);
+    let background_only = is_background_only(&info);
+    let has_scheme_handler = associations
+        .mime_types
+        .iter()
+        .any(|m| m.starts_with("x-scheme-handler/"));
+    if !explicit && background_only && !has_scheme_handler {
         return Ok(None);
     }
+    let no_display = !explicit && background_only;
 
     let folder_stem = bundle_stem(bundle_path);
     let display_name = resolve_display_name(
@@ -796,13 +1105,15 @@ fn inspect_bundle(bundle_path: &Path, explicit: bool) -> Result<Option<Discovere
         bundle_id,
         bundle_path: bundle_path.to_path_buf(),
         categories,
+        mime_types: associations.mime_types,
+        no_display,
         icon,
     }))
 }
 
-fn is_background_only(info: &Value) -> bool {
-    match info.get("LSBackgroundOnly") {
-        Some(Value::Bool(true)) => true,
+pub(crate) fn plist_bool(info: &Value, key: &str) -> bool {
+    match info.get(key) {
+        Some(Value::Bool(flag)) => *flag,
         Some(Value::Integer(n)) => *n != 0,
         Some(Value::String(s)) => {
             matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
@@ -811,11 +1122,15 @@ fn is_background_only(info: &Value) -> bool {
     }
 }
 
-fn plist_str<'a>(info: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn is_background_only(info: &Value) -> bool {
+    plist_bool(info, "LSBackgroundOnly")
+}
+
+pub(crate) fn plist_str<'a>(info: &'a Value, key: &str) -> Option<&'a str> {
     info.get(key)?.as_str()
 }
 
-fn strip_app_suffix(text: &str) -> &str {
+pub(crate) fn strip_app_suffix(text: &str) -> &str {
     if let Some((stem, ext)) = text.rsplit_once('.')
         && ext.eq_ignore_ascii_case("app")
     {
@@ -824,14 +1139,14 @@ fn strip_app_suffix(text: &str) -> &str {
     text
 }
 
-fn bundle_stem(bundle_path: &Path) -> Option<String> {
+pub(crate) fn bundle_stem(bundle_path: &Path) -> Option<String> {
     let name = bundle_path.file_name()?.to_str()?;
     Some(strip_app_suffix(name).to_string())
 }
 
 /// Strip control characters, trim whitespace, and reject placeholder strings
 /// such as `"undefined"` or `"null"`.
-fn clean_plist_string(raw: &str) -> Option<String> {
+pub(crate) fn clean_plist_string(raw: &str) -> Option<String> {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
@@ -848,7 +1163,7 @@ fn clean_plist_string(raw: &str) -> Option<String> {
 
 /// Resolve an application display name using the macOS fallback chain:
 /// `CFBundleDisplayName` -> `CFBundleName` -> `.app` bundle stem.
-fn resolve_display_name(
+pub(crate) fn resolve_display_name(
     display_name: Option<&str>,
     bundle_name: Option<&str>,
     app_stem: Option<&str>,
@@ -862,6 +1177,321 @@ fn resolve_display_name(
         }
     }
     None
+}
+
+/// Validate and normalize a URL scheme name according to RFC 3986
+/// (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`, length >= 2).
+pub(crate) fn normalize_url_scheme(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 {
+        return None;
+    }
+    let mut bytes = trimmed.bytes();
+    if !bytes.next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Whether `scheme` (already lowercased) is a standard host/system scheme that
+/// should not be hijacked by default on Linux desktops.
+pub(crate) fn is_system_url_scheme(scheme: &str) -> bool {
+    SYSTEM_URL_SCHEMES.contains(&scheme)
+}
+
+fn normalize_extension(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'_' | b'.'))
+    {
+        return None;
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn normalize_mime_type(raw: &str) -> Option<String> {
+    let bare = raw.split(';').next()?.trim();
+    let (kind, subtype) = bare.split_once('/')?;
+    if kind.is_empty() || subtype.is_empty() || subtype.contains('/') {
+        return None;
+    }
+    let valid_token = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.' | b'_'))
+    };
+    if !valid_token(kind) || !valid_token(subtype) {
+        return None;
+    }
+    let lower = format!(
+        "{}/{}",
+        kind.to_ascii_lowercase(),
+        subtype.to_ascii_lowercase()
+    );
+    if matches!(
+        lower.as_str(),
+        "application/octet-stream" | "inode/directory"
+    ) || lower.starts_with("x-scheme-handler/")
+    {
+        return None;
+    }
+    Some(lower)
+}
+
+fn mime_for_extension(ext: &str) -> String {
+    if let Some((_, mime)) = EXTENSION_MIME_MAP.iter().find(|(e, _)| *e == ext) {
+        return (*mime).to_string();
+    }
+    if let Some(uti) =
+        corefoundation::uti::identifier_for(corefoundation::uti::FILENAME_EXTENSION, ext)
+        && !uti.starts_with(corefoundation::uti::DYNAMIC)
+        && let Some(mime) = corefoundation::uti::tag_for(&uti, corefoundation::uti::MIME_TYPE)
+        && let Some(clean) = normalize_mime_type(&mime)
+    {
+        return clean;
+    }
+    format!("application/x-extension-{ext}")
+}
+
+fn plist_string_list(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn role_priority(entry: &Value) -> u8 {
+    match plist_str(entry, "CFBundleTypeRole")
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("none") => 0,
+        Some("shell") => 1,
+        Some("viewer") => 2,
+        Some("editor") | None => 3,
+        Some(_) => 2,
+    }
+}
+
+fn handler_rank_priority(entry: &Value) -> u8 {
+    match plist_str(entry, "LSHandlerRank")
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("none") => 0,
+        Some("alternate") => 1,
+        Some("default") | None => 2,
+        Some("owner") => 3,
+        Some(_) => 1,
+    }
+}
+
+#[derive(Default)]
+struct DeclaredUti {
+    extensions: Vec<String>,
+    mime_types: Vec<String>,
+}
+
+fn collect_declared_utis(info: &Value) -> HashMap<String, DeclaredUti> {
+    let mut map: HashMap<String, DeclaredUti> = HashMap::new();
+    for key in ["UTExportedTypeDeclarations", "UTImportedTypeDeclarations"] {
+        let Some(decls) = info.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for decl in decls {
+            let Some(id) = plist_str(decl, "UTTypeIdentifier")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(tags) = decl.get("UTTypeTagSpecification") else {
+                continue;
+            };
+            let entry = map.entry(id.to_ascii_lowercase()).or_default();
+            if let Some(exts) = tags.get("public.filename-extension") {
+                for raw in plist_string_list(exts) {
+                    if let Some(ext) = normalize_extension(raw)
+                        && !entry.extensions.contains(&ext)
+                    {
+                        entry.extensions.push(ext);
+                    }
+                }
+            }
+            if let Some(mimes) = tags.get("public.mime-type") {
+                for raw in plist_string_list(mimes) {
+                    if let Some(mime) = normalize_mime_type(raw)
+                        && !entry.mime_types.contains(&mime)
+                    {
+                        entry.mime_types.push(mime);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn record_extension(
+    mime_set: &mut BTreeSet<String>,
+    ext_map: &mut HashMap<String, (u8, u8)>,
+    ext: String,
+    role: u8,
+    rank: u8,
+) {
+    mime_set.insert(mime_for_extension(&ext));
+    ext_map
+        .entry(ext)
+        .and_modify(|(prev_role, prev_rank)| {
+            *prev_role = (*prev_role).max(role);
+            *prev_rank = (*prev_rank).max(rank);
+        })
+        .or_insert((role, rank));
+}
+
+/// Extract URL schemes, handled document extensions, and Freedesktop `MimeType=`
+/// entries from an `Info.plist` dictionary.
+pub(crate) fn extract_bundle_associations(
+    info: &Value,
+    allow_system_schemes: bool,
+) -> BundleAssociations {
+    let mut scheme_map: HashMap<String, u8> = HashMap::new();
+    let mut ext_map: HashMap<String, (u8, u8)> = HashMap::new();
+    let mut mime_set: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(url_types) = info.get("CFBundleURLTypes").and_then(Value::as_array) {
+        for entry in url_types {
+            let role = role_priority(entry);
+            let Some(schemes) = entry.get("CFBundleURLSchemes") else {
+                continue;
+            };
+            for raw in plist_string_list(schemes) {
+                let Some(scheme) = normalize_url_scheme(raw) else {
+                    continue;
+                };
+                scheme_map
+                    .entry(scheme.clone())
+                    .and_modify(|prev| *prev = (*prev).max(role))
+                    .or_insert(role);
+                if allow_system_schemes || !is_system_url_scheme(&scheme) {
+                    mime_set.insert(format!("x-scheme-handler/{scheme}"));
+                }
+            }
+        }
+    }
+
+    let declared_utis = collect_declared_utis(info);
+
+    if let Some(doc_types) = info.get("CFBundleDocumentTypes").and_then(Value::as_array) {
+        for entry in doc_types {
+            let role = role_priority(entry);
+            if role == 0 {
+                // `CFBundleTypeRole = None` declares metadata only, not opening.
+                continue;
+            }
+            let rank = handler_rank_priority(entry);
+
+            if let Some(exts) = entry.get("CFBundleTypeExtensions") {
+                for raw in plist_string_list(exts) {
+                    if let Some(ext) = normalize_extension(raw) {
+                        record_extension(&mut mime_set, &mut ext_map, ext, role, rank);
+                    }
+                }
+            }
+
+            if let Some(mimes) = entry.get("CFBundleTypeMIMETypes") {
+                for raw in plist_string_list(mimes) {
+                    if let Some(mime) = normalize_mime_type(raw) {
+                        mime_set.insert(mime);
+                    }
+                }
+            }
+
+            if let Some(utis) = entry.get("LSItemContentTypes") {
+                for raw_uti in plist_string_list(utis) {
+                    let uti = raw_uti.trim().to_ascii_lowercase();
+                    if uti.is_empty() || GENERIC_UTIS.contains(&uti.as_str()) {
+                        continue;
+                    }
+                    if let Some(decl) = declared_utis.get(&uti) {
+                        for mime in &decl.mime_types {
+                            mime_set.insert(mime.clone());
+                        }
+                        for ext in &decl.extensions {
+                            record_extension(&mut mime_set, &mut ext_map, ext.clone(), role, rank);
+                        }
+                    }
+                    if let Some((_, mime, exts)) =
+                        UTI_MIME_AND_EXTENSIONS.iter().find(|(id, _, _)| *id == uti)
+                    {
+                        mime_set.insert((*mime).to_string());
+                        for ext in *exts {
+                            record_extension(
+                                &mut mime_set,
+                                &mut ext_map,
+                                (*ext).to_string(),
+                                role,
+                                rank,
+                            );
+                        }
+                    } else {
+                        if let Some(mime) =
+                            corefoundation::uti::tag_for(&uti, corefoundation::uti::MIME_TYPE)
+                            && let Some(clean) = normalize_mime_type(&mime)
+                        {
+                            mime_set.insert(clean);
+                        }
+                        if let Some(ext) = corefoundation::uti::tag_for(
+                            &uti,
+                            corefoundation::uti::FILENAME_EXTENSION,
+                        ) && let Some(clean) = normalize_extension(&ext)
+                        {
+                            record_extension(&mut mime_set, &mut ext_map, clean, role, rank);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut url_schemes: Vec<SchemeClaim> = scheme_map
+        .into_iter()
+        .map(|(scheme, role_priority)| SchemeClaim {
+            scheme,
+            role_priority,
+        })
+        .collect();
+    url_schemes.sort_by(|a, b| a.scheme.cmp(&b.scheme));
+
+    let mut extensions: Vec<ExtensionClaim> = ext_map
+        .into_iter()
+        .map(
+            |(extension, (role_priority, handler_rank))| ExtensionClaim {
+                extension,
+                role_priority,
+                handler_rank,
+            },
+        )
+        .collect();
+    extensions.sort_by(|a, b| a.extension.cmp(&b.extension));
+
+    BundleAssociations {
+        url_schemes,
+        extensions,
+        mime_types: mime_set.into_iter().collect(),
+    }
 }
 
 fn categories_from_ls_type(ls_category: &str) -> Vec<&'static str> {
@@ -1293,6 +1923,7 @@ fn xdg_quote_exec_arg(arg: &str) -> Result<String, String> {
     Ok(escape_desktop_string(&exec_token))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_desktop_entry(
     name: &str,
     bundle_id: &str,
@@ -1301,6 +1932,8 @@ fn render_desktop_entry(
     rosemary_bin: &str,
     icon_name: Option<&str>,
     categories: &[&str],
+    mime_types: &[String],
+    no_display: bool,
 ) -> Result<String, String> {
     validate_desktop_value(name, "Name")?;
     validate_desktop_value(bundle_id, "BundleId")?;
@@ -1308,11 +1941,10 @@ fn render_desktop_entry(
     validate_desktop_value(prefix_path, "prefix")?;
     validate_desktop_value(rosemary_bin, "rosemary_bin")?;
 
-    let prefix_env = format!("ROSEMARY_PREFIX={prefix_path}");
     let exec_cmd = format!(
-        "env {} {} run {}",
-        xdg_quote_exec_arg(&prefix_env)?,
+        "{} open --prefix {} -a {} %U",
         xdg_quote_exec_arg(rosemary_bin)?,
+        xdg_quote_exec_arg(prefix_path)?,
         xdg_quote_exec_arg(bundle_path)?,
     );
 
@@ -1338,7 +1970,16 @@ fn render_desktop_entry(
         lines.push(format!("Icon={icon}"));
     }
     lines.push("Terminal=false".to_string());
+    if no_display {
+        lines.push("NoDisplay=true".to_string());
+    }
     lines.push(format!("Categories={cats}"));
+    if !mime_types.is_empty() {
+        for mime in mime_types {
+            validate_desktop_value(mime, "MimeType")?;
+        }
+        lines.push(format!("MimeType={};", mime_types.join(";")));
+    }
     lines.push("StartupNotify=true".to_string());
     if !bundle_id.is_empty() {
         lines.push(format!(
@@ -1621,6 +2262,7 @@ mod tests {
             applications_dir: normalize_path(apps_dir),
             icons_dir: normalize_path(icons_dir),
             rosemary_bin: "/usr/local/bin/rosemary".to_string(),
+            allow_system_schemes: false,
             dry_run: false,
             no_prune: false,
             remove: false,
@@ -1675,7 +2317,7 @@ mod tests {
         ])));
         make_bundle(&apps_root, "Daemon.app", &bg);
 
-        let discovered = discover_apps(tmp.path(), &[]).expect("discover");
+        let discovered = discover_apps(tmp.path(), &[], false).expect("discover");
         let names: Vec<(&str, &str)> = discovered
             .iter()
             .map(|a| (a.name.as_str(), a.bundle_id.as_str()))
@@ -1788,6 +2430,8 @@ mod tests {
             "/usr/bin/rosemary",
             Some("rosemary-special-app"),
             &["Utility"],
+            &[],
+            false,
         )
         .expect("render desktop");
         std::fs::write(&desktop, rendered).unwrap();
@@ -1906,10 +2550,11 @@ mod tests {
         assert!(sketch_text.contains(&format!("X-Rosemary-Prefix={}\n", opts_a.prefix.display())));
         assert!(sketch_text.contains("X-Rosemary-BundleId=org.example.sketch\n"));
         assert!(sketch_text.contains(&format!(
-            "Exec=env \"ROSEMARY_PREFIX={}\" /usr/local/bin/rosemary run \"{}\"\n",
+            "Exec=/usr/local/bin/rosemary open --prefix {} -a \"{}\" %U\n",
             opts_a.prefix.display(),
             normalize_path(&bundle_one).display()
         )));
+        assert!(!sketch_text.contains("MimeType="));
 
         let sketch_icon = xdg_icons.join("hicolor/256x256/apps/rosemary-sketch-studio.png");
         assert_eq!(std::fs::read(&sketch_icon).unwrap(), icon_256);
@@ -2349,5 +2994,245 @@ mod tests {
         let desktop_text =
             std::fs::read_to_string(xdg_apps.join("rosemary-canvas.desktop")).unwrap();
         assert!(!desktop_text.contains("\nIcon="));
+    }
+
+    #[test]
+    fn url_schemes_and_document_types_xml_and_binary_filter_system_hijacks() {
+        let tmp = TempDir::new("schemes-and-mimes");
+        let prefix = tmp.path().join("prefix");
+        let apps_root = prefix.join("root/Applications");
+        let xdg_apps = tmp.path().join("xdg/applications");
+        let xdg_icons = tmp.path().join("xdg/icons");
+        std::fs::create_dir_all(&apps_root).unwrap();
+        std::fs::create_dir_all(&xdg_apps).unwrap();
+        std::fs::create_dir_all(&xdg_icons).unwrap();
+
+        // XML plist declaring custom schemes, hijackable system schemes, invalid schemes,
+        // document extensions, UTIs, and a Role=None entry that must be ignored.
+        let cad_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+            <key>CFBundleDisplayName</key><string>CAD Studio</string>
+            <key>CFBundleIdentifier</key><string>com.example.cadstudio</string>
+            <key>CFBundleURLTypes</key>
+            <array>
+                <dict>
+                    <key>CFBundleURLName</key><string>CAD Callbacks</string>
+                    <key>CFBundleURLSchemes</key>
+                    <array>
+                        <string>Fusion360</string>
+                        <string>adskidmgr</string>
+                        <string>My-App+2.0</string>
+                        <string>http</string>
+                        <string>HTTPS</string>
+                        <string>file</string>
+                        <string>mailto</string>
+                        <string>bad scheme!</string>
+                        <string>a</string>
+                        <string>123bad</string>
+                        <string>foo;bar</string>
+                    </array>
+                </dict>
+            </array>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+                <dict>
+                    <key>CFBundleTypeName</key><string>CAD Models</string>
+                    <key>CFBundleTypeRole</key><string>Editor</string>
+                    <key>CFBundleTypeExtensions</key>
+                    <array>
+                        <string>step</string>
+                        <string>.STP</string>
+                        <string>f3d</string>
+                        <string>*</string>
+                    </array>
+                </dict>
+                <dict>
+                    <key>CFBundleTypeName</key><string>Blender Scene</string>
+                    <key>CFBundleTypeRole</key><string>Viewer</string>
+                    <key>LSItemContentTypes</key>
+                    <array>
+                        <string>org.blenderfoundation.blender-file</string>
+                        <string>public.data</string>
+                    </array>
+                </dict>
+                <dict>
+                    <key>CFBundleTypeName</key><string>Metadata Only</string>
+                    <key>CFBundleTypeRole</key><string>None</string>
+                    <key>CFBundleTypeExtensions</key>
+                    <array>
+                        <string>ignored</string>
+                    </array>
+                </dict>
+            </array>
+        </dict></plist>"#;
+        let cad_bundle = make_bundle(&apps_root, "CAD Studio.app", cad_xml);
+
+        // Binary plist with custom UTI declared via UTExportedTypeDeclarations.
+        let bin_plist = plist::write_binary(&Value::Dictionary(BTreeMap::from([
+            (
+                "CFBundleDisplayName".into(),
+                Value::String("ProjEdit".into()),
+            ),
+            (
+                "CFBundleIdentifier".into(),
+                Value::String("com.example.projedit".into()),
+            ),
+            (
+                "CFBundleURLTypes".into(),
+                Value::Array(vec![Value::Dictionary(BTreeMap::from([(
+                    "CFBundleURLSchemes".into(),
+                    Value::Array(vec![
+                        Value::String("myapp".into()),
+                        Value::String("https".into()),
+                    ]),
+                )]))]),
+            ),
+            (
+                "CFBundleDocumentTypes".into(),
+                Value::Array(vec![Value::Dictionary(BTreeMap::from([
+                    ("CFBundleTypeRole".into(), Value::String("Editor".into())),
+                    (
+                        "LSItemContentTypes".into(),
+                        Value::Array(vec![Value::String("com.example.customproj".into())]),
+                    ),
+                ]))]),
+            ),
+            (
+                "UTExportedTypeDeclarations".into(),
+                Value::Array(vec![Value::Dictionary(BTreeMap::from([
+                    (
+                        "UTTypeIdentifier".into(),
+                        Value::String("com.example.customproj".into()),
+                    ),
+                    (
+                        "UTTypeTagSpecification".into(),
+                        Value::Dictionary(BTreeMap::from([
+                            (
+                                "public.filename-extension".into(),
+                                Value::Array(vec![Value::String("cproj".into())]),
+                            ),
+                            (
+                                "public.mime-type".into(),
+                                Value::String("application/x-cproj".into()),
+                            ),
+                        ])),
+                    ),
+                ]))]),
+            ),
+        ])));
+        make_bundle(&apps_root, "ProjEdit.app", &bin_plist);
+
+        let opts = base_options(&prefix, &xdg_apps, &xdg_icons);
+        let rep = run(&opts).expect("sync with schemes and mimes");
+        assert_eq!(rep.synced_desktops, 2);
+
+        let cad_desktop = xdg_apps.join("rosemary-cad-studio.desktop");
+        let cad_text = std::fs::read_to_string(&cad_desktop).unwrap();
+        assert!(cad_text.contains(&format!(
+            "Exec=/usr/local/bin/rosemary open --prefix {} -a \"{}\" %U\n",
+            opts.prefix.display(),
+            normalize_path(&cad_bundle).display()
+        )));
+        assert!(cad_text.contains(
+            "MimeType=application/x-blender;application/x-extension-f3d;model/step;\
+             x-scheme-handler/adskidmgr;x-scheme-handler/fusion360;x-scheme-handler/my-app+2.0;\n"
+        ));
+        assert!(!cad_text.contains("x-scheme-handler/http"));
+        assert!(!cad_text.contains("x-scheme-handler/https"));
+        assert!(!cad_text.contains("x-scheme-handler/file"));
+        assert!(!cad_text.contains("x-scheme-handler/mailto"));
+        assert!(!cad_text.contains("ignored"));
+
+        let proj_desktop = xdg_apps.join("rosemary-projedit.desktop");
+        let proj_text = std::fs::read_to_string(&proj_desktop).unwrap();
+        assert!(proj_text.contains(
+            "MimeType=application/x-cproj;application/x-extension-cproj;x-scheme-handler/myapp;\n"
+        ));
+        assert!(!proj_text.contains("x-scheme-handler/https"));
+
+        if let Ok(status) = Command::new("desktop-file-validate")
+            .arg(&cad_desktop)
+            .arg(&proj_desktop)
+            .status()
+        {
+            assert!(status.success(), "desktop-file-validate failed");
+        }
+
+        // Explicitly opting into system schemes emits them cleanly.
+        let mut opt_in = opts;
+        opt_in.allow_system_schemes = true;
+        run(&opt_in).expect("sync allowing system schemes");
+        let cad_opt_in = std::fs::read_to_string(&cad_desktop).unwrap();
+        assert!(cad_opt_in.contains("x-scheme-handler/http;"));
+        assert!(cad_opt_in.contains("x-scheme-handler/https;"));
+        assert!(cad_opt_in.contains("x-scheme-handler/file;"));
+        assert!(cad_opt_in.contains("x-scheme-handler/mailto;"));
+    }
+
+    #[test]
+    fn background_only_scheme_helper_emits_nodisplay_desktop() {
+        let tmp = TempDir::new("bg-scheme-helper");
+        let prefix = tmp.path().join("prefix");
+        let apps_root = prefix.join("root/Applications");
+        let xdg_apps = tmp.path().join("xdg/applications");
+        let xdg_icons = tmp.path().join("xdg/icons");
+        std::fs::create_dir_all(&apps_root).unwrap();
+        std::fs::create_dir_all(&xdg_apps).unwrap();
+        std::fs::create_dir_all(&xdg_icons).unwrap();
+
+        // Background-only OAuth callback helper with a custom scheme -> synced with NoDisplay=true.
+        let helper_plist = plist::write_xml(&Value::Dictionary(BTreeMap::from([
+            (
+                "CFBundleDisplayName".into(),
+                Value::String("Auth Helper".into()),
+            ),
+            (
+                "CFBundleIdentifier".into(),
+                Value::String("com.example.authhelper".into()),
+            ),
+            ("LSBackgroundOnly".into(), Value::Bool(true)),
+            (
+                "CFBundleURLTypes".into(),
+                Value::Array(vec![Value::Dictionary(BTreeMap::from([(
+                    "CFBundleURLSchemes".into(),
+                    Value::Array(vec![Value::String("adskidmgr".into())]),
+                )]))]),
+            ),
+        ])));
+        make_bundle(&apps_root, "Auth Helper.app", &helper_plist);
+
+        // Background-only daemon with only a filtered system scheme -> still skipped.
+        let daemon_plist = plist::write_xml(&Value::Dictionary(BTreeMap::from([
+            ("CFBundleDisplayName".into(), Value::String("Daemon".into())),
+            ("LSBackgroundOnly".into(), Value::Bool(true)),
+            (
+                "CFBundleURLTypes".into(),
+                Value::Array(vec![Value::Dictionary(BTreeMap::from([(
+                    "CFBundleURLSchemes".into(),
+                    Value::Array(vec![Value::String("https".into())]),
+                )]))]),
+            ),
+        ])));
+        make_bundle(&apps_root, "Daemon.app", &daemon_plist);
+
+        let opts = base_options(&prefix, &xdg_apps, &xdg_icons);
+        let rep = run(&opts).expect("sync bg helper");
+        assert_eq!(rep.synced_desktops, 1);
+
+        let helper_desktop = xdg_apps.join("rosemary-auth-helper.desktop");
+        let text = std::fs::read_to_string(&helper_desktop).unwrap();
+        assert!(text.contains("NoDisplay=true\n"));
+        assert!(text.contains("MimeType=x-scheme-handler/adskidmgr;\n"));
+        assert!(!xdg_apps.join("rosemary-daemon.desktop").exists());
+
+        if let Ok(status) = Command::new("desktop-file-validate")
+            .arg(&helper_desktop)
+            .status()
+        {
+            assert!(
+                status.success(),
+                "desktop-file-validate failed for bg helper"
+            );
+        }
     }
 }
