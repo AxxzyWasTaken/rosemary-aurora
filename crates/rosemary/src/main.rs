@@ -17,6 +17,7 @@ use mimalloc::MiMalloc;
 #[macro_use]
 mod output;
 mod desktop_cli;
+mod doctor_cli;
 mod prefix_cli;
 mod server_cli;
 
@@ -385,6 +386,8 @@ enum Command {
     },
     /// Compile a program's x86-64 code into the on-disk code cache without running it
     Aot(AotOptions),
+    /// Check host environment and prefix readiness
+    Doctor(doctor_cli::Options),
 }
 
 #[derive(Args, Debug)]
@@ -427,6 +430,7 @@ fn main() -> ExitCode {
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
         Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
         Some(Command::Aot(options)) => aot(options),
+        Some(Command::Doctor(options)) => doctor_cli::command(options),
         Some(Command::Run {
             options,
             mut program,
