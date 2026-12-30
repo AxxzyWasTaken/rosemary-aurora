@@ -126,6 +126,7 @@ api! {
     webkit_web_view_get_settings: fn(Ptr) -> Ptr;
     webkit_web_view_set_zoom_level: fn(Ptr, f64);
     webkit_settings_set_user_agent: fn(Ptr, *const c_char);
+    webkit_settings_set_enable_javascript: fn(Ptr, c_int);
     webkit_settings_set_enable_developer_extras: fn(Ptr, c_int);
     webkit_settings_set_enable_tabs_to_links: fn(Ptr, c_int);
     webkit_settings_set_media_playback_requires_user_gesture: fn(Ptr, c_int);
@@ -138,6 +139,7 @@ api! {
     soup_message_headers_replace: fn(Ptr, *const c_char, *const c_char);
     webkit_web_view_load_html: fn(Ptr, *const c_char, *const c_char);
     webkit_web_view_reload: fn(Ptr);
+    webkit_web_view_is_loading: fn(Ptr) -> c_int;
     webkit_web_view_get_title: fn(Ptr) -> *const c_char;
     webkit_script_dialog_get_dialog_type: fn(Ptr) -> c_int;
     webkit_script_dialog_get_message: fn(Ptr) -> *const c_char;
