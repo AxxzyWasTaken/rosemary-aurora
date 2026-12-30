@@ -1197,10 +1197,34 @@ pub(crate) fn is_chrome_popup(id: u32) -> bool {
     tracking_popup(id) || chrome_of_popup(id).is_some()
 }
 
-/// Present a chrome popup's pixels again once the host has shown or moved
-/// it. A Wayland popup shows nothing presented before its first configure,
-/// and moves only with the commit after one, and these popups are otherwise
-/// presented only when their pixels change. The reveal presents every step.
+/// Whether `event` requires repainting a chrome popup surface, returning the
+/// SDL window ID if so.
+///
+/// On Wayland HiDPI compositors (such as Hyprland), `xdg_popup.configure` and
+/// `wp_fractional_scale_v1.preferred_scale` arrive after `make_level`'s initial
+/// paint, emitting backing/scale, resize, state, or focus events without a
+/// move or expose event. Repainting on these commits the scaled buffer so the
+/// compositor does not clip or crop the popup against stale 1x dimensions.
+pub(crate) fn popup_repaint_window(event: &sdl3::video::Event) -> Option<u32> {
+    use sdl3::video::Event;
+    match *event {
+        Event::WindowMoved { window }
+        | Event::WindowExposed { window }
+        | Event::WindowBackingChanged { window }
+        | Event::WindowResized { window, .. }
+        | Event::WindowState { window }
+        | Event::WindowDisplayChanged { window }
+        | Event::WindowFocus {
+            window,
+            gained: true,
+        } => Some(window),
+        _ => None,
+    }
+}
+
+/// Present a chrome popup's pixels again once the host has shown, moved,
+/// configured, or rescaled it. A Wayland popup shows nothing presented before
+/// its first configure and may receive its HiDPI scale after creation.
 pub(crate) fn present_popup_again(id: u32) {
     TRACKING.with(|tracking| {
         if let Some(tracking) = tracking.borrow().as_ref() {
@@ -1209,6 +1233,18 @@ pub(crate) fn present_popup_again(id: u32) {
             }
         }
     });
+    let reveal = REVEAL.with(|r| {
+        let r = r.borrow();
+        let r = r.as_ref()?;
+        let (popup, popup_id) = r.popup?;
+        (popup_id == id).then_some((r.window, popup))
+    });
+    if let Some((window, popup)) = reveal
+        && let Some(pixels) =
+            with_chromes(|chromes| chromes.get(&(window as usize)).map(|c| c.pixels.clone()))
+    {
+        paint_reveal(popup, &pixels);
+    }
     let Some(window) = OVERLAYS.with(|overlays| {
         overlays
             .borrow()
@@ -2023,8 +2059,8 @@ fn make_level(parent: sdl3::Window, x: f32, y: f32, menu: Id, items: Vec<Id>) ->
         parent,
         x.round() as i32,
         y.round() as i32,
-        layout.bounds.width.ceil() as i32,
-        layout.bounds.height.ceil() as i32,
+        layout.bounds.width.ceil().max(1.0) as i32,
+        layout.bounds.height.ceil().max(1.0) as i32,
         flags,
     ) else {
         crate::window::trace(format_args!(
@@ -2070,16 +2106,21 @@ fn panel_item(item: Id) -> Item {
     }
 }
 
+fn backing_scale(surface_width: i32, window_width: i32) -> f32 {
+    if surface_width > 0 && window_width > 0 {
+        surface_width as f32 / window_width as f32
+    } else {
+        1.0
+    }
+}
+
 fn paint_level(level: &Level) {
     let theme = theme();
     let Some((width, _)) = sdl3::video::window_size(level.popup) else {
         return;
     };
     sdl3::video::present_window(level.popup, |surface| {
-        let scale = match width > 0 {
-            true => surface.width as f32 / width as f32,
-            false => 1.0,
-        };
+        let scale = backing_scale(surface.width, width);
         let length = surface.pitch as usize * surface.height as usize;
         // SAFETY: SDL reported `pitch` bytes per row for `height` rows, and
         // the surface is locked for the duration of this call.
@@ -2719,5 +2760,60 @@ mod tests {
         assert!(!parse_opaque(Some("")));
         assert!(!parse_opaque(Some("0")));
         assert!(!parse_opaque(Some("false")));
+    }
+
+    #[test]
+    fn backing_scale_handles_1x_2x_fractional_and_zero_widths() {
+        assert_eq!(backing_scale(220, 220), 1.0);
+        assert_eq!(backing_scale(440, 220), 2.0);
+        assert_eq!(backing_scale(330, 220), 1.5);
+        assert_eq!(backing_scale(0, 220), 1.0);
+        assert_eq!(backing_scale(440, 0), 1.0);
+    }
+
+    #[test]
+    fn popup_repaint_covers_hidpi_scale_configure_and_focus_gain_events() {
+        use sdl3::video::Event;
+        let id = 17;
+        for event in [
+            Event::WindowMoved { window: id },
+            Event::WindowExposed { window: id },
+            Event::WindowBackingChanged { window: id },
+            Event::WindowResized {
+                window: id,
+                width: 220,
+                height: 160,
+            },
+            Event::WindowState { window: id },
+            Event::WindowDisplayChanged { window: id },
+            Event::WindowFocus {
+                window: id,
+                gained: true,
+            },
+        ] {
+            assert_eq!(
+                popup_repaint_window(&event),
+                Some(id),
+                "expected popup repaint for {event:?}"
+            );
+        }
+        for event in [
+            Event::WindowFocus {
+                window: id,
+                gained: false,
+            },
+            Event::WindowClosed { window: id },
+            Event::WindowMouse {
+                window: id,
+                entered: true,
+            },
+            Event::Quit,
+        ] {
+            assert_eq!(
+                popup_repaint_window(&event),
+                None,
+                "did not expect popup repaint for {event:?}"
+            );
+        }
     }
 }

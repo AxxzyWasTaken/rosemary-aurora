@@ -4070,7 +4070,16 @@ pub mod video {
             )?,
             // SAFETY: the live registry prevents logical parent teardown until
             // the child has been inserted.
-            false => unsafe { create(parent, offset_x, offset_y, width, height, flags) },
+            false => {
+                let (offset_x, offset_y, width, height) = popup_host_rect(
+                    offset_x,
+                    offset_y,
+                    width,
+                    height,
+                    window_point_scale(parent),
+                );
+                unsafe { create(parent, offset_x, offset_y, width, height, flags) }
+            }
         };
         if window.is_null() {
             return None;
@@ -5423,6 +5432,22 @@ pub mod video {
     fn guest_to_host_size_on_display(display: u32, width: i32, height: i32) -> (i32, i32) {
         let inv = 1.0 / display_point_scale(display);
         (scale_dim(width, inv), scale_dim(height, inv))
+    }
+
+    pub(super) fn popup_host_rect(
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        point_scale: f64,
+    ) -> (i32, i32, i32, i32) {
+        let inv = 1.0 / point_scale;
+        (
+            scale_coord(offset_x, inv),
+            scale_coord(offset_y, inv),
+            scale_dim(width, inv),
+            scale_dim(height, inv),
+        )
     }
 
     pub(crate) fn guest_resized_size(window_id: u32, width: i32, height: i32) -> (i32, i32) {
@@ -7216,4 +7241,31 @@ fn retina_scale_conversion_preserves_native_pixels_and_roundtrips() {
     assert_eq!((gw15, gh15), (2304, 1489));
     assert_eq!((f64::from(gw15) * 1.5).round() as i32, 3456);
     assert_eq!((f64::from(gh15) * 1.5).round() as i32, 2234);
+}
+
+#[cfg(test)]
+#[test]
+fn popup_host_rect_scales_offsets_and_dimensions_for_retina_override() {
+    // Native 1x or 2x without ROSEMARY_RETINA_SCALE: point_scale == 1.0 is identity.
+    assert_eq!(
+        video::popup_host_rect(24, 30, 200, 140, 1.0),
+        (24, 30, 200, 140)
+    );
+    // ROSEMARY_RETINA_SCALE=2.0 on a 1x host: point_scale = 0.5 -> host rect doubles.
+    let scale_2x_on_1x = video::point_scale_for_density(1.0, 2.0);
+    assert_eq!(
+        video::popup_host_rect(-10, 28, 180, 120, scale_2x_on_1x),
+        (-20, 56, 360, 240)
+    );
+    // ROSEMARY_RETINA_SCALE=1.6 on a 2x host: point_scale = 1.25 -> host rect is 0.8x.
+    let scale_16_on_2x = video::point_scale_for_density(2.0, 1.6);
+    assert_eq!(
+        video::popup_host_rect(20, 30, 200, 150, scale_16_on_2x),
+        (16, 24, 160, 120)
+    );
+    // Tiny positive dimensions never collapse to zero.
+    assert_eq!(
+        video::popup_host_rect(0, 0, 1, 1, scale_16_on_2x),
+        (0, 0, 1, 1)
+    );
 }
