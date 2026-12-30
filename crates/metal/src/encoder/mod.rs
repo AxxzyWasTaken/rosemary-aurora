@@ -837,6 +837,7 @@ impl Default for RenderPassDescriptor {
 
 fn install_attachment_methods(attachment: &'static objc::class::Class) {
     methods!(attachment, {
+        "copyWithZone:" => attachment_copy, c"@24@0:8^{_NSZone=}16";
         "setClearColor:" => set_attachment_clear_color, c"v48@0:8{MTLClearColor=dddd}16";
         "setClearDepth:" => set_attachment_clear_depth, c"v24@0:8d16";
         "clearColor" => attachment_clear_color, c"{MTLClearColor=dddd}16@0:8";
@@ -904,6 +905,7 @@ pub(crate) fn install() {
         object::register::<queue::CommandBufferDescriptor>(c"MTLCommandBufferDescriptor");
     methods!(descriptor, {
         "init" => queue::command_buffer_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<queue::CommandBufferDescriptor>, c"@24@0:8^{_NSZone=}16";
         "retainedReferences" => queue::retained_references, c"B16@0:8";
         "setRetainedReferences:" => queue::set_retained_references, c"v20@0:8B16";
         "errorOptions" => queue::error_options, c"Q16@0:8";
@@ -1041,6 +1043,7 @@ pub(crate) fn install() {
     });
     methods!(compute_pass, {
         "init" => compute_pass_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<ComputePassDescriptor>, c"@24@0:8^{_NSZone=}16";
         "dispatchType" => compute_pass_dispatch_type, c"Q16@0:8";
         "setDispatchType:" => set_compute_pass_dispatch_type, c"v24@0:8Q16";
         "label" => crate::nil, c"@16@0:8";
@@ -1058,6 +1061,7 @@ pub(crate) fn install() {
     );
     methods!(pass, {
         "init" => render_pass_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => render_pass_descriptor_copy, c"@24@0:8^{_NSZone=}16";
         "dealloc" => render_pass_descriptor_dealloc, c"v16@0:8";
         "colorAttachments" => pass_color_attachments, c"@16@0:8";
         "depthAttachment" => pass_single_attachment, c"@16@0:8";

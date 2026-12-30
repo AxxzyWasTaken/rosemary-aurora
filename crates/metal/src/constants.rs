@@ -64,6 +64,18 @@ pub(super) unsafe extern "C" fn constant_values_dealloc(receiver: Id, _sel: Sel)
     objc::arc::finalize(receiver);
 }
 
+pub(super) unsafe extern "C" fn constant_values_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: an initialized `MTLFunctionConstantValues`.
+    let values = unsafe { object::body_ref::<ConstantValues>(receiver) }
+        .values
+        .clone();
+    object::make(c"MTLFunctionConstantValues", ConstantValues { values })
+}
+
 /// Read one value of an `MTLDataType` from where the guest keeps it.
 ///
 /// # Safety

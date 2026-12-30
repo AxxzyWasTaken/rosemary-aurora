@@ -60,6 +60,22 @@ pub(super) unsafe extern "C" fn color_init(receiver: Id, _sel: Sel) -> Id {
     receiver
 }
 
+pub(super) unsafe extern "C" fn color_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    let local = *color_of(receiver);
+    object::make(
+        c"MTLRenderPipelineColorAttachmentDescriptor",
+        ColorElement {
+            owner: std::ptr::null_mut(),
+            index: 0,
+            local,
+        },
+    )
+}
+
 pub(super) unsafe extern "C" fn color_value(receiver: Id, sel: Sel) -> u64 {
     let color = color_of(receiver);
     // SAFETY: a selector the runtime owns.
@@ -180,6 +196,15 @@ pub(crate) unsafe fn copy_render_pipeline_descriptor(source: Id) -> Id {
             ..*source
         },
     )
+}
+
+pub(super) unsafe extern "C" fn descriptor_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: a render pipeline descriptor of this crate's.
+    unsafe { copy_render_pipeline_descriptor(receiver) }
 }
 
 /// `-[MTLRenderPipelineDescriptor dealloc]`.

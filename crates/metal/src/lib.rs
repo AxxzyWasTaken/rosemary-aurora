@@ -334,6 +334,7 @@ pub fn bootstrap() {
         });
         methods!(constant_values_class, {
             "init" => constant_values_init, c"@16@0:8";
+            "copyWithZone:" => constant_values_copy, c"@24@0:8^{_NSZone=}16";
             "reset" => constant_values_reset, c"v16@0:8";
             "dealloc" => constant_values_dealloc, c"v16@0:8";
             "setConstantValue:type:atIndex:" => set_constant_at_index, c"v40@0:8r^v16Q24Q32";
@@ -399,6 +400,7 @@ fn install_stubs() {
     let binary_archive = object::register::<()>(c"MTLBinaryArchiveDescriptor");
     methods!(binary_archive, {
         "init" => stub_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<()>, c"@24@0:8^{_NSZone=}16";
         "url" => nil, c"@16@0:8";
         "setUrl:" => no_op, c"v24@0:8@16";
         "label" => nil, c"@16@0:8";
@@ -408,6 +410,7 @@ fn install_stubs() {
     let residency_set = object::register::<()>(c"MTLResidencySetDescriptor");
     methods!(residency_set, {
         "init" => stub_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<()>, c"@24@0:8^{_NSZone=}16";
         "initialCapacity" => zero, c"Q16@0:8";
         "setInitialCapacity:" => no_op, c"v24@0:8Q16";
         "label" => nil, c"@16@0:8";
@@ -420,6 +423,7 @@ fn install_stubs() {
     });
     methods!(linked_functions, {
         "init" => stub_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<()>, c"@24@0:8^{_NSZone=}16";
         "functions" => nil, c"@16@0:8";
         "binaryFunctions" => nil, c"@16@0:8";
         "groups" => nil, c"@16@0:8";
@@ -446,6 +450,7 @@ fn install_stubs() {
     let capture_descriptor = object::register::<()>(c"MTLCaptureDescriptor");
     methods!(capture_descriptor, {
         "init" => stub_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<()>, c"@24@0:8^{_NSZone=}16";
         "captureObject" => nil, c"@16@0:8";
         "setCaptureObject:" => no_op, c"v24@0:8@16";
         "destination" => zero, c"q16@0:8";

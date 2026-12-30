@@ -74,6 +74,7 @@ pub(super) unsafe extern "C" fn queue_device(receiver: Id, _sel: Sel) -> Id {
 }
 
 /// `MTLCommandBufferDescriptor`.
+#[derive(Clone, Copy)]
 pub(super) struct CommandBufferDescriptor {
     retained_references: bool,
     error_options: u64,

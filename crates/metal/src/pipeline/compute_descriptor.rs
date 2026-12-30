@@ -125,10 +125,34 @@ unsafe extern "C" fn max_call_stack_depth(_receiver: Id, _sel: Sel) -> u64 {
     1
 }
 
+unsafe extern "C" fn copy(receiver: Id, _sel: Sel, _zone: *mut std::ffi::c_void) -> Id {
+    // SAFETY: a compute pipeline descriptor of this crate's.
+    let source = unsafe { object::body_ref::<ComputeDescriptor>(receiver) };
+    let stage_input = if source.stage_input.is_null() {
+        std::ptr::null_mut()
+    } else if object::is_kind(source.stage_input, c"MTLStageInputOutputDescriptor")
+        || object::is_kind(source.stage_input, c"MTLVertexDescriptor")
+    {
+        // SAFETY: checked to be a vertex / stage-input descriptor of this crate's.
+        unsafe { crate::resource::copy_vertex_descriptor(source.stage_input) }
+    } else {
+        objc::arc::retain(source.stage_input)
+    };
+    object::make(
+        c"MTLComputePipelineDescriptor",
+        ComputeDescriptor {
+            function: objc::arc::retain(source.function),
+            stage_input,
+            buffers: unsafe { super::buffer_descriptor::copy_array(source.buffers) },
+        },
+    )
+}
+
 pub(super) fn install() {
     let class = object::register::<ComputeDescriptor>(c"MTLComputePipelineDescriptor");
     methods!(class, {
         "init" => init, c"@16@0:8";
+        "copyWithZone:" => copy, c"@24@0:8^{_NSZone=}16";
         "reset" => reset, c"v16@0:8";
         "dealloc" => dealloc, c"v16@0:8";
         "computeFunction" => object_value, c"@16@0:8";

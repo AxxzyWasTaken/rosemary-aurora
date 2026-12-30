@@ -302,6 +302,111 @@ fn texture_descriptor_copies_preserve_settings_and_are_independent() {
     }
 }
 
+#[test]
+fn metal_descriptors_copy_independently() {
+    isolate_metal_fixture!();
+    bootstrap();
+    // SAFETY: objects created and owned by this test, sent their registered selectors.
+    unsafe {
+        let make = |name: &std::ffi::CStr| {
+            let class = objc::class::lookup(name).expect("registered");
+            send(send(objc::class::ptr(class) as Id, "alloc"), "init")
+        };
+
+        // MTLRenderPipelineDescriptor + color attachment + vertex descriptor copy.
+        let rpd = make(c"MTLRenderPipelineDescriptor");
+        send_number(rpd, "setDepthAttachmentPixelFormat:", 252);
+        send_number(rpd, "setSampleCount:", 4);
+        let colors = send(rpd, "colorAttachments");
+        let (subscript, sub_sel) = method::<unsafe extern "C" fn(Id, Sel, usize) -> Id>(
+            colors,
+            "objectAtIndexedSubscript:",
+        );
+        let color0 = subscript(colors, sub_sel, 0);
+        send_number(color0, "setPixelFormat:", 80);
+        let vdesc = send(rpd, "vertexDescriptor");
+        let vlayouts = send(vdesc, "layouts");
+        let layout0 = subscript(vlayouts, sub_sel, 0);
+        send_number(layout0, "setStride:", 32);
+
+        let rpd_copy = send(rpd, "copy");
+        assert!(!rpd_copy.is_null() && rpd_copy != rpd);
+        let color0_copy = send(color0, "copy");
+        assert!(!color0_copy.is_null() && color0_copy != color0);
+        assert_eq!(send_number_result(color0_copy, "pixelFormat"), 80);
+        let vdesc_copy = send(vdesc, "copy");
+        assert!(!vdesc_copy.is_null() && vdesc_copy != vdesc);
+        let layout0_copy = send(layout0, "copy");
+        assert!(!layout0_copy.is_null() && layout0_copy != layout0);
+        assert_eq!(send_number_result(layout0_copy, "stride"), 32);
+
+        // Mutating the original must not affect any copy.
+        send_number(rpd, "setDepthAttachmentPixelFormat:", 0);
+        send_number(color0, "setPixelFormat:", 70);
+        send_number(layout0, "setStride:", 64);
+        assert_eq!(
+            send_number_result(rpd_copy, "depthAttachmentPixelFormat"),
+            252
+        );
+        assert_eq!(send_number_result(rpd_copy, "sampleCount"), 4);
+        let copied_color0 = subscript(send(rpd_copy, "colorAttachments"), sub_sel, 0);
+        assert_eq!(send_number_result(copied_color0, "pixelFormat"), 80);
+        let copied_layout0 = subscript(
+            send(send(rpd_copy, "vertexDescriptor"), "layouts"),
+            sub_sel,
+            0,
+        );
+        assert_eq!(send_number_result(copied_layout0, "stride"), 32);
+        assert_eq!(send_number_result(color0_copy, "pixelFormat"), 80);
+        assert_eq!(send_number_result(layout0_copy, "stride"), 32);
+
+        for obj in [rpd, rpd_copy, color0_copy, vdesc_copy, layout0_copy] {
+            objc::arc::release(obj);
+        }
+
+        // MTLRenderPassDescriptor + attachment copy.
+        let rpass = make(c"MTLRenderPassDescriptor");
+        send_number(rpass, "setRenderTargetArrayLength:", 4);
+        let pass_color0 = subscript(send(rpass, "colorAttachments"), sub_sel, 0);
+        send_number(pass_color0, "setLoadAction:", 2);
+        let rpass_copy = send(rpass, "copy");
+        let pass_color0_copy = send(pass_color0, "copy");
+        send_number(rpass, "setRenderTargetArrayLength:", 1);
+        send_number(pass_color0, "setLoadAction:", 0);
+        assert_eq!(send_number_result(rpass_copy, "renderTargetArrayLength"), 4);
+        let copied_pass_color0 = subscript(send(rpass_copy, "colorAttachments"), sub_sel, 0);
+        assert_eq!(send_number_result(copied_pass_color0, "loadAction"), 2);
+        assert_eq!(send_number_result(pass_color0_copy, "loadAction"), 2);
+        for obj in [rpass, rpass_copy, pass_color0_copy] {
+            objc::arc::release(obj);
+        }
+
+        // Remaining NSCopying Metal descriptors.
+        for name in [
+            c"MTLCompileOptions",
+            c"MTLComputePipelineDescriptor",
+            c"MTLSamplerDescriptor",
+            c"MTLDepthStencilDescriptor",
+            c"MTLStencilDescriptor",
+            c"MTLStageInputOutputDescriptor",
+            c"MTLHeapDescriptor",
+            c"MTLCommandBufferDescriptor",
+            c"MTLComputePassDescriptor",
+            c"MTLFunctionConstantValues",
+            c"MTLBinaryArchiveDescriptor",
+            c"MTLResidencySetDescriptor",
+            c"MTLLinkedFunctions",
+            c"MTLCaptureDescriptor",
+        ] {
+            let orig = make(name);
+            let copy = send(orig, "copy");
+            assert!(!copy.is_null() && copy != orig, "{name:?}");
+            objc::arc::release(orig);
+            objc::arc::release(copy);
+        }
+    }
+}
+
 /// ANGLE sets the math options macOS 15 introduced, and `fastMathEnabled` is
 /// the same setting seen as Fast or Safe mode.
 #[test]

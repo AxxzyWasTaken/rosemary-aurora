@@ -367,6 +367,25 @@ unsafe extern "C" fn compile_options_dealloc(receiver: Id, _sel: Sel) {
     objc::arc::finalize(receiver);
 }
 
+unsafe extern "C" fn compile_options_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: an options object `-init` established.
+    let options = unsafe { object::body_ref::<CompileOptions>(receiver) };
+    object::make(
+        c"MTLCompileOptions",
+        CompileOptions {
+            macros: options.macros.clone(),
+            math_mode: options.math_mode,
+            math_functions: options.math_functions,
+            preserve_invariance: options.preserve_invariance,
+            language_version: options.language_version,
+        },
+    )
+}
+
 /// `-setPreprocessorMacros:`: a dictionary of names to strings or numbers,
 /// kept as the text each defines.
 unsafe extern "C" fn set_preprocessor_macros(receiver: Id, _sel: Sel, dictionary: Id) {
@@ -487,6 +506,7 @@ pub(crate) fn install() {
     let options = object::register::<CompileOptions>(c"MTLCompileOptions");
     methods!(options, {
         "init" => compile_options_init, c"@16@0:8";
+        "copyWithZone:" => compile_options_copy, c"@24@0:8^{_NSZone=}16";
         "dealloc" => compile_options_dealloc, c"v16@0:8";
         "setFastMathEnabled:" => set_compile_options_flag, c"v20@0:8c16";
         "fastMathEnabled" => fast_math_enabled, c"c16@0:8";
@@ -525,6 +545,7 @@ pub(crate) fn install() {
         "isRasterizationEnabled" => descriptor_number, c"Q16@0:8";
         "inputPrimitiveTopology" => descriptor_number, c"Q16@0:8";
         "init" => descriptor_init, c"@16@0:8";
+        "copyWithZone:" => descriptor_copy, c"@24@0:8^{_NSZone=}16";
         "colorAttachments" => color_attachments, c"@16@0:8";
         "dealloc" => descriptor_dealloc, c"v16@0:8";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
@@ -565,6 +586,9 @@ pub(crate) fn install() {
         if name != c"RosemaryMTLColorAttachmentDescriptor" {
             methods!(color, { "init" => descriptor::color_init, c"@16@0:8"; });
         }
+        methods!(color, {
+            "copyWithZone:" => descriptor::color_copy, c"@24@0:8^{_NSZone=}16";
+        });
         for selector in [
             "setPixelFormat:",
             "setBlendingEnabled:",

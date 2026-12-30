@@ -211,6 +211,7 @@ pub(crate) fn install() {
     });
     methods!(sampler_descriptor, {
         "init" => sampler_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<SamplerDescriptor>, c"@24@0:8^{_NSZone=}16";
         "setLodMinClamp:" => set_sampler_clamp, c"v20@0:8f16";
         "setLodMaxClamp:" => set_sampler_clamp, c"v20@0:8f16";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
@@ -241,6 +242,7 @@ pub(crate) fn install() {
     let stencil = object::register::<StencilState>(c"MTLStencilDescriptor");
     methods!(depth, {
         "init" => depth_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<DepthStencilState>, c"@24@0:8^{_NSZone=}16";
         "depthCompareFunction" => depth_compare, c"Q16@0:8";
         "setDepthCompareFunction:" => set_depth_compare, c"v24@0:8Q16";
         "isDepthWriteEnabled" => depth_write, c"c16@0:8";
@@ -253,6 +255,7 @@ pub(crate) fn install() {
     });
     methods!(stencil, {
         "init" => stencil_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<StencilState>, c"@24@0:8^{_NSZone=}16";
     });
     for selector in [
         "setStencilCompareFunction:",
@@ -274,6 +277,7 @@ pub(crate) fn install() {
     let element = object::register::<VertexElement>(c"RosemaryMTLVertexElement");
     methods!(vertex, {
         "init" => vertex_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => vertex_descriptor_copy, c"@24@0:8^{_NSZone=}16";
         "layouts" => vertex_layouts, c"@16@0:8";
         "attributes" => vertex_attributes, c"@16@0:8";
         "dealloc" => vertex_descriptor_dealloc, c"v16@0:8";
@@ -287,6 +291,7 @@ pub(crate) fn install() {
     let stage_input = object::register::<VertexDescriptor>(c"MTLStageInputOutputDescriptor");
     methods!(stage_input, {
         "init" => vertex_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => vertex_descriptor_copy, c"@24@0:8^{_NSZone=}16";
         "reset" => vertex_descriptor_init, c"@16@0:8";
         "layouts" => vertex_layouts, c"@16@0:8";
         "attributes" => vertex_attributes, c"@16@0:8";
@@ -315,6 +320,9 @@ pub(crate) fn install() {
         methods!(class, { "init" => vertex_attribute_init, c"@16@0:8"; });
     }
     for class in [element, layout, attribute, stage_layout, stage_attribute] {
+        methods!(class, {
+            "copyWithZone:" => vertex_element_copy, c"@24@0:8^{_NSZone=}16";
+        });
         for selector in [
             "setStride:",
             "setStepFunction:",

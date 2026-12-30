@@ -104,6 +104,37 @@ pub(crate) fn is_kind(object: Id, name: &CStr) -> bool {
     })
 }
 
+/// `copyWithZone:` for descriptor classes whose body is plain `Copy` data.
+/// Allocates via `allocWithZone:` and `init` on the receiver's own class so
+/// Objective-C subclasses are preserved.
+pub(crate) unsafe extern "C" fn copy_pod<T: Copy>(
+    receiver: Id,
+    _sel: objc::sel::Sel,
+    zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: a live receiver of this crate's class or a subclass of it.
+    let value = *unsafe { body_ref::<T>(receiver) };
+    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
+        return std::ptr::null_mut();
+    };
+    let allocate: unsafe extern "C" fn(Id, objc::sel::Sel, *mut std::ffi::c_void) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let copied = unsafe {
+        darwin::call_as_darwin!(allocate(
+            objc::class::ptr(class) as Id,
+            objc::sel::get("allocWithZone:"),
+            zone
+        ))
+    };
+    let initialize: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let copied = unsafe { darwin::call_as_darwin!(initialize(copied, objc::sel::get("init"))) };
+    if !copied.is_null() {
+        *unsafe { body::<T>(copied) } = value;
+    }
+    copied
+}
+
 macro_rules! methods {
     ($class:expr, { $( $sel:literal => $imp:expr, $types:literal );* $(;)? }) => {{
         let class: &'static objc::class::Class = $class;
