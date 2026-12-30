@@ -102,6 +102,12 @@ fn handle_unix_syscall(number: u32, args: [u64; 6]) -> Option<Result<u64, i32>> 
         numbers::bsd::SYS_fstatfs | numbers::bsd::SYS_fstatfs64 => {
             unix_call!(unsafe crate::stat::fstatfs(args[0], args[1]))
         }
+        numbers::bsd::SYS_fileport_makeport => {
+            unix_call!(unsafe crate::mach::fileport::fileport_makeport(args[0], args[1]))
+        }
+        numbers::bsd::SYS_fileport_makefd => {
+            unix_call!(unsafe crate::mach::fileport::fileport_makefd(args[0]))
+        }
         _ => return None,
     })
 }

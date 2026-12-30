@@ -332,6 +332,9 @@ mod refkind {
     /// A send right to a memory entry: its object is the descriptor at
     /// `fd_index`, its window `size` bytes from `address`.
     pub const MEMORY: u8 = 6;
+    /// A send right to a fileport: its open file description is the descriptor
+    /// at `fd_index`.
+    pub const FILEPORT: u8 = 7;
 }
 
 #[derive(Clone, Copy)]
@@ -493,6 +496,17 @@ impl Reference {
                 ),
                 None => MACH_PORT_DEAD,
             },
+            refkind::FILEPORT => match usize::try_from(self.fd_index)
+                .ok()
+                .and_then(|index| message.take_fd(index))
+            {
+                // SAFETY: a descriptor that arrived over `SCM_RIGHTS`, now
+                // owned by this process.
+                Some(fd) => {
+                    super::fileport::adopt(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+                }
+                None => MACH_PORT_DEAD,
+            },
             _ => MACH_PORT_NULL,
         }
     }
@@ -518,6 +532,12 @@ enum Pending {
         entry: std::sync::Arc<super::entry::Entry>,
         moved: Option<Name>,
     },
+    /// A fileport, kept alive while its descriptor is in flight, and the name
+    /// to release once it is away when the right was moved.
+    FilePort {
+        fd: std::sync::Arc<std::os::fd::OwnedFd>,
+        moved: Option<Name>,
+    },
 }
 
 impl Pending {
@@ -527,7 +547,8 @@ impl Pending {
             Pending::Copied
             | Pending::Moved(_)
             | Pending::Deallocate { .. }
-            | Pending::Memory { .. } => {}
+            | Pending::Memory { .. }
+            | Pending::FilePort { .. } => {}
             Pending::Receive { moved, address } => {
                 // SAFETY: the descriptors taken out of the space above, never
                 // handed to anything else.
@@ -547,9 +568,14 @@ impl Pending {
     /// The send succeeded: consume what the disposition said it would.
     fn commit(self) {
         match self {
-            Pending::Copied | Pending::Memory { moved: None, .. } => {}
+            Pending::Copied
+            | Pending::Memory { moved: None, .. }
+            | Pending::FilePort { moved: None, .. } => {}
             Pending::Moved(name)
             | Pending::Memory {
+                moved: Some(name), ..
+            }
+            | Pending::FilePort {
                 moved: Some(name), ..
             } => {
                 super::space::mach_port_deallocate(space::TASK_SELF, name);
@@ -599,6 +625,21 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
             },
             Some(Pending::Memory {
                 entry,
+                moved: (disposition == MOVE_SEND).then_some(name),
+            }),
+        ));
+    }
+    if matches!(disposition, COPY_SEND | MOVE_SEND)
+        && let Some(fd) = super::fileport::lookup(name)
+    {
+        return Ok((
+            Reference {
+                kind: refkind::FILEPORT,
+                disposition: MOVE_SEND as u8,
+                ..Reference::NONE
+            },
+            Some(Pending::FilePort {
+                fd,
                 moved: (disposition == MOVE_SEND).then_some(name),
             }),
         ));
@@ -798,6 +839,12 @@ fn attach(
             if let Some(Pending::Memory { entry, .. }) = held {
                 reference.fd_index = fds.len() as i16;
                 fds.push(entry.object.fd());
+            }
+        }
+        refkind::FILEPORT => {
+            if let Some(Pending::FilePort { fd, .. }) = held {
+                reference.fd_index = fds.len() as i16;
+                fds.push(fd.as_raw_fd());
             }
         }
         refkind::SEND if reference.disposition as u32 != MOVE_SEND_ONCE => {
@@ -2068,6 +2115,61 @@ mod tests {
             *theirs = 0xa5;
             assert_eq!(*mine, 0xa5, "the pages are shared, not copied");
         }
+        space::destroy(port);
+    }
+
+    #[test]
+    fn a_port_descriptor_carries_a_fileport_across_mach_msg() {
+        let mut fds = [-1i32; 2];
+        // SAFETY: writable two-int array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+
+        let mut fp = MACH_PORT_NULL;
+        // SAFETY: valid fd and writable out-parameter.
+        assert_eq!(
+            unsafe { super::super::fileport::fileport_makeport(read_fd, &mut fp) },
+            0
+        );
+        unsafe { libc::close(read_fd) };
+
+        let port = allocate_receive();
+        let mut descriptor = fp.to_le_bytes().to_vec();
+        descriptor.extend_from_slice(&0u32.to_le_bytes());
+        descriptor.extend_from_slice(&[0, 0, MOVE_SEND as u8, descriptor::PORT]);
+        assert_eq!(send_complex(port, &[descriptor], &[]), MACH_MSG_SUCCESS);
+
+        // `MOVE_SEND` released the sender's fileport name.
+        assert_eq!(unsafe { super::super::fileport::fileport_makefd(fp) }, -1);
+
+        let arrived = take(port, 1000).expect("the message");
+        let name = word(&arrived, HEADER + BODY);
+        assert_ne!(name, MACH_PORT_NULL);
+        assert_ne!(name, MACH_PORT_DEAD);
+
+        let received_fd = unsafe { super::super::fileport::fileport_makefd(name) };
+        assert!(received_fd >= 0);
+
+        let payload = b"mojo";
+        assert_eq!(
+            unsafe { libc::write(write_fd, payload.as_ptr().cast(), payload.len()) },
+            payload.len() as isize
+        );
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            unsafe { libc::read(received_fd, buf.as_mut_ptr().cast(), buf.len()) },
+            buf.len() as isize
+        );
+        assert_eq!(&buf, payload);
+
+        unsafe {
+            libc::close(received_fd);
+            libc::close(write_fd);
+        }
+        assert_eq!(
+            space::mach_port_deallocate(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
         space::destroy(port);
     }
 
