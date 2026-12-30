@@ -1213,7 +1213,7 @@ fn capture_allows_drag(id: u32, buttons: u32) -> bool {
 ///
 /// The base coordinate system is the whole frame, so a titlebar this runtime
 /// draws is above the content view's top.
-fn location(window: Id, x: f32, y: f32) -> NSPoint {
+pub(crate) fn location(window: Id, x: f32, y: f32) -> NSPoint {
     // Only a fullscreen logical frame is placed by the host surface: a
     // windowed frame follows `-setFrame:` before SDL's resize lands.
     if window::fullscreen_frame(window).is_some()

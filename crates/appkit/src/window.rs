@@ -1263,16 +1263,35 @@ pub(crate) fn fullscreen_frame(object: Id) -> Option<NSRect> {
 }
 
 /// The logical AppKit frame in host surface points, with a top-left origin.
-/// The physical surface remains display-sized even when AppKit's frame shrinks.
+/// The physical surface remains display-sized in fullscreen, and a tiling
+/// compositor may keep the host surface larger than a pending windowed
+/// `-setFrame:` or `-setContentSize:` request.
 pub(crate) fn surface_frame(object: Id) -> Option<NSRect> {
     let host = host_frame(object)?;
-    let logical = fullscreen_frame(object).unwrap_or(host);
+    if let Some(logical) = fullscreen_frame(object) {
+        return Some(NSRect {
+            origin: NSPoint {
+                x: logical.origin.x - host.origin.x,
+                y: host.origin.y + host.size.height - logical.origin.y - logical.size.height,
+            },
+            size: logical.size,
+        });
+    }
+    let window = window_of(object);
+    if window.size_pending != 0 {
+        let width = (window.requested.size.width as i32).max(1);
+        let height = (window.requested.size.height as i32).max(1);
+        return Some(NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize {
+                width: f64::from(width),
+                height: f64::from(height),
+            },
+        });
+    }
     Some(NSRect {
-        origin: NSPoint {
-            x: logical.origin.x - host.origin.x,
-            y: host.origin.y + host.size.height - logical.origin.y - logical.size.height,
-        },
-        size: logical.size,
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: host.size,
     })
 }
 
@@ -2385,6 +2404,9 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
     // shown one reports it later: the content view follows now either way.
     if sdl3::video::window_size(sdl) != Some((width.max(1), height.max(1))) {
         window.size_pending = 1;
+        crate::backing::window_background_changed(receiver);
+    } else {
+        window.size_pending = 0;
     }
     fit_content_view_to(
         receiver,
@@ -2433,14 +2455,16 @@ unsafe extern "C" fn set_frame_origin(
     if sdl.is_null() {
         return;
     }
-    let (w, h) = sdl3::video::window_size(sdl).unwrap_or((0, 0));
-    let rect = NSRect {
-        origin,
-        size: NSSize {
+    let size = if window.size_pending != 0 {
+        window.requested.size
+    } else {
+        let (w, h) = sdl3::video::window_size(sdl).unwrap_or((0, 0));
+        NSSize {
             width: w as f64,
             height: h as f64,
-        },
+        }
     };
+    let rect = NSRect { origin, size };
     window.requested = rect;
     let (x, y, _, _) = crate::geometry::rect_to_sdl(rect);
     let (local_x, local_y) = local_position(sdl, x, y);
@@ -2478,6 +2502,9 @@ unsafe extern "C" fn set_content_size(receiver: Id, _sel: Sel, size: NSSize) {
         sdl3::video::set_window_size(sdl, width, height);
         if sdl3::video::window_size(sdl) != Some((width, height)) {
             window.size_pending = 1;
+            crate::backing::window_background_changed(receiver);
+        } else {
+            window.size_pending = 0;
         }
         fit_content_view_to(receiver, size);
         autosave_frame(receiver);
@@ -6702,5 +6729,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pending_windowed_resize_anchors_backing_at_top_left_matching_clicks() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::lookup(c"NSWindow").expect("NSWindow registered");
+        let object = objc::object::create_instance(class, 0);
+        let initial = NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        };
+        if !unsafe { init_with_content_rect_for_tests(object, initial) } {
+            objc::arc::release(object);
+            objc::arc::pool_pop(pool);
+            return;
+        }
+        // Simulate a tiling compositor keeping the host SDL surface at 800x600
+        // after the guest requests a smaller 400x200 frame.
+        let requested = NSSize {
+            width: 400.0,
+            height: 200.0,
+        };
+        let window = window_of(object);
+        window.requested.size = requested;
+        window.size_pending = 1;
+        fit_content_view_to(object, requested);
+
+        let surface = surface_frame(object).expect("surface_frame");
+        assert_eq!(
+            surface,
+            NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: requested,
+            }
+        );
+
+        let content = content_view_of(object);
+        let sdl = window.sdl;
+        let (host_w, host_h) = sdl3::video::window_size(sdl).unwrap();
+        let (pix_w, pix_h) = sdl3::video::window_size_in_pixels(sdl).unwrap();
+        let sx = f64::from(pix_w) / f64::from(host_w.max(1));
+        let sy = f64::from(pix_h) / f64::from(host_h.max(1));
+        let inset = content_inset(object);
+        let placed = crate::backing::placed_rect_for_tests(object, content).expect("placed rect");
+        assert_eq!(placed.x, 0);
+        assert_eq!(placed.y, (inset * sy).round() as i64);
+        assert_eq!(placed.width, (requested.width * sx).round() as i64);
+        assert_eq!(
+            placed.height,
+            ((requested.height - inset) * sy).round() as i64
+        );
+
+        // A click at the center of the rendered content view must land at the
+        // center of the content view in AppKit window coordinates.
+        let click_x = (placed.x as f64 + placed.width as f64 / 2.0) / sx;
+        let click_y = (placed.y as f64 + placed.height as f64 / 2.0) / sy;
+        let loc = crate::event::location(object, click_x as f32, click_y as f32);
+        assert!((loc.x - requested.width / 2.0).abs() < 1.0, "loc={loc:?}");
+        assert!(
+            (loc.y - (requested.height - inset) / 2.0).abs() < 1.0,
+            "loc={loc:?}"
+        );
+
+        // Moving the window while a resize is still pending must not clobber
+        // the pending requested size with the compositor's tiled size.
+        unsafe {
+            set_frame_origin(
+                object,
+                objc::sel::get("setFrameOrigin:"),
+                NSPoint { x: 100.0, y: 120.0 },
+            );
+        }
+        assert_eq!(surface_frame(object).unwrap().size, requested);
+
+        objc::arc::release(object);
+        objc::arc::pool_pop(pool);
     }
 }
