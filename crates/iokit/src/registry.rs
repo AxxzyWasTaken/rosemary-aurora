@@ -23,6 +23,10 @@ const NO_DEVICE: IOReturn = 0xe000_02c0u32 as i32;
 const BAD_ARGUMENT: IOReturn = 0xe000_02c2u32 as i32;
 /// `io_name_t` buffer length in `<IOKit/IOTypes.h>`.
 const IO_NAME_LEN: usize = 128;
+/// `kIORegistryIterateRecursively` from `<IOKit/IOKitLib.h>`.
+const ITERATE_RECURSIVELY: u32 = 0x0000_0001;
+/// `kIORegistryIterateParents` from `<IOKit/IOKitLib.h>`.
+const ITERATE_PARENTS: u32 = 0x0000_0002;
 
 /// Synthetic `io_service_t` for the root `IOPlatformExpertDevice` entry.
 /// Kept disjoint from positive SDL joystick instance ids, `ROOT_POWER_DOMAIN`,
@@ -86,14 +90,73 @@ fn derive_serial_number(uuid: [u8; 16]) -> String {
 /// Iterator handles are kept separate from the positive SDL instance ids used
 /// as synthetic `io_service_t`s.
 static NEXT_ITERATOR: AtomicU32 = AtomicU32::new(0x8000_0000);
-/// An iterator's services and how far through them it is. Kept whole rather
-/// than consumed, so `IOIteratorReset` can start it over.
-struct Listing {
-    services: Vec<IoObject>,
+/// One level of an `io_iterator_t`. Kept whole rather than drained so
+/// `IOIteratorReset` can start it over, and stacked for
+/// `IORegistryIteratorEnterEntry`/`IORegistryIteratorExitEntry`.
+struct Frame {
+    entries: Vec<IoObject>,
     next: usize,
+    current: Option<IoObject>,
+}
+
+struct Listing {
+    plane: Option<Vec<u8>>,
+    options: u32,
+    frames: Vec<Frame>,
 }
 
 static ITERATORS: Mutex<BTreeMap<IoObject, Listing>> = Mutex::new(BTreeMap::new());
+
+fn insert_iterator(plane: Option<Vec<u8>>, options: u32, entries: Vec<IoObject>) -> IoObject {
+    let iterator = NEXT_ITERATOR.fetch_add(1, Ordering::Relaxed);
+    ITERATORS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        iterator,
+        Listing {
+            plane,
+            options,
+            frames: vec![Frame {
+                entries,
+                next: 0,
+                current: None,
+            }],
+        },
+    );
+    iterator
+}
+
+fn plane_root_entries(plane: &[u8], options: u32) -> Vec<IoObject> {
+    if options & ITERATE_PARENTS != 0 {
+        return Vec::new();
+    }
+    match plane {
+        b"IOService" => {
+            let mut entries = vec![PLATFORM_EXPERT_DEVICE];
+            if options & ITERATE_RECURSIVELY != 0 {
+                entries.extend(crate::api::services());
+            }
+            entries
+        }
+        b"IODeviceTree" => vec![PLATFORM_EXPERT_DEVICE],
+        b"IOPower" => vec![ROOT_POWER_DOMAIN],
+        _ => Vec::new(),
+    }
+}
+
+fn entry_relatives(entry: IoObject, plane: &[u8], options: u32) -> Vec<IoObject> {
+    if plane != b"IOService" {
+        return Vec::new();
+    }
+    if options & ITERATE_PARENTS != 0 {
+        if crate::api::device_for_service(entry).is_some() {
+            return vec![PLATFORM_EXPERT_DEVICE];
+        }
+        return Vec::new();
+    }
+    if entry == PLATFORM_EXPERT_DEVICE {
+        return crate::api::services();
+    }
+    Vec::new()
+}
 
 /// `mach_port_t kIOMasterPortDefault` - and `kIOMainPortDefault`, its current
 /// spelling.
@@ -266,19 +329,10 @@ pub unsafe extern "C" fn IOServiceGetMatchingServices(
     // SAFETY: the reference the caller handed over.
     unsafe { consume(matching) };
     if !existing.is_null() {
-        let iterator = NEXT_ITERATOR.fetch_add(1, Ordering::Relaxed);
-        {
-            ITERATORS.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                iterator,
-                Listing {
-                    services: services.to_vec(),
-                    next: 0,
-                },
-            );
-        }
+        let count = services.len();
+        let iterator = insert_iterator(None, 0, services);
         crate::trace_hid(format_args!(
-            "IOServiceGetMatchingServices -> {} service(s)",
-            services.len()
+            "IOServiceGetMatchingServices -> {count} service(s)"
         ));
         // SAFETY: an out parameter the caller sized.
         unsafe { existing.write(iterator) };
@@ -306,8 +360,13 @@ pub unsafe extern "C" fn IOIteratorNext(iterator: IoObject) -> IoObject {
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(&iterator)
         .and_then(|listing| {
-            let service = listing.services.get(listing.next).copied()?;
-            listing.next += 1;
+            let frame = listing.frames.last_mut()?;
+            let Some(&service) = frame.entries.get(frame.next) else {
+                frame.current = None;
+                return None;
+            };
+            frame.next += 1;
+            frame.current = Some(service);
             Some(service)
         })
         .unwrap_or(0)
@@ -320,7 +379,11 @@ pub unsafe extern "C" fn IOIteratorReset(iterator: IoObject) {
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(&iterator)
     {
-        listing.next = 0;
+        listing.frames.truncate(1);
+        if let Some(root) = listing.frames.first_mut() {
+            root.next = 0;
+            root.current = None;
+        }
     }
 }
 
@@ -389,6 +452,21 @@ pub unsafe extern "C" fn IORegistryEntryGetRegistryEntryID(
     }
 }
 
+/// Write a NUL-terminated string into an `io_name_t` (`char[128]`) buffer.
+///
+/// # Safety
+///
+/// `out` must point to a writable `IO_NAME_LEN`-byte buffer.
+unsafe fn write_io_name(out: *mut c_char, text: &str) {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(IO_NAME_LEN - 1);
+    // SAFETY: caller provides an `io_name_t` (`char[128]`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), out, len);
+        out.add(len).write(0);
+    }
+}
+
 /// `kern_return_t IORegistryEntryGetName(io_registry_entry_t, io_name_t)`.
 pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_char) -> KernReturn {
     if name.is_null() {
@@ -403,13 +481,8 @@ pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_ch
         unsafe { name.write(0) };
         return NO_DEVICE;
     };
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(IO_NAME_LEN - 1);
     // SAFETY: caller provides an `io_name_t` (`char[128]`).
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), name, len);
-        name.add(len).write(0);
-    }
+    unsafe { write_io_name(name, &text) };
     SUCCESS
 }
 
@@ -799,18 +872,96 @@ pub unsafe extern "C" fn IOBSDNameMatching(
     unsafe { matching_on(b"BSD Name", name) }
 }
 
-/// `kern_return_t IORegistryEntryCreateIterator(entry, plane, options, io_iterator_t *)`:
-/// an empty iterator, as the registry here has no children to walk.
-pub unsafe extern "C" fn IORegistryEntryCreateIterator(
-    _entry: IoObject,
-    _plane: *const c_char,
-    _options: u32,
+/// `kern_return_t IORegistryCreateIterator(port, plane, options, io_iterator_t *)`.
+pub unsafe extern "C" fn IORegistryCreateIterator(
+    _port: u32,
+    plane: *const c_char,
+    options: u32,
     iterator: *mut IoObject,
 ) -> KernReturn {
-    if !iterator.is_null() {
+    if iterator.is_null() {
+        return BAD_ARGUMENT;
+    }
+    let Some(plane) = (unsafe { corefoundation::string::cstr_bytes(plane) }) else {
         // SAFETY: the caller's out-parameter.
         unsafe { iterator.write(0) };
+        return BAD_ARGUMENT;
+    };
+    let entries = plane_root_entries(plane, options);
+    let handle = insert_iterator(Some(plane.to_vec()), options, entries);
+    // SAFETY: the caller's out-parameter.
+    unsafe { iterator.write(handle) };
+    SUCCESS
+}
+
+/// `kern_return_t IORegistryEntryCreateIterator(entry, plane, options, io_iterator_t *)`.
+pub unsafe extern "C" fn IORegistryEntryCreateIterator(
+    entry: IoObject,
+    plane: *const c_char,
+    options: u32,
+    iterator: *mut IoObject,
+) -> KernReturn {
+    if iterator.is_null() {
+        return BAD_ARGUMENT;
     }
+    let Some(plane) = (unsafe { corefoundation::string::cstr_bytes(plane) }) else {
+        // SAFETY: the caller's out-parameter.
+        unsafe { iterator.write(0) };
+        return BAD_ARGUMENT;
+    };
+    if entry == 0 {
+        // SAFETY: the caller's out-parameter.
+        unsafe { iterator.write(0) };
+        return BAD_ARGUMENT;
+    }
+    let entries = entry_relatives(entry, plane, options);
+    let handle = insert_iterator(Some(plane.to_vec()), options, entries);
+    // SAFETY: the caller's out-parameter.
+    unsafe { iterator.write(handle) };
+    SUCCESS
+}
+
+/// `kern_return_t IORegistryIteratorEnterEntry(io_iterator_t)`.
+pub unsafe extern "C" fn IORegistryIteratorEnterEntry(iterator: IoObject) -> KernReturn {
+    let target = {
+        let iterators = ITERATORS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(listing) = iterators.get(&iterator) else {
+            return BAD_ARGUMENT;
+        };
+        let Some(plane) = listing.plane.clone() else {
+            return BAD_ARGUMENT;
+        };
+        let Some(current) = listing.frames.last().and_then(|frame| frame.current) else {
+            return NO_DEVICE;
+        };
+        (current, plane, listing.options)
+    };
+    let entries = entry_relatives(target.0, &target.1, target.2);
+    let mut iterators = ITERATORS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(listing) = iterators.get_mut(&iterator) else {
+        return BAD_ARGUMENT;
+    };
+    listing.frames.push(Frame {
+        entries,
+        next: 0,
+        current: None,
+    });
+    SUCCESS
+}
+
+/// `kern_return_t IORegistryIteratorExitEntry(io_iterator_t)`.
+pub unsafe extern "C" fn IORegistryIteratorExitEntry(iterator: IoObject) -> KernReturn {
+    let mut iterators = ITERATORS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(listing) = iterators.get_mut(&iterator) else {
+        return BAD_ARGUMENT;
+    };
+    if listing.plane.is_none() {
+        return BAD_ARGUMENT;
+    }
+    if listing.frames.len() <= 1 {
+        return NO_DEVICE;
+    }
+    listing.frames.pop();
     SUCCESS
 }
 
@@ -834,21 +985,42 @@ pub unsafe extern "C" fn IOObjectConformsTo(object: IoObject, class: *const c_ch
     u32::from(conforms)
 }
 
-/// `CFStringRef IOObjectCopyClass(io_object_t)`.
-pub unsafe extern "C" fn IOObjectCopyClass(object: IoObject) -> CFTypeRef {
-    let class = match object {
-        0 => return std::ptr::null(),
-        PLATFORM_EXPERT_DEVICE => PLATFORM_EXPERT_CLASS,
-        ROOT_POWER_DOMAIN => ROOT_POWER_DOMAIN_CLASS,
+fn object_class(object: IoObject) -> Option<&'static str> {
+    match object {
+        0 => None,
+        PLATFORM_EXPERT_DEVICE => Some(PLATFORM_EXPERT_CLASS),
+        ROOT_POWER_DOMAIN => Some(ROOT_POWER_DOMAIN_CLASS),
         id if ITERATORS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&id) =>
         {
-            ITERATOR_CLASS
+            Some(ITERATOR_CLASS)
         }
-        id if crate::api::device_for_service(id).is_some() => HID_DEVICE_CLASS,
-        _ => return std::ptr::null(),
+        id if crate::api::device_for_service(id).is_some() => Some(HID_DEVICE_CLASS),
+        _ => None,
+    }
+}
+
+/// `kern_return_t IOObjectGetClass(io_object_t, io_name_t)`.
+pub unsafe extern "C" fn IOObjectGetClass(object: IoObject, class_name: *mut c_char) -> KernReturn {
+    if class_name.is_null() {
+        return BAD_ARGUMENT;
+    }
+    let Some(class) = object_class(object) else {
+        // SAFETY: `io_name_t` is a writable 128-byte char buffer.
+        unsafe { class_name.write(0) };
+        return if object == 0 { BAD_ARGUMENT } else { NO_DEVICE };
+    };
+    // SAFETY: caller provides an `io_name_t` (`char[128]`).
+    unsafe { write_io_name(class_name, class) };
+    SUCCESS
+}
+
+/// `CFStringRef IOObjectCopyClass(io_object_t)`.
+pub unsafe extern "C" fn IOObjectCopyClass(object: IoObject) -> CFTypeRef {
+    let Some(class) = object_class(object) else {
+        return std::ptr::null();
     };
     corefoundation::string::from_bytes(class.as_bytes(), false)
 }
@@ -1076,8 +1248,12 @@ exports::exports! {
         "IOMasterPort" | "IOMainPort" => IOMasterPort,
         "IOServiceNameMatching" => IOServiceNameMatching,
         "IOBSDNameMatching" => IOBSDNameMatching,
+        "IORegistryCreateIterator" => IORegistryCreateIterator,
         "IORegistryEntryCreateIterator" => IORegistryEntryCreateIterator,
+        "IORegistryIteratorEnterEntry" => IORegistryIteratorEnterEntry,
+        "IORegistryIteratorExitEntry" => IORegistryIteratorExitEntry,
         "IOObjectConformsTo" => IOObjectConformsTo,
+        "IOObjectGetClass" => IOObjectGetClass,
         "IOObjectCopyClass" => IOObjectCopyClass,
         "IOCreatePlugInInterfaceForService" => IOCreatePlugInInterfaceForService,
         "IODestroyPlugInInterface" => IODestroyPlugInInterface,
@@ -1337,5 +1513,130 @@ mod tests {
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
         );
         assert_ne!(serial_a, derive_serial_number(b));
+    }
+
+    #[test]
+    fn registry_iterator_walks_enters_exits_and_resets() {
+        unsafe {
+            let mut iter = 99u32;
+            assert_eq!(
+                IORegistryCreateIterator(0, std::ptr::null(), 0, &mut iter),
+                BAD_ARGUMENT
+            );
+            assert_eq!(iter, 0);
+            assert_eq!(
+                IORegistryCreateIterator(0, c"IODeviceTree".as_ptr(), 0, std::ptr::null_mut()),
+                BAD_ARGUMENT
+            );
+
+            assert_eq!(
+                IORegistryCreateIterator(0, c"IODeviceTree".as_ptr(), 0, &mut iter),
+                SUCCESS
+            );
+            assert_ne!(iter, 0);
+            // Cannot enter before advancing or exit from the root frame.
+            assert_eq!(IORegistryIteratorEnterEntry(iter), NO_DEVICE);
+            assert_eq!(IORegistryIteratorExitEntry(iter), NO_DEVICE);
+
+            let entry = IOIteratorNext(iter);
+            assert_eq!(entry, PLATFORM_EXPERT_DEVICE);
+
+            assert_eq!(IORegistryIteratorEnterEntry(iter), SUCCESS);
+            assert_eq!(IOIteratorNext(iter), 0);
+            assert_eq!(IORegistryIteratorEnterEntry(iter), NO_DEVICE);
+            assert_eq!(IORegistryIteratorExitEntry(iter), SUCCESS);
+            assert_eq!(IOIteratorNext(iter), 0);
+            assert_eq!(IORegistryIteratorExitEntry(iter), NO_DEVICE);
+
+            // Reset restores the root frame from the start.
+            IOIteratorReset(iter);
+            assert_eq!(IOIteratorNext(iter), PLATFORM_EXPERT_DEVICE);
+            assert_eq!(IORegistryIteratorEnterEntry(iter), SUCCESS);
+            IOIteratorReset(iter);
+            assert_eq!(IORegistryIteratorExitEntry(iter), NO_DEVICE);
+            assert_eq!(IOIteratorNext(iter), PLATFORM_EXPERT_DEVICE);
+            assert_eq!(IOObjectRelease(iter), SUCCESS);
+
+            // `kIORegistryIterateParents` from root yields no entries.
+            let mut parents_iter = 0u32;
+            assert_eq!(
+                IORegistryCreateIterator(
+                    0,
+                    c"IOService".as_ptr(),
+                    ITERATE_PARENTS,
+                    &mut parents_iter,
+                ),
+                SUCCESS
+            );
+            assert_ne!(parents_iter, 0);
+            assert_eq!(IOIteratorNext(parents_iter), 0);
+            assert_eq!(IOObjectRelease(parents_iter), SUCCESS);
+
+            // `IORegistryEntryCreateIterator` rejects invalid handles and yields a real iterator.
+            let mut child_iter = 99u32;
+            assert_eq!(
+                IORegistryEntryCreateIterator(0, c"IOService".as_ptr(), 0, &mut child_iter),
+                BAD_ARGUMENT
+            );
+            assert_eq!(child_iter, 0);
+            assert_eq!(
+                IORegistryEntryCreateIterator(
+                    PLATFORM_EXPERT_DEVICE,
+                    c"IODeviceTree".as_ptr(),
+                    0,
+                    &mut child_iter,
+                ),
+                SUCCESS
+            );
+            assert_ne!(child_iter, 0);
+            assert_eq!(IOIteratorNext(child_iter), 0);
+            assert_eq!(IOObjectRelease(child_iter), SUCCESS);
+        }
+    }
+
+    #[test]
+    fn object_get_class_matches_known_and_invalid_objects() {
+        unsafe {
+            let mut buf = [1 as c_char; IO_NAME_LEN];
+            assert_eq!(IOObjectGetClass(0, buf.as_mut_ptr()), BAD_ARGUMENT);
+            assert_eq!(buf[0], 0);
+            assert_eq!(
+                IOObjectGetClass(PLATFORM_EXPERT_DEVICE, std::ptr::null_mut()),
+                BAD_ARGUMENT
+            );
+            assert_eq!(IOObjectGetClass(0x1234_5678, buf.as_mut_ptr()), NO_DEVICE);
+            assert_eq!(buf[0], 0);
+
+            assert_eq!(
+                IOObjectGetClass(PLATFORM_EXPERT_DEVICE, buf.as_mut_ptr()),
+                SUCCESS
+            );
+            assert_eq!(
+                std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap(),
+                PLATFORM_EXPERT_CLASS
+            );
+
+            assert_eq!(
+                IOObjectGetClass(ROOT_POWER_DOMAIN, buf.as_mut_ptr()),
+                SUCCESS
+            );
+            assert_eq!(
+                std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap(),
+                ROOT_POWER_DOMAIN_CLASS
+            );
+
+            let mut iter = 0u32;
+            assert_eq!(
+                IORegistryCreateIterator(0, c"IOPower".as_ptr(), 0, &mut iter),
+                SUCCESS
+            );
+            assert_eq!(IOObjectGetClass(iter, buf.as_mut_ptr()), SUCCESS);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap(),
+                ITERATOR_CLASS
+            );
+            assert_eq!(IOIteratorNext(iter), ROOT_POWER_DOMAIN);
+            assert_eq!(IOObjectRelease(iter), SUCCESS);
+        }
     }
 }

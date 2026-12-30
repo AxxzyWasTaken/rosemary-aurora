@@ -1727,7 +1727,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IORegistryEntryCreateCFProperty", P, U32, P, P, U32),
     // An iterator over the registry, and the two ways of naming a starting
     // point.
+    sig!("IORegistryCreateIterator", I32, U32, P, U32, P),
     sig!("IORegistryEntryCreateIterator", I32, U32, P, U32, P),
+    sig!("IORegistryIteratorEnterEntry", I32, U32),
+    sig!("IORegistryIteratorExitEntry", I32, U32),
     sig!("IORegistryEntryFromPath", U32, U32, P),
     sig!("IORegistryEntrySearchCFProperty", P, U32, P, P, P, U32),
     sig!("IORegistryEntryGetParentEntry", I32, U32, P, P),
@@ -5001,6 +5004,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("HIThemeGetGrowBoxBounds", I32, P, P, P),
     sig!("SessionGetInfo", I32, U32, P, P),
     sig!("IOObjectCopyClass", P, U32),
+    sig!("IOObjectGetClass", I32, U32, P),
     sig!("IOPMAssertionDeclareUserActivity", I32, P, U32, P),
     sig!("IOPMCopyAssertionsStatus", I32, P),
     sig!("NSBeep", V),
