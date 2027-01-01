@@ -19,7 +19,8 @@ pub use object::MachObject;
 pub use sdk::sdk_version;
 pub use sections::Section;
 pub use segments::{
-    MappedImage, PageConflict, Segment, map_segments, map_segments_from, protect_segments,
+    MappedImage, PageConflict, Segment, map_segments, map_segments_from,
+    map_segments_from_with_slide, protect_segments,
 };
 pub use symbols::{Nlist, SymbolTable};
 pub use unwind::{UnwindEntry, UnwindInfo};

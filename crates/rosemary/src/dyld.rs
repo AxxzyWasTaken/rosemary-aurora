@@ -1259,6 +1259,9 @@ fn link<S: MachSpec + 'static>(
     extra.push(&program as &dyn machish::resolve::SymbolProvider);
     extra.push(&loaded as &dyn machish::resolve::SymbolProvider);
     let mut loader = Loader::new(spec);
+    if !spec.natively_executable() {
+        loader.preferred_slide(crate::aot::preferred_slide);
+    }
     // `@executable_path` is the program's directory, not the plugin's, and the
     // program's rpaths are searched after the plugin's own: a Qt plugin whose
     // one rpath names nothing finds its framework through the executable's.

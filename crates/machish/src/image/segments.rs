@@ -163,6 +163,17 @@ pub fn map_segments_from<S: MachSpec, M: AddressSpace>(
     mem: &mut M,
     file: Option<FileBacking<'_>>,
 ) -> Result<MappedImage> {
+    map_segments_from_with_slide(obj, mem, file, 0)
+}
+
+/// [`map_segments_from`], adding an advisory `preferred_slide` to a PIE
+/// image's declared base address. Ignored for non-PIE images.
+pub fn map_segments_from_with_slide<S: MachSpec, M: AddressSpace>(
+    obj: &MachObject<'_, S>,
+    mem: &mut M,
+    file: Option<FileBacking<'_>>,
+    preferred_slide: Word,
+) -> Result<MappedImage> {
     let page = obj.spec().page_size();
     let preferred = obj.preferred_base()?;
 
@@ -171,6 +182,7 @@ pub fn map_segments_from<S: MachSpec, M: AddressSpace>(
     // Silicon protects at 16 KiB, so the protection sweep rounds segment ends
     // up to 16 KiB - and would then run past a reservation sized only to 4 KiB.
     let gran = page.max(mem.protect_granularity()).max(1);
+    let preferred_slide = align_down(preferred_slide, gran);
     let runs = reservation_runs(obj, gran);
     if runs.is_empty() {
         return Err(Error::NoLoadableSegments);
@@ -191,7 +203,7 @@ pub fn map_segments_from<S: MachSpec, M: AddressSpace>(
         let placement = if i != first {
             Placement::Fixed(run.start.wrapping_add(slide))
         } else if obj.is_pie() {
-            Placement::Preferred(run.start)
+            Placement::Preferred(run.start.wrapping_add(preferred_slide))
         } else {
             Placement::Fixed(run.start)
         };
