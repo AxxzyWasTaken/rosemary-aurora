@@ -82,13 +82,22 @@ fn kind_to_host(darwin: i32) -> i32 {
 
 /// `int socket(int domain, int type, int protocol)`
 pub unsafe extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32 {
-    let Some(domain) = addr::family_to_host(domain) else {
+    let Some(host_domain) = addr::family_to_host(domain) else {
         crate::errno::set(libc::EAFNOSUPPORT);
         return -1;
     };
+    let host_kind = kind_to_host(kind);
     // SAFETY: three integers; the call touches no caller memory.
-    let fd = unsafe { libc::socket(domain, kind_to_host(kind), protocol) };
+    let fd = unsafe { libc::socket(host_domain, host_kind, protocol) };
     super::sockopt::forget(fd);
+    #[cfg(target_os = "linux")]
+    if fd >= 0
+        && host_domain == libc::AF_INET
+        && (host_kind & !(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)) == libc::SOCK_DGRAM
+        && protocol == libc::IPPROTO_ICMP
+    {
+        super::sockopt::icmp::register(fd);
+    }
     fd
 }
 
@@ -360,6 +369,12 @@ unsafe extern "C" fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32 
 ///
 /// `buf` is `len` readable bytes.
 unsafe extern "C" fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize {
+    #[cfg(target_os = "linux")]
+    if !buf.is_null() && len >= ICMP_MIN_LEN && super::sockopt::icmp::is_icmp_dgram(fd) {
+        // SAFETY: caller guarantees `buf` has `len` readable bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), len.min(ICMP_MIN_LEN)) };
+        super::sockopt::icmp::record_sent(fd, bytes);
+    }
     // SAFETY: the caller's buffer, with the flags translated.
     let sent = unsafe { libc::send(fd, buf, len, sending_flags(fd, flags)) };
     half_close_if_asked(fd, flags, sent, len)
@@ -381,6 +396,20 @@ fn sending_flags(fd: i32, darwin: i32) -> i32 {
 ///
 /// `buf` is `len` writable bytes.
 unsafe extern "C" fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> isize {
+    #[cfg(target_os = "linux")]
+    if super::sockopt::icmp::is_icmp_dgram(fd) {
+        // SAFETY: caller guarantees `buf` is `len` writable bytes.
+        return unsafe {
+            recvfrom_icmp_dgram(
+                fd,
+                buf,
+                len,
+                flags,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+    }
     // SAFETY: the caller's buffer, with the flags translated.
     unsafe { libc::recv(fd, buf, len, flags_to_host(flags)) }
 }
@@ -399,6 +428,12 @@ unsafe extern "C" fn sendto(
     address: *const c_void,
     addrlen: u32,
 ) -> isize {
+    #[cfg(target_os = "linux")]
+    if !buf.is_null() && len >= ICMP_MIN_LEN && super::sockopt::icmp::is_icmp_dgram(fd) {
+        // SAFETY: caller guarantees `buf` has `len` readable bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), len.min(ICMP_MIN_LEN)) };
+        super::sockopt::icmp::record_sent(fd, bytes);
+    }
     let host_flags = sending_flags(fd, flags);
     if address.is_null() {
         // SAFETY: a connected socket, which is what a null address means.
@@ -431,6 +466,11 @@ unsafe extern "C" fn recvfrom(
     address: *mut c_void,
     addrlen: *mut u32,
 ) -> isize {
+    #[cfg(target_os = "linux")]
+    if super::sockopt::icmp::is_icmp_dgram(fd) {
+        // SAFETY: caller's buffer and optional address buffer.
+        return unsafe { recvfrom_icmp_dgram(fd, buf, len, flags, address, addrlen) };
+    }
     let flags = flags_to_host(flags);
     if address.is_null() || addrlen.is_null() {
         // SAFETY: the caller's buffer; null for both is "the address is not
@@ -568,6 +608,27 @@ unsafe extern "C" fn sendmsg(fd: i32, message: *const c_void, flags: i32) -> isi
             return -1;
         }
     };
+    #[cfg(target_os = "linux")]
+    if super::sockopt::icmp::is_icmp_dgram(fd) && !host.msg_iov.is_null() && host.msg_iovlen > 0 {
+        let mut head = [0u8; ICMP_MIN_LEN];
+        let mut filled = 0usize;
+        for index in 0..host.msg_iovlen as usize {
+            // SAFETY: caller guarantees `msg_iov` has `msg_iovlen` readable iovecs.
+            let part = unsafe { host.msg_iov.add(index).read_unaligned() };
+            if part.iov_base.is_null() || part.iov_len == 0 {
+                continue;
+            }
+            let take = (ICMP_MIN_LEN - filled).min(part.iov_len);
+            // SAFETY: `iov_base` has at least `iov_len` readable bytes.
+            let src = unsafe { core::slice::from_raw_parts(part.iov_base.cast::<u8>(), take) };
+            head[filled..filled + take].copy_from_slice(src);
+            filled += take;
+            if filled == ICMP_MIN_LEN {
+                break;
+            }
+        }
+        super::sockopt::icmp::record_sent(fd, &head[..filled]);
+    }
     // SAFETY: a `msghdr` this function built, pointing at the caller's own
     // iovecs - which `struct iovec` has the same layout for on both platforms -
     // and at a control buffer that outlives the call.
@@ -598,6 +659,11 @@ unsafe extern "C" fn recvmsg(fd: i32, message: *mut c_void, flags: i32) -> isize
     if unsafe { (*guest).iovlen } < 0 {
         crate::errno::set(libc::EINVAL);
         return -1;
+    }
+    #[cfg(target_os = "linux")]
+    if super::sockopt::icmp::is_icmp_dgram(fd) {
+        // SAFETY: `guest` is a live Darwin `msghdr` with non-negative `iovlen`.
+        return unsafe { recvmsg_icmp_dgram(fd, guest, flags) };
     }
     let mut name = None;
     let mut sent_control = Vec::new();
@@ -1141,6 +1207,414 @@ unsafe extern "C" {
     ) -> *const libc::c_char;
 }
 
+// Linux IPv4 `SOCK_DGRAM` `IPPROTO_ICMP` compatibility helpers.
+#[cfg(target_os = "linux")]
+const IPV4_HEADER_LEN: usize = 20;
+#[cfg(target_os = "linux")]
+const ICMP_MIN_LEN: usize = 8;
+#[cfg(target_os = "linux")]
+const ICMP_ECHOREPLY: u8 = 0;
+#[cfg(target_os = "linux")]
+const ICMP_DEST_UNREACH: u8 = 3;
+#[cfg(target_os = "linux")]
+const ICMP_SOURCE_QUENCH: u8 = 4;
+#[cfg(target_os = "linux")]
+const ICMP_REDIRECT: u8 = 5;
+#[cfg(target_os = "linux")]
+const ICMP_ECHO: u8 = 8;
+#[cfg(target_os = "linux")]
+const ICMP_TIME_EXCEEDED: u8 = 11;
+#[cfg(target_os = "linux")]
+const ICMP_PARAMETERPROB: u8 = 12;
+#[cfg(target_os = "linux")]
+const IPV4_VERSION_IHL_20: u8 = 0x45;
+#[cfg(target_os = "linux")]
+const DEFAULT_IP_TTL: u8 = 64;
+#[cfg(target_os = "linux")]
+const MAX_IPV4_DATAGRAM: usize = u16::MAX as usize;
+#[cfg(target_os = "linux")]
+const ICMP_CONTROL_MIN_CAPACITY: usize = 256;
+
+/// RFC 1071 16-bit one's-complement checksum in network byte order.
+#[cfg(target_os = "linux")]
+fn ip_checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut chunks = bytes.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let [odd] = chunks.remainder() {
+        sum += u32::from(u16::from_be_bytes([*odd, 0]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// RFC 1624 incremental 16-bit one's-complement checksum update for a single
+/// replaced 16-bit big-endian word.
+#[cfg(target_os = "linux")]
+fn update_checksum(cksum: u16, old_word: u16, new_word: u16) -> u16 {
+    let mut sum = u32::from(!cksum) + u32::from(!old_word) + u32::from(new_word);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Synthesize a 20-byte IPv4 header for a Linux `SOCK_DGRAM` `IPPROTO_ICMP`
+/// packet so Darwin guests receive the IP header + ICMP framing XNU delivers.
+///
+/// FIXME (ACCURACY): Linux strips the wire IPv4 header on `SOCK_DGRAM` ICMP
+/// sockets, so fields unavailable from ancillary data (IP ID, flags, options)
+/// are zeroed rather than copied from the original wire packet.
+#[cfg(target_os = "linux")]
+fn build_ipv4_header(
+    icmp_len: usize,
+    ttl: u8,
+    tos: u8,
+    src: [u8; 4],
+    dst: [u8; 4],
+) -> [u8; IPV4_HEADER_LEN] {
+    let total_len = (IPV4_HEADER_LEN.saturating_add(icmp_len)).min(MAX_IPV4_DATAGRAM) as u16;
+    let mut hdr = [0u8; IPV4_HEADER_LEN];
+    hdr[0] = IPV4_VERSION_IHL_20;
+    hdr[1] = tos;
+    hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
+    hdr[8] = ttl;
+    hdr[9] = libc::IPPROTO_ICMP as u8;
+    hdr[12..16].copy_from_slice(&src);
+    hdr[16..20].copy_from_slice(&dst);
+    let cksum = ip_checksum(&hdr);
+    hdr[10..12].copy_from_slice(&cksum.to_be_bytes());
+    hdr
+}
+
+/// Restore the guest's `icmp_id` on Echo Replies (and on quoted Echo Requests
+/// inside ICMP errors) after Linux rewrote it to the socket's local port.
+#[cfg(target_os = "linux")]
+fn rewrite_icmp_id(icmp: &mut [u8], lookup: impl Fn([u8; 2]) -> Option<[u8; 2]>) {
+    if icmp.len() < ICMP_MIN_LEN {
+        return;
+    }
+    match icmp[0] {
+        ICMP_ECHOREPLY if icmp[1] == 0 => {
+            let seq = [icmp[6], icmp[7]];
+            let Some(guest_id) = lookup(seq) else {
+                return;
+            };
+            let old_id = u16::from_be_bytes([icmp[4], icmp[5]]);
+            let new_id = u16::from_be_bytes(guest_id);
+            if old_id == new_id {
+                return;
+            }
+            let cksum = u16::from_be_bytes([icmp[2], icmp[3]]);
+            let updated = update_checksum(cksum, old_id, new_id);
+            icmp[2..4].copy_from_slice(&updated.to_be_bytes());
+            icmp[4..6].copy_from_slice(&guest_id);
+        }
+        ICMP_DEST_UNREACH | ICMP_SOURCE_QUENCH | ICMP_REDIRECT | ICMP_TIME_EXCEEDED
+        | ICMP_PARAMETERPROB => {
+            if icmp.len() < ICMP_MIN_LEN + IPV4_HEADER_LEN {
+                return;
+            }
+            let quoted_ip = &icmp[ICMP_MIN_LEN..];
+            if (quoted_ip[0] >> 4) != 4 {
+                return;
+            }
+            let quoted_ihl = usize::from(quoted_ip[0] & 0x0f) * 4;
+            let q = ICMP_MIN_LEN + quoted_ihl;
+            if quoted_ihl < IPV4_HEADER_LEN
+                || quoted_ip[9] != libc::IPPROTO_ICMP as u8
+                || icmp.len() < q + ICMP_MIN_LEN
+            {
+                return;
+            }
+            if icmp[q] != ICMP_ECHO || icmp[q + 1] != 0 {
+                return;
+            }
+            let seq = [icmp[q + 6], icmp[q + 7]];
+            let Some(guest_id) = lookup(seq) else {
+                return;
+            };
+            let old_id = u16::from_be_bytes([icmp[q + 4], icmp[q + 5]]);
+            let new_id = u16::from_be_bytes(guest_id);
+            if old_id == new_id {
+                return;
+            }
+            // Updating both the quoted checksum and quoted id keeps their
+            // one's-complement sum invariant, preserving the outer checksum.
+            let q_cksum = u16::from_be_bytes([icmp[q + 2], icmp[q + 3]]);
+            let updated = update_checksum(q_cksum, old_id, new_id);
+            icmp[q + 2..q + 4].copy_from_slice(&updated.to_be_bytes());
+            icmp[q + 4..q + 6].copy_from_slice(&guest_id);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn extract_ip_ttl_and_tos(host: &libc::msghdr) -> (u8, u8) {
+    let mut ttl = DEFAULT_IP_TTL;
+    let mut tos = 0u8;
+    // SAFETY: `host` was just populated by `libc::recvmsg`.
+    let mut entry = unsafe { libc::CMSG_FIRSTHDR(host) };
+    while !entry.is_null() {
+        // SAFETY: `entry` is within `host.msg_control`.
+        let (level, kind, payload) = unsafe {
+            let len = (*entry).cmsg_len as usize;
+            (
+                (*entry).cmsg_level,
+                (*entry).cmsg_type,
+                core::slice::from_raw_parts(
+                    libc::CMSG_DATA(entry),
+                    len.saturating_sub(libc::CMSG_LEN(0) as usize),
+                ),
+            )
+        };
+        if level == libc::IPPROTO_IP {
+            match kind {
+                libc::IP_TTL => {
+                    if let Ok(bytes) = payload.try_into()
+                        && let Ok(v) = u8::try_from(i32::from_ne_bytes(bytes))
+                    {
+                        ttl = v;
+                    } else if let [v] = payload {
+                        ttl = *v;
+                    }
+                }
+                libc::IP_TOS => {
+                    if let [v] = payload {
+                        tos = *v;
+                    } else if let Ok(bytes) = payload.try_into() {
+                        tos = i32::from_ne_bytes(bytes) as u8;
+                    }
+                }
+                _ => {}
+            }
+        }
+        entry = unsafe { libc::CMSG_NXTHDR(host, entry) };
+    }
+    (ttl, tos)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_ipv4(host: &HostAddr) -> [u8; 4] {
+    if host.len() as usize >= 8 {
+        // SAFETY: `HostAddr` starts with `sockaddr_storage`.
+        let family = i32::from(unsafe { (*host.as_ptr()).sa_family });
+        if family == libc::AF_INET {
+            let bytes = host.as_bytes();
+            return [bytes[4], bytes[5], bytes[6], bytes[7]];
+        }
+    }
+    [0; 4]
+}
+
+#[cfg(target_os = "linux")]
+fn local_ipv4(fd: i32) -> [u8; 4] {
+    let _errno = crate::errno::Held::now();
+    let mut local = HostAddr::empty();
+    // SAFETY: local buffer with its own length.
+    if unsafe { libc::getsockname(fd, local.as_mut_ptr(), local.len_mut()) } == 0 {
+        return peer_ipv4(&local);
+    }
+    [0; 4]
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn scatter_into_iovecs(iov: *const libc::iovec, iovlen: usize, chunks: &[&[u8]]) -> usize {
+    let mut written = 0usize;
+    let mut chunk_idx = 0usize;
+    let mut chunk_off = 0usize;
+    for index in 0..iovlen {
+        if chunk_idx >= chunks.len() {
+            break;
+        }
+        // SAFETY: caller guarantees `iov` has `iovlen` valid entries.
+        let part = unsafe { iov.add(index).read_unaligned() };
+        if part.iov_base.is_null() || part.iov_len == 0 {
+            continue;
+        }
+        let mut dst_off = 0usize;
+        while dst_off < part.iov_len && chunk_idx < chunks.len() {
+            let chunk = chunks[chunk_idx];
+            let avail = chunk.len() - chunk_off;
+            if avail == 0 {
+                chunk_idx += 1;
+                chunk_off = 0;
+                continue;
+            }
+            let copy = (part.iov_len - dst_off).min(avail);
+            // SAFETY: destination slice lies within caller's writable `iov_base`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    chunk.as_ptr().add(chunk_off),
+                    part.iov_base.cast::<u8>().add(dst_off),
+                    copy,
+                );
+            }
+            dst_off += copy;
+            chunk_off += copy;
+            written += copy;
+        }
+    }
+    written
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn recvmsg_icmp_dgram(fd: i32, guest: *mut MsgHdr, flags: i32) -> isize {
+    // SAFETY: caller guarantees `guest` is a readable/writable `MsgHdr`.
+    let g = unsafe { guest.read() };
+    let iovlen = g.iovlen as usize;
+    if iovlen > 0 && g.iov.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    let mut total_guest_cap = 0usize;
+    for index in 0..iovlen {
+        // SAFETY: `g.iov` has `iovlen` entries.
+        let part = unsafe { g.iov.add(index).read_unaligned() };
+        total_guest_cap = total_guest_cap.saturating_add(part.iov_len);
+    }
+
+    let icmp_cap = total_guest_cap
+        .saturating_sub(IPV4_HEADER_LEN)
+        .clamp(ICMP_MIN_LEN, MAX_IPV4_DATAGRAM);
+    let mut icmp_buf = vec![0u8; icmp_cap];
+    let mut host_iov = libc::iovec {
+        iov_base: icmp_buf.as_mut_ptr().cast(),
+        iov_len: icmp_buf.len(),
+    };
+    let mut received = HostAddr::empty();
+    let mut control =
+        vec![0u8; super::control::host_capacity(g.controllen).max(ICMP_CONTROL_MIN_CAPACITY)];
+
+    // SAFETY: zeroed is a valid `struct msghdr`.
+    let mut host: libc::msghdr = unsafe { core::mem::zeroed() };
+    host.msg_name = received.as_mut_ptr().cast();
+    host.msg_namelen = received.len();
+    host.msg_iov = &raw mut host_iov;
+    host.msg_iovlen = 1;
+    host.msg_control = control.as_mut_ptr().cast();
+    host.msg_controllen = control.len() as _;
+
+    // SAFETY: `host` owns all buffers passed to `libc::recvmsg`.
+    let rc = unsafe { libc::recvmsg(fd, &mut host, flags_to_host(flags)) };
+    if rc < 0 {
+        return rc;
+    }
+
+    let real_icmp_len = rc as usize;
+    let copied_icmp_len = real_icmp_len.min(icmp_buf.len());
+    let real_total_len = IPV4_HEADER_LEN.saturating_add(real_icmp_len);
+
+    // SAFETY: `received` was filled by `recvmsg` with `host.msg_namelen` bytes.
+    unsafe { *received.len_mut() = host.msg_namelen.min(addr::STORAGE as u32) };
+    let src_ip = peer_ipv4(&received);
+    let dst_ip = local_ipv4(fd);
+    let (ttl, tos) = unsafe { extract_ip_ttl_and_tos(&host) };
+
+    rewrite_icmp_id(&mut icmp_buf[..copied_icmp_len], |seq| {
+        super::sockopt::icmp::lookup_guest_id(fd, seq)
+    });
+    let hdr = build_ipv4_header(real_icmp_len, ttl, tos, src_ip, dst_ip);
+    // SAFETY: caller guarantees `g.iov` holds `iovlen` writable iovecs.
+    let written =
+        unsafe { scatter_into_iovecs(g.iov, iovlen, &[&hdr, &icmp_buf[..copied_icmp_len]]) };
+
+    if !g.name.is_null() {
+        let mut len = g.namelen;
+        // SAFETY: caller's name buffer and length.
+        unsafe { addr::from_host(&received, g.name, &mut len) };
+        unsafe { (*guest).namelen = len };
+    }
+
+    let mut received_flags = flags_from_host(host.msg_flags);
+    if real_total_len > total_guest_cap {
+        received_flags |= msg::TRUNC;
+    }
+    if !g.control.is_null() && g.controllen != 0 {
+        // SAFETY: `host` was populated by `recvmsg` and `g.control` has `g.controllen` bytes.
+        let (ctrl_written, dropped) =
+            unsafe { super::control::from_host(fd, &host, g.control, g.controllen) };
+        unsafe { (*guest).controllen = ctrl_written };
+        if dropped {
+            received_flags |= msg::CTRUNC;
+        }
+    } else {
+        received_flags &= !msg::CTRUNC;
+    }
+    unsafe { (*guest).flags = received_flags };
+
+    if flags & msg::TRUNC != 0 {
+        real_total_len as isize
+    } else {
+        written as isize
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn recvfrom_icmp_dgram(
+    fd: i32,
+    buf: *mut c_void,
+    len: usize,
+    flags: i32,
+    address: *mut c_void,
+    addrlen: *mut u32,
+) -> isize {
+    if len > 0 && buf.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    let mut iov = libc::iovec {
+        iov_base: buf,
+        iov_len: len,
+    };
+    let want_addr = !address.is_null() && !addrlen.is_null();
+    let mut msg = MsgHdr {
+        name: if want_addr {
+            address
+        } else {
+            core::ptr::null_mut()
+        },
+        namelen: if want_addr { unsafe { *addrlen } } else { 0 },
+        iov: &raw mut iov,
+        iovlen: 1,
+        control: core::ptr::null_mut(),
+        controllen: 0,
+        flags: 0,
+    };
+    let rc = unsafe { recvmsg_icmp_dgram(fd, &raw mut msg, flags) };
+    if rc >= 0 && want_addr {
+        unsafe { *addrlen = msg.namelen };
+    }
+    rc
+}
+
+/// `char *inet_ntoa(struct in_addr in)`
+///
+/// `struct in_addr` is a single 4-byte network-order IPv4 address, passed in
+/// the first integer argument register on both x86-64 SysV and AArch64.
+unsafe extern "C" fn inet_ntoa(addr: u32) -> *const libc::c_char {
+    use std::cell::UnsafeCell;
+    use std::io::{Cursor, Write};
+
+    thread_local! {
+        static BUF: UnsafeCell<[u8; 18]> = const { UnsafeCell::new([0; 18]) };
+    }
+    let [a, b, c, d] = addr.to_ne_bytes();
+    BUF.with(|cell| {
+        // SAFETY: thread-local static buffer matching Darwin's per-thread
+        // `inet_ntoa` lifetime contract.
+        let buf = unsafe { &mut *cell.get() };
+        let mut cursor = Cursor::new(&mut buf[..]);
+        let _ = write!(cursor, "{a}.{b}.{c}.{d}\0");
+        buf.as_ptr().cast()
+    })
+}
+
 /// `int inet_pton(int af, const char *src, void *dst)`
 ///
 /// # Safety
@@ -1198,6 +1672,7 @@ exports::exports! {
         "getpeereid" => getpeereid,
         "send" => send,
         "recv" => recv,
+        "inet_ntoa" => inet_ntoa,
         "inet_pton" => inet_pton,
         "inet_ntop" => inet_ntop,
     }
@@ -2030,5 +2505,197 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn inet_ntoa_formats_network_order_ipv4_address() {
+        let addr = u32::from_ne_bytes([192, 168, 42, 2]);
+        // SAFETY: `inet_ntoa` returns a NUL-terminated thread-local string.
+        let ptr = unsafe { inet_ntoa(addr) };
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert_eq!(text, "192.168.42.2");
+
+        let max_addr = u32::from_ne_bytes([255, 255, 255, 255]);
+        let ptr = unsafe { inet_ntoa(max_addr) };
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert_eq!(text, "255.255.255.255");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn icmp_dgram_ipv4_header_and_id_rewrite_preserve_checksums() {
+        // Synthesized IPv4 header validates with RFC 1071 checksum == 0.
+        let hdr = build_ipv4_header(64, 57, 0x10, [192, 168, 42, 2], [192, 168, 42, 3]);
+        assert_eq!(hdr[0], IPV4_VERSION_IHL_20);
+        assert_eq!(hdr[1], 0x10);
+        assert_eq!(u16::from_be_bytes([hdr[2], hdr[3]]), 84);
+        assert_eq!(hdr[8], 57);
+        assert_eq!(hdr[9], libc::IPPROTO_ICMP as u8);
+        assert_eq!(&hdr[12..16], &[192, 168, 42, 2]);
+        assert_eq!(&hdr[16..20], &[192, 168, 42, 3]);
+        assert_eq!(ip_checksum(&hdr), 0);
+
+        // Echo Reply with kernel-assigned id 0xbeef rewritten back to guest id 0x1234.
+        let mut reply = vec![
+            ICMP_ECHOREPLY,
+            0,
+            0,
+            0,
+            0xbe,
+            0xef,
+            0x00,
+            0x07,
+            b'h',
+            b'i',
+            b'!',
+        ];
+        let orig_cksum = ip_checksum(&reply);
+        reply[2..4].copy_from_slice(&orig_cksum.to_be_bytes());
+        assert_eq!(ip_checksum(&reply), 0);
+
+        rewrite_icmp_id(&mut reply, |seq| {
+            (seq == [0x00, 0x07]).then_some([0x12, 0x34])
+        });
+        assert_eq!(&reply[4..6], &[0x12, 0x34]);
+        assert_eq!(
+            ip_checksum(&reply),
+            0,
+            "rewritten Echo Reply checksum valid"
+        );
+
+        // ICMP Time Exceeded containing a quoted IPv4 + ICMP Echo Request.
+        let mut quoted_echo = [ICMP_ECHO, 0, 0, 0, 0xbe, 0xef, 0x00, 0x09];
+        let q_cksum = ip_checksum(&quoted_echo);
+        quoted_echo[2..4].copy_from_slice(&q_cksum.to_be_bytes());
+        let quoted_ip = build_ipv4_header(
+            quoted_echo.len(),
+            1,
+            0,
+            [192, 168, 42, 3],
+            [192, 168, 42, 2],
+        );
+        let mut err_pkt = vec![ICMP_TIME_EXCEEDED, 0, 0, 0, 0, 0, 0, 0];
+        err_pkt.extend_from_slice(&quoted_ip);
+        err_pkt.extend_from_slice(&quoted_echo);
+        let err_cksum = ip_checksum(&err_pkt);
+        err_pkt[2..4].copy_from_slice(&err_cksum.to_be_bytes());
+        assert_eq!(ip_checksum(&err_pkt), 0);
+
+        rewrite_icmp_id(&mut err_pkt, |seq| {
+            (seq == [0x00, 0x09]).then_some([0x43, 0x21])
+        });
+        let q = ICMP_MIN_LEN + IPV4_HEADER_LEN;
+        assert_eq!(&err_pkt[q + 4..q + 6], &[0x43, 0x21]);
+        assert_eq!(
+            ip_checksum(&err_pkt),
+            0,
+            "outer ICMP error checksum remains valid"
+        );
+        assert_eq!(
+            ip_checksum(&err_pkt[q..q + ICMP_MIN_LEN]),
+            0,
+            "quoted ICMP checksum remains valid"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn icmp_dgram_loopback_prepends_ipv4_header_and_restores_guest_id() {
+        let fd = unsafe { socket(addr::family::INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) };
+        if fd < 0 {
+            // Host kernel does not permit unprivileged ICMP datagram sockets.
+            return;
+        }
+        // Enable SO_TIMESTAMP and verify internal IP_RECVTTL does not leak a cmsg.
+        let on = 1i32;
+        assert_eq!(
+            unsafe {
+                super::super::sockopt::setsockopt(fd, 0xffff, 0x0400, (&raw const on).cast(), 4)
+            },
+            0
+        );
+        let mut guest_recvttl = -1i32;
+        let mut optlen = 4u32;
+        assert_eq!(
+            unsafe {
+                super::super::sockopt::getsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    24,
+                    (&raw mut guest_recvttl).cast(),
+                    &mut optlen,
+                )
+            },
+            0
+        );
+        assert_eq!(guest_recvttl, 0);
+
+        let mut dst = [0u8; 16];
+        dst[0] = 16;
+        dst[1] = addr::family::INET as u8;
+        dst[4..8].copy_from_slice(&[127, 0, 0, 1]);
+
+        let guest_id = [0x42u8, 0x77];
+        let seq = 1u16.to_be_bytes();
+        let mut req = [
+            ICMP_ECHO,
+            0,
+            0,
+            0,
+            guest_id[0],
+            guest_id[1],
+            seq[0],
+            seq[1],
+            b'o',
+            b'k',
+        ];
+        let cksum = ip_checksum(&req);
+        req[2..4].copy_from_slice(&cksum.to_be_bytes());
+
+        let sent = unsafe {
+            sendto(
+                fd,
+                req.as_ptr().cast(),
+                req.len(),
+                0,
+                dst.as_ptr().cast(),
+                16,
+            )
+        };
+        assert_eq!(sent as usize, req.len());
+
+        let mut buf = [0u8; 256];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut from = [0u8; 16];
+        let mut ctrl = [0u8; 44];
+        let mut hdr = MsgHdr {
+            name: from.as_mut_ptr().cast(),
+            namelen: from.len() as u32,
+            iov: &raw mut iov,
+            iovlen: 1,
+            control: ctrl.as_mut_ptr().cast(),
+            controllen: ctrl.len() as u32,
+            flags: 0,
+        };
+        let got = unsafe { recvmsg(fd, (&raw mut hdr).cast(), 0) };
+        assert_eq!(got as usize, IPV4_HEADER_LEN + req.len());
+        assert_eq!(hdr.flags & msg::CTRUNC, 0, "no unsolicited cmsg truncation");
+        assert_eq!(buf[0], IPV4_VERSION_IHL_20);
+        assert!(buf[8] > 0, "real TTL populated in IPv4 header");
+        assert_eq!(buf[9], libc::IPPROTO_ICMP as u8);
+        assert_eq!(&buf[12..16], &[127, 0, 0, 1]);
+        assert_eq!(ip_checksum(&buf[..IPV4_HEADER_LEN]), 0);
+
+        let reply = &buf[IPV4_HEADER_LEN..got as usize];
+        assert_eq!(reply[0], ICMP_ECHOREPLY);
+        assert_eq!(&reply[4..6], &guest_id);
+        assert_eq!(&reply[6..8], &seq);
+        assert_eq!(&reply[8..10], b"ok");
+        assert_eq!(ip_checksum(reply), 0);
+
+        unsafe { super::super::descriptor::close(fd) };
     }
 }

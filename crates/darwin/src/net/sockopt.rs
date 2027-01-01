@@ -36,6 +36,8 @@ mod so {
     pub const NOSIGPIPE: i32 = 0x1022;
     pub const NWRITE: i32 = 0x1024;
     pub const LINGER_SEC: i32 = 0x1080;
+    pub const TRAFFIC_CLASS: i32 = 0x1086;
+    pub const RECV_ANYIF: i32 = 0x1104;
 }
 
 /// Darwin IPv4 option names from `<netinet/in.h>`.
@@ -120,6 +122,10 @@ const SOCKET_OPTIONS: &[(i32, i32)] = &[
     (so::LINGER_SEC, libc::SO_LINGER_SEC),
     #[cfg(not(target_os = "macos"))]
     (so::LINGER_SEC, libc::SO_LINGER),
+    #[cfg(target_os = "macos")]
+    (so::TRAFFIC_CLASS, so::TRAFFIC_CLASS),
+    #[cfg(target_os = "macos")]
+    (so::RECV_ANYIF, so::RECV_ANYIF),
     #[cfg(not(target_os = "linux"))]
     (so::NOSIGPIPE, libc::SO_NOSIGPIPE),
 ];
@@ -408,18 +414,23 @@ unsafe fn queued_bytes(fd: i32, name: i32, value: *mut c_void, len: *mut u32) ->
 #[cfg(target_os = "linux")]
 mod aliases {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, RwLock};
 
     #[derive(Default)]
     pub(super) struct Options {
         suppressed: AtomicBool,
+        traffic_class: AtomicI32,
+        recv_anyif: AtomicBool,
         pub interface: Mutex<Option<super::interface::Wanted>>,
+        pub icmp: Mutex<Option<super::icmp::State>>,
     }
 
     static SOCKETS: RwLock<BTreeMap<i32, Arc<Options>>> = RwLock::new(BTreeMap::new());
     // Avoid taking a lock on every write when no socket needs suppression.
     static SUPPRESSED: AtomicUsize = AtomicUsize::new(0);
+    // Avoid taking a lock on socket I/O when no IPv4 ICMP datagram sockets are open.
+    static ICMP_SOCKETS: AtomicUsize = AtomicUsize::new(0);
 
     impl Options {
         pub fn suppress(&self, on: bool) {
@@ -431,11 +442,43 @@ mod aliases {
                 SUPPRESSED.fetch_sub(1, Ordering::Relaxed);
             }
         }
+
+        pub fn enable_icmp(&self) {
+            let mut guard = self.icmp.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                ICMP_SOCKETS.fetch_add(1, Ordering::Relaxed);
+                *guard = Some(super::icmp::State::default());
+            }
+        }
+
+        pub fn set_traffic_class(&self, class: i32) {
+            self.traffic_class.store(class, Ordering::Relaxed);
+        }
+
+        pub fn traffic_class(&self) -> i32 {
+            self.traffic_class.load(Ordering::Relaxed)
+        }
+
+        pub fn set_recv_anyif(&self, on: bool) {
+            self.recv_anyif.store(on, Ordering::Relaxed);
+        }
+
+        pub fn recv_anyif(&self) -> bool {
+            self.recv_anyif.load(Ordering::Relaxed)
+        }
     }
 
     impl Drop for Options {
         fn drop(&mut self) {
             self.suppress(false);
+            if self
+                .icmp
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                ICMP_SOCKETS.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -455,6 +498,10 @@ mod aliases {
     pub(super) fn suppressed(fd: i32) -> bool {
         SUPPRESSED.load(Ordering::Relaxed) != 0
             && lookup(fd).is_some_and(|s| s.suppressed.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn has_icmp_sockets() -> bool {
+        ICMP_SOCKETS.load(Ordering::Relaxed) != 0
     }
 
     pub(super) fn is_socket(fd: i32) -> bool {
@@ -668,6 +715,275 @@ pub mod interface {
     }
 }
 
+/// Per-socket tracking for Linux IPv4 `SOCK_DGRAM` `IPPROTO_ICMP` sockets.
+///
+/// Darwin includes a 20-byte IPv4 header on receive and preserves the caller's
+/// `icmp_id`; Linux strips the IPv4 header and rewrites `icmp_id` to the
+/// socket's ephemeral port. This tracks the guest's outgoing `(seq, id)` pairs
+/// and keeps host `IP_RECVTTL` enabled so receive paths can synthesize an
+/// accurate IPv4 header without leaking unsolicited `IP_RECVTTL` control
+/// messages back to the guest.
+#[cfg(target_os = "linux")]
+pub mod icmp {
+    use super::aliases;
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+
+    const ICMP_ECHO: u8 = 8;
+    const ICMP_MIN_LEN: usize = 8;
+    const MAX_TRACKED_SEQS: usize = 64;
+
+    #[derive(Default)]
+    pub(super) struct State {
+        last_id: Option<[u8; 2]>,
+        by_seq: VecDeque<([u8; 2], [u8; 2])>,
+        guest_recvttl: bool,
+    }
+
+    pub fn register(fd: i32) {
+        let _errno = crate::errno::Held::now();
+        aliases::options(fd).enable_icmp();
+        let on: i32 = 1;
+        // SAFETY: `fd` is a newly created AF_INET SOCK_DGRAM IPPROTO_ICMP socket.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_RECVTTL,
+                (&raw const on).cast(),
+                core::mem::size_of::<i32>() as libc::socklen_t,
+            );
+        }
+    }
+
+    pub fn is_icmp_dgram(fd: i32) -> bool {
+        aliases::has_icmp_sockets()
+            && aliases::lookup(fd)
+                .is_some_and(|s| s.icmp.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    pub fn suppresses_recvttl_cmsg(fd: i32) -> bool {
+        aliases::has_icmp_sockets()
+            && aliases::lookup(fd).is_some_and(|s| {
+                s.icmp
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|st| !st.guest_recvttl)
+            })
+    }
+
+    pub fn record_sent(fd: i32, packet: &[u8]) {
+        if packet.len() < ICMP_MIN_LEN || packet[0] != ICMP_ECHO || packet[1] != 0 {
+            return;
+        }
+        let Some(socket) = aliases::lookup(fd) else {
+            return;
+        };
+        let mut guard = socket.icmp.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        let id = [packet[4], packet[5]];
+        let seq = [packet[6], packet[7]];
+        state.last_id = Some(id);
+        if let Some(pos) = state.by_seq.iter().position(|(s, _)| *s == seq) {
+            state.by_seq.remove(pos);
+        }
+        if state.by_seq.len() >= MAX_TRACKED_SEQS {
+            state.by_seq.pop_front();
+        }
+        state.by_seq.push_back((seq, id));
+    }
+
+    pub fn lookup_guest_id(fd: i32, seq: [u8; 2]) -> Option<[u8; 2]> {
+        let socket = aliases::lookup(fd)?;
+        let guard = socket.icmp.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_ref()?;
+        state
+            .by_seq
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == seq)
+            .map(|(_, id)| *id)
+            .or(state.last_id)
+    }
+
+    /// # Safety
+    ///
+    /// `value` is `len` readable bytes, or is null with `len` zero.
+    pub unsafe fn set_recvttl(fd: i32, value: *const c_void, len: u32) -> Option<i32> {
+        if !aliases::has_icmp_sockets() {
+            return None;
+        }
+        let socket = aliases::lookup(fd)?;
+        let mut guard = socket.icmp.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_mut()?;
+        if value.is_null() || (len as usize) < core::mem::size_of::<i32>() {
+            crate::errno::set(libc::EINVAL);
+            return Some(-1);
+        }
+        // SAFETY: at least an `int` of the caller's, just checked.
+        state.guest_recvttl = unsafe { value.cast::<i32>().read_unaligned() } != 0;
+        // Keep host IP_RECVTTL enabled so synthesized IPv4 headers still get real TTLs.
+        Some(0)
+    }
+
+    /// # Safety
+    ///
+    /// `value` is `*len` writable bytes and `len` is a writable `socklen_t`.
+    pub unsafe fn get_recvttl(fd: i32, value: *mut c_void, len: *mut u32) -> Option<i32> {
+        if !aliases::has_icmp_sockets() {
+            return None;
+        }
+        let socket = aliases::lookup(fd)?;
+        let guard = socket.icmp.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_ref()?;
+        if value.is_null() || len.is_null() {
+            crate::errno::set(libc::EFAULT);
+            return Some(-1);
+        }
+        // SAFETY: the caller's length slot.
+        if (unsafe { len.read() } as usize) < core::mem::size_of::<i32>() {
+            crate::errno::set(libc::EINVAL);
+            return Some(-1);
+        }
+        // SAFETY: at least an `int` of the caller's, just checked.
+        unsafe {
+            value
+                .cast::<i32>()
+                .write_unaligned(state.guest_recvttl as i32);
+            len.write(core::mem::size_of::<i32>() as u32);
+        }
+        Some(0)
+    }
+}
+
+/// Darwin `SO_TC_*` values from `<sys/socket.h>`.
+#[cfg(target_os = "linux")]
+const SO_TC_UNSPEC: i32 = -1;
+#[cfg(target_os = "linux")]
+const SO_TC_BE: i32 = 0;
+#[cfg(target_os = "linux")]
+const SO_TC_BK_SYS: i32 = 100;
+#[cfg(target_os = "linux")]
+const SO_TC_BK: i32 = 200;
+#[cfg(target_os = "linux")]
+const SO_TC_RD: i32 = 300;
+#[cfg(target_os = "linux")]
+const SO_TC_OAM: i32 = 400;
+#[cfg(target_os = "linux")]
+const SO_TC_AV: i32 = 500;
+#[cfg(target_os = "linux")]
+const SO_TC_RV: i32 = 600;
+#[cfg(target_os = "linux")]
+const SO_TC_VI: i32 = 700;
+#[cfg(target_os = "linux")]
+const SO_TC_VO: i32 = 800;
+#[cfg(target_os = "linux")]
+const SO_TC_CTL: i32 = 900;
+
+/// # Safety
+///
+/// `value` is `len` readable bytes, or is null with `len` zero.
+#[cfg(target_os = "linux")]
+unsafe fn set_traffic_class(fd: i32, value: *const c_void, len: u32) -> i32 {
+    if value.is_null() || (len as usize) < core::mem::size_of::<i32>() {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    // SAFETY: at least an `int` of the caller's, just checked.
+    let raw = unsafe { value.cast::<i32>().read_unaligned() };
+    let normalized = match raw {
+        SO_TC_UNSPEC | SO_TC_BE => SO_TC_BE,
+        SO_TC_BK_SYS | SO_TC_BK | SO_TC_RD | SO_TC_OAM | SO_TC_AV | SO_TC_RV | SO_TC_VI
+        | SO_TC_VO | SO_TC_CTL => raw,
+        _ => {
+            crate::errno::set(libc::EINVAL);
+            return -1;
+        }
+    };
+    if !aliases::is_socket(fd) {
+        return -1;
+    }
+    // FIXME (ACCURACY): Linux has no Darwin SO_TRAFFIC_CLASS; store the validated
+    // class for getsockopt without altering kernel queueing.
+    aliases::options(fd).set_traffic_class(normalized);
+    0
+}
+
+/// # Safety
+///
+/// `value` is `*len` writable bytes and `len` is a writable `socklen_t`.
+#[cfg(target_os = "linux")]
+unsafe fn get_traffic_class(fd: i32, value: *mut c_void, len: *mut u32) -> i32 {
+    if value.is_null() || len.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    // SAFETY: the caller's length slot.
+    if (unsafe { len.read() } as usize) < core::mem::size_of::<i32>() {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    if !aliases::is_socket(fd) {
+        return -1;
+    }
+    let class = aliases::lookup(fd).map_or(SO_TC_BE, |s| s.traffic_class());
+    // SAFETY: at least an `int` of the caller's, just checked.
+    unsafe {
+        value.cast::<i32>().write_unaligned(class);
+        len.write(core::mem::size_of::<i32>() as u32);
+    }
+    0
+}
+
+/// # Safety
+///
+/// `value` is `len` readable bytes, or is null with `len` zero.
+#[cfg(target_os = "linux")]
+unsafe fn set_recv_anyif(fd: i32, value: *const c_void, len: u32) -> i32 {
+    if value.is_null() || (len as usize) < core::mem::size_of::<i32>() {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    // SAFETY: at least an `int` of the caller's, just checked.
+    let on = unsafe { value.cast::<i32>().read_unaligned() } != 0;
+    if !aliases::is_socket(fd) {
+        return -1;
+    }
+    // FIXME (ACCURACY): Linux has no Darwin SO_RECV_ANYIF; store the flag for
+    // getsockopt without altering kernel interface filtering.
+    aliases::options(fd).set_recv_anyif(on);
+    0
+}
+
+/// # Safety
+///
+/// `value` is `*len` writable bytes and `len` is a writable `socklen_t`.
+#[cfg(target_os = "linux")]
+unsafe fn get_recv_anyif(fd: i32, value: *mut c_void, len: *mut u32) -> i32 {
+    if value.is_null() || len.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    // SAFETY: the caller's length slot.
+    if (unsafe { len.read() } as usize) < core::mem::size_of::<i32>() {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    if !aliases::is_socket(fd) {
+        return -1;
+    }
+    let on = aliases::lookup(fd).is_some_and(|s| s.recv_anyif());
+    // SAFETY: at least an `int` of the caller's, just checked.
+    unsafe {
+        value.cast::<i32>().write_unaligned(on as i32);
+        len.write(core::mem::size_of::<i32>() as u32);
+    }
+    0
+}
+
 /// # Safety
 ///
 /// `value` is `len` readable bytes, or is null with `len` zero.
@@ -802,6 +1118,23 @@ pub(crate) unsafe extern "C" fn setsockopt(
     if level == SOL_SOCKET && name == so::NOSIGPIPE {
         // SAFETY: the caller's buffer, with the length they gave for it.
         return unsafe { set_nosigpipe(fd, value, len) };
+    }
+    #[cfg(target_os = "linux")]
+    if level == SOL_SOCKET && name == so::TRAFFIC_CLASS {
+        // SAFETY: the caller's buffer, with the length they gave for it.
+        return unsafe { set_traffic_class(fd, value, len) };
+    }
+    #[cfg(target_os = "linux")]
+    if level == SOL_SOCKET && name == so::RECV_ANYIF {
+        // SAFETY: the caller's buffer, with the length they gave for it.
+        return unsafe { set_recv_anyif(fd, value, len) };
+    }
+    #[cfg(target_os = "linux")]
+    if level == IPPROTO_IP
+        && name == ip::RECVTTL
+        && let Some(rc) = unsafe { icmp::set_recvttl(fd, value, len) }
+    {
+        return rc;
     }
     if is_dontfrag(level, name) {
         // SAFETY: the caller's buffer, with the length they gave for it.
@@ -969,7 +1302,7 @@ fn is_local_socket(fd: i32) -> bool {
 /// # Safety
 ///
 /// `value` is `*len` writable bytes and `len` is a writable `socklen_t`.
-unsafe extern "C" fn getsockopt(
+pub(crate) unsafe extern "C" fn getsockopt(
     fd: i32,
     level: i32,
     name: i32,
@@ -980,6 +1313,23 @@ unsafe extern "C" fn getsockopt(
     if level == SOL_SOCKET && name == so::NOSIGPIPE {
         // SAFETY: the caller's buffer and length slot.
         return unsafe { get_nosigpipe(fd, value, len) };
+    }
+    #[cfg(target_os = "linux")]
+    if level == SOL_SOCKET && name == so::TRAFFIC_CLASS {
+        // SAFETY: the caller's buffer and length slot.
+        return unsafe { get_traffic_class(fd, value, len) };
+    }
+    #[cfg(target_os = "linux")]
+    if level == SOL_SOCKET && name == so::RECV_ANYIF {
+        // SAFETY: the caller's buffer and length slot.
+        return unsafe { get_recv_anyif(fd, value, len) };
+    }
+    #[cfg(target_os = "linux")]
+    if level == IPPROTO_IP
+        && name == ip::RECVTTL
+        && let Some(rc) = unsafe { icmp::get_recvttl(fd, value, len) }
+    {
+        return rc;
     }
     if is_dontfrag(level, name) {
         // SAFETY: the caller's buffer and length slot.
@@ -1550,6 +1900,99 @@ mod tests {
         assert_eq!(interface::wanted(copy), wanted);
         unsafe { crate::net::descriptor::close(copy) };
         assert_eq!(interface::wanted(fd), wanted);
+        forget(fd);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn traffic_class_and_recv_anyif_validate_and_round_trip() {
+        use std::os::fd::AsRawFd;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+
+        let mut class = SO_TC_VI;
+        let mut len = 4u32;
+        unsafe {
+            assert_eq!(
+                setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    so::TRAFFIC_CLASS,
+                    (&raw const class).cast(),
+                    4
+                ),
+                0
+            );
+            class = 0;
+            assert_eq!(
+                getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    so::TRAFFIC_CLASS,
+                    (&raw mut class).cast(),
+                    &mut len
+                ),
+                0
+            );
+            assert_eq!((class, len), (SO_TC_VI, 4));
+
+            // SO_TC_UNSPEC resets back to best-effort (0).
+            let unspec = SO_TC_UNSPEC;
+            assert_eq!(
+                setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    so::TRAFFIC_CLASS,
+                    (&raw const unspec).cast(),
+                    4
+                ),
+                0
+            );
+            assert_eq!(
+                getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    so::TRAFFIC_CLASS,
+                    (&raw mut class).cast(),
+                    &mut len
+                ),
+                0
+            );
+            assert_eq!(class, SO_TC_BE);
+
+            // Unknown traffic class is rejected with EINVAL.
+            let invalid = 42i32;
+            assert_eq!(
+                setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    so::TRAFFIC_CLASS,
+                    (&raw const invalid).cast(),
+                    4
+                ),
+                -1
+            );
+            assert_eq!(errno::get(), libc::EINVAL);
+
+            // SO_RECV_ANYIF toggles cleanly.
+            let on = 1i32;
+            assert_eq!(
+                setsockopt(fd, SOL_SOCKET, so::RECV_ANYIF, (&raw const on).cast(), 4),
+                0
+            );
+            let mut got = 0i32;
+            assert_eq!(
+                getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    so::RECV_ANYIF,
+                    (&raw mut got).cast(),
+                    &mut len
+                ),
+                0
+            );
+            assert_eq!((got, len), (1, 4));
+        }
         forget(fd);
     }
 }
