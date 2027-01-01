@@ -433,3 +433,77 @@ fn a_stand_ins_reexport_is_fetched_in_its_place() {
     );
     assert_eq!(source.0, ["/usr/lib/libcopyfile.dylib"]);
 }
+
+/// Minimal Mach-O image with a single `__TEXT` segment of one page at `vmaddr`.
+fn minimal_segment_image(filetype: u32, flags: u32, vmaddr: u64) -> Vec<u8> {
+    use machish::spec::constants::{
+        CPU_TYPE_X86_64, LC_SEGMENT_64, MACH_HEADER_64_SIZE, MH_MAGIC_64, SEGMENT_COMMAND_64_SIZE,
+        VM_PROT_EXECUTE, VM_PROT_READ,
+    };
+
+    let page = 0x1000usize;
+    let mut v = vec![0u8; page];
+    for (i, word) in [
+        MH_MAGIC_64,
+        CPU_TYPE_X86_64 as u32,
+        3,
+        filetype,
+        1,
+        SEGMENT_COMMAND_64_SIZE as u32,
+        flags,
+        0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        v[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    let off = MACH_HEADER_64_SIZE;
+    v[off..off + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    v[off + 4..off + 8].copy_from_slice(&(SEGMENT_COMMAND_64_SIZE as u32).to_le_bytes());
+    v[off + 8..off + 14].copy_from_slice(b"__TEXT");
+    v[off + 24..off + 32].copy_from_slice(&vmaddr.to_le_bytes());
+    v[off + 32..off + 40].copy_from_slice(&(page as u64).to_le_bytes());
+    v[off + 40..off + 48].copy_from_slice(&0u64.to_le_bytes());
+    v[off + 48..off + 56].copy_from_slice(&(page as u64).to_le_bytes());
+    let prot = VM_PROT_READ | VM_PROT_EXECUTE;
+    v[off + 56..off + 60].copy_from_slice(&prot.to_le_bytes());
+    v[off + 60..off + 64].copy_from_slice(&prot.to_le_bytes());
+    v
+}
+
+/// An advisory slide places a PIE dylib at the requested address, and is
+/// ignored for a non-PIE executable whose addresses are fixed.
+#[test]
+fn preferred_slide_places_pie_dylib_and_ignores_non_pie_executable() {
+    use machish::spec::constants::{MH_DYLIB, MH_EXECUTE};
+
+    let dylib = minimal_segment_image(MH_DYLIB, 0, 0);
+    let mut mem = BufferSpace::new(0x1_0000_0000);
+    let mut source = Recording::default();
+    let mut loader = Loader::new(X86_64);
+    let want = 0x1200_0000_0000u64;
+    loader.preferred_slide(move |path, bytes, preferred_base| {
+        assert_eq!(path, "/app/libfoo.dylib");
+        assert!(!bytes.is_empty());
+        assert_eq!(preferred_base, 0);
+        want
+    });
+    let report = loader
+        .link_with(&dylib, "/app/libfoo.dylib", &mut mem, &mut source, &[])
+        .unwrap();
+    assert_eq!(report.images[0].base, want);
+    assert_eq!(report.images[0].slide, want);
+
+    let fixed_base = 0x1_0000_0000u64;
+    let non_pie = minimal_segment_image(MH_EXECUTE, 0, fixed_base);
+    let mut mem = BufferSpace::new(0x2_0000_0000);
+    let mut loader = Loader::new(X86_64);
+    loader.preferred_slide(|_, _, _| 0x1200_0000_0000);
+    let report = loader
+        .link_with(&non_pie, "/app/fixed", &mut mem, &mut source, &[])
+        .unwrap();
+    assert_eq!(report.images[0].base, fixed_base);
+    assert_eq!(report.images[0].slide, 0);
+}

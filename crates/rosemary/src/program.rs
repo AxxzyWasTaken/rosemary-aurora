@@ -607,11 +607,12 @@ impl Program<machish::memory::MmapSpace> {
         extra: &[&dyn SymbolProvider],
     ) -> Result<Self, ProgramError> {
         let bytes = std::fs::read(path)?;
-        Self::load_into(
+        Self::load_into_inner(
             bytes.as_slice(),
             path,
             extra,
             machish::memory::MmapSpace::new().granularity(starnix::system::protection_granule()),
+            true,
         )
     }
 }
@@ -847,7 +848,17 @@ impl<M: Regions> Program<M> {
         bytes: &[u8],
         path: &str,
         extra: &[&dyn SymbolProvider],
+        memory: M,
+    ) -> Result<Self, ProgramError> {
+        Self::load_into_inner(bytes, path, extra, memory, false)
+    }
+
+    fn load_into_inner(
+        bytes: &[u8],
+        path: &str,
+        extra: &[&dyn SymbolProvider],
         mut memory: M,
+        use_preferred_slide: bool,
     ) -> Result<Self, ProgramError> {
         // Vendored libc++ ahead of the filesystem; see [`crate::cxxlib`].
         let mut source = crate::dyld::GuestSearchPaths(crate::cxxlib::source(Flavor::Intel));
@@ -863,6 +874,9 @@ impl<M: Regions> Program<M> {
 
         let mut loader = Loader::new(X86_64);
         loader.insert_libraries(crate::dyld::inserted_libraries(bytes, X86_64));
+        if use_preferred_slide {
+            loader.preferred_slide(crate::aot::preferred_slide);
+        }
         let mut report = loader.link_with(bytes, path, &mut memory, &mut source, &providers)?;
 
         // Before anything reads the report.

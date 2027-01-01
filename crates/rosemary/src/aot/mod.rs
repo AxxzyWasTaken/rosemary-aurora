@@ -259,6 +259,54 @@ impl Cached {
     }
 }
 
+/// Base of the advisory address band for PIE dylibs whose preferred base is 0.
+/// Sits above guest executables (4 GiB) and below Linux PIEs, macOS nanozone
+/// malloc, and top-down mmap arenas so offline AOT lifts and live runs map
+/// each dylib at the same slide (`moved == 0`).
+const DYLIB_SLIDE_BASE: u64 = 0x1000_0000_0000;
+/// Width of the advisory dylib band (16 TiB).
+const DYLIB_SLIDE_SPAN: u64 = 0x1000_0000_0000;
+/// Alignment of advisory dylib slides (2 MiB, covering 4/16/64 KiB pages and THP).
+const DYLIB_SLIDE_ALIGN: u64 = 2 << 20;
+
+/// Deterministic 2 MiB-aligned advisory slide for a PIE dylib (`preferred_base == 0`),
+/// derived from its content hash.
+pub fn deterministic_dylib_slide(id: &ImageId) -> u64 {
+    let raw = u64::from_le_bytes(id.0[..8].try_into().expect("32-byte sha256"));
+    let slots = DYLIB_SLIDE_SPAN / DYLIB_SLIDE_ALIGN;
+    DYLIB_SLIDE_BASE + (raw % slots) * DYLIB_SLIDE_ALIGN
+}
+
+/// Advisory slide for `machish::Loader::preferred_slide`: prefers an existing
+/// AOT cache's `lift_slide` so cached regions with data dependencies stay
+/// usable (`moved == 0`), otherwise assigns PIE dylibs (`preferred_base == 0`)
+/// a deterministic address outside top-down heap/mmap churn.
+pub fn preferred_slide(path: &str, thin_bytes: &[u8], preferred_base: u64) -> u64 {
+    preferred_slide_with(Layout::current(), path, thin_bytes, preferred_base)
+}
+
+fn preferred_slide_with(
+    layout: Option<&Layout>,
+    path: &str,
+    thin_bytes: &[u8],
+    preferred_base: u64,
+) -> u64 {
+    let Some(layout) = layout else {
+        return 0;
+    };
+    let id = profile::image_id(path).unwrap_or_else(|| ImageId::of(thin_bytes));
+    if let Some(built) = embedded(layout, &id)
+        && built.lift_slide != 0
+    {
+        return built.lift_slide;
+    }
+    if preferred_base == 0 {
+        deterministic_dylib_slide(&id)
+    } else {
+        0
+    }
+}
+
 /// What part 0 of image `id`'s cache says about itself, or `None` without a readable one.
 pub fn embedded(layout: &Layout, id: &ImageId) -> Option<file::Embedded> {
     let mapped = store::map(&layout.image(id)).ok()??;
@@ -418,6 +466,37 @@ mod tests {
         assert_eq!(
             ImageId::of(b"abc").to_string(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn deterministic_dylib_slide_is_aligned_and_within_band() {
+        let a = ImageId::of(b"dylib-a");
+        let b = ImageId::of(b"dylib-b");
+        let sa = deterministic_dylib_slide(&a);
+        let sb = deterministic_dylib_slide(&b);
+        assert_eq!(sa, deterministic_dylib_slide(&a));
+        assert_ne!(sa, sb);
+        assert_eq!(sa % DYLIB_SLIDE_ALIGN, 0);
+        assert!((DYLIB_SLIDE_BASE..DYLIB_SLIDE_BASE + DYLIB_SLIDE_SPAN).contains(&sa));
+    }
+
+    #[test]
+    fn preferred_slide_preserves_nonzero_base_and_assigns_zero_base_dylibs() {
+        let bytes = b"synthetic-image";
+        let id = ImageId::of(bytes);
+        let layout = Layout::new(PathBuf::from("/nonexistent/aot-cache"));
+        assert_eq!(
+            preferred_slide_with(None, "/nonexistent/libfoo.dylib", bytes, 0),
+            0
+        );
+        assert_eq!(
+            preferred_slide_with(Some(&layout), "/nonexistent/exec", bytes, 0x1_0000_0000),
+            0
+        );
+        assert_eq!(
+            preferred_slide_with(Some(&layout), "/nonexistent/libfoo.dylib", bytes, 0),
+            deterministic_dylib_slide(&id)
         );
     }
 }

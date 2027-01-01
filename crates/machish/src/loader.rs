@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -5,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::exports::ExportTable;
 use crate::extensions::ExtensionSet;
 use crate::fixups::{Binder, StubMap, decode_image};
-use crate::image::{DependencyKind, MachObject, map_segments_from, protect_segments};
+use crate::image::{DependencyKind, MachObject, map_segments_from_with_slide, protect_segments};
 use crate::install_name::{PathContext, dirname, expand};
 use crate::memory::{AddressSpace, FileBacking, ProtectionPolicy};
 use crate::namespace::{DylibRequest, DylibSource, Namespace, NamespaceImage, NoDylibSource};
@@ -49,6 +50,8 @@ impl Default for LoadPolicy {
     }
 }
 
+type PreferredSlideFn = Box<dyn Fn(&str, &[u8], crate::raw::Word) -> crate::raw::Word>;
+
 /// Loads and links Mach-O images of one architecture.
 pub struct Loader<S: MachSpec> {
     spec: S,
@@ -61,6 +64,8 @@ pub struct Loader<S: MachSpec> {
     /// `LC_RPATH` entries the root inherits from the images that loaded it,
     /// searched after its own - for a `dlopen`ed image, the executable's.
     inherited_rpaths: Vec<String>,
+    /// Advisory slide chooser for PIE images, called with `(path, thin_bytes, preferred_base)`.
+    preferred_slide: Option<PreferredSlideFn>,
 }
 
 /// An image's bytes plus where they came from, owned for the link's duration.
@@ -101,6 +106,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            preferred_slide: None,
         }
     }
 
@@ -112,6 +118,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            preferred_slide: None,
         }
     }
 
@@ -124,6 +131,7 @@ impl<S: MachSpec + 'static> Loader<S> {
             inserted: Vec::new(),
             executable: None,
             inherited_rpaths: Vec::new(),
+            preferred_slide: None,
         }
     }
 
@@ -150,6 +158,16 @@ impl<S: MachSpec + 'static> Loader<S> {
 
     pub fn insert_libraries(&mut self, libraries: Vec<String>) -> &mut Self {
         self.inserted = libraries;
+        self
+    }
+
+    /// Supply an advisory slide for PIE images, called with `(path, thin_bytes, preferred_base)`.
+    /// Returning `0` keeps the image's declared preferred base.
+    pub fn preferred_slide<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn(&str, &[u8], crate::raw::Word) -> crate::raw::Word + 'static,
+    {
+        self.preferred_slide = Some(Box::new(f));
         self
     }
 
@@ -338,7 +356,15 @@ impl<S: MachSpec + 'static> Loader<S> {
                 path: &c.path,
                 offset: c.file_offset,
             };
-            let mapped = map_segments_from(&obj, mem, Some(file))?;
+            let hint = self
+                .preferred_slide
+                .as_deref()
+                .and_then(|f| {
+                    let preferred = obj.preferred_base().ok()?;
+                    Some(f(&c.path, obj.bytes(), preferred))
+                })
+                .unwrap_or(0);
+            let mapped = map_segments_from_with_slide(&obj, mem, Some(file), hint)?;
             let exports = ExportTable::parse(&obj)?;
             out.push(Mapped {
                 obj,
