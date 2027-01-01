@@ -3378,6 +3378,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("ilogbf", I32, F32),
     sig!("inet_addr", U32, P),
     sig!("inet_aton", I32, P, P),
+    sig!("inet_ntoa", P, U32),
     sig!("inet_ntop", P, I32, P, P, U32),
     sig!("inet_pton", I32, I32, P, P),
     // `inflate` allocates its window through the stream's `zalloc`, and
@@ -5211,7 +5212,6 @@ pub static REFUSED: &[(&str, &str)] = &[
         "glCopyImageSubData",
         "fifteen parameters, more than the marshaller can place",
     ),
-    ("inet_ntoa", AGGREGATE),
     ("kCFAllocatorDefault", DATA),
     ("kCFBooleanTrue", DATA),
     ("kCFBundleIdentifierKey", DATA),

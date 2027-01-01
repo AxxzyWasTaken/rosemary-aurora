@@ -419,6 +419,13 @@ pub unsafe fn from_host(
                 ),
             )
         };
+        #[cfg(target_os = "linux")]
+        if (level, kind) == (libc::IPPROTO_IP, libc::IP_TTL)
+            && super::sockopt::icmp::suppresses_recvttl_cmsg(fd)
+        {
+            entry = unsafe { libc::CMSG_NXTHDR(host, entry) };
+            continue;
+        }
         let messages = messages_from_host(fd, level, kind, payload);
         if messages.is_empty() {
             discard(level, kind, payload);
