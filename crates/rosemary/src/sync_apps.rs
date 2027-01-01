@@ -646,6 +646,31 @@ fn discover_apps(prefix_dir: &Path, extra_apps: &[PathBuf]) -> Result<Vec<Discov
     let mut seen_bundles = HashSet::new();
     let mut seen_bundle_ids = HashSet::new();
 
+    // Process explicit `--app` paths before scanning `/Applications` so a user-requested
+    // bundle is never shadowed by automatic scan filtering (e.g. `LSBackgroundOnly=1`).
+    for explicit_path in extra_apps {
+        let canonical = normalize_path(explicit_path);
+        if !canonical.is_dir() {
+            return Err(format!(
+                "--app path is not a directory: {}",
+                explicit_path.display()
+            ));
+        }
+        if !seen_bundles.insert(canonical.clone()) {
+            continue;
+        }
+        let app = inspect_bundle(&canonical, true)?.ok_or_else(|| {
+            format!(
+                "--app bundle has no usable display name: {}",
+                explicit_path.display()
+            )
+        })?;
+        if !app.bundle_id.is_empty() {
+            seen_bundle_ids.insert(app.bundle_id.to_ascii_lowercase());
+        }
+        apps.push(app);
+    }
+
     for root in scan_roots {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
@@ -681,29 +706,6 @@ fn discover_apps(prefix_dir: &Path, extra_apps: &[PathBuf]) -> Result<Vec<Discov
                 }
             }
         }
-    }
-
-    for explicit_path in extra_apps {
-        let canonical = normalize_path(explicit_path);
-        if !canonical.is_dir() {
-            return Err(format!(
-                "--app path is not a directory: {}",
-                explicit_path.display()
-            ));
-        }
-        if !seen_bundles.insert(canonical.clone()) {
-            continue;
-        }
-        let app = inspect_bundle(&canonical, true)?.ok_or_else(|| {
-            format!(
-                "--app bundle has no usable display name: {}",
-                explicit_path.display()
-            )
-        })?;
-        if !app.bundle_id.is_empty() {
-            seen_bundle_ids.insert(app.bundle_id.to_ascii_lowercase());
-        }
-        apps.push(app);
     }
 
     apps.sort_by(|a, b| {
@@ -2349,5 +2351,41 @@ mod tests {
         let desktop_text =
             std::fs::read_to_string(xdg_apps.join("rosemary-canvas.desktop")).unwrap();
         assert!(!desktop_text.contains("\nIcon="));
+    }
+    #[test]
+    fn explicit_app_overrides_background_only_in_applications_scan() {
+        let tmp = TempDir::new("explicit-bg-app");
+        let prefix = tmp.path().join("prefix");
+        let apps_root = prefix.join("root/Applications");
+        let xdg_apps = tmp.path().join("xdg/applications");
+        let xdg_icons = tmp.path().join("xdg/icons");
+        std::fs::create_dir_all(&apps_root).unwrap();
+        std::fs::create_dir_all(&xdg_apps).unwrap();
+        std::fs::create_dir_all(&xdg_icons).unwrap();
+
+        let wrapper_plist = plist::write_xml(&Value::Dictionary(BTreeMap::from([
+            (
+                "CFBundleIdentifier".into(),
+                Value::String("com.example.launcher".into()),
+            ),
+            ("LSBackgroundOnly".into(), Value::String("1".into())),
+        ])));
+        let bundle = make_bundle(&apps_root, "Launcher Wrapper.app", &wrapper_plist);
+
+        // Automatic scan skips LSBackgroundOnly bundles.
+        let auto_opts = base_options(&prefix, &xdg_apps, &xdg_icons);
+        let auto_rep = run(&auto_opts).expect("auto sync");
+        assert_eq!(auto_rep.synced_desktops, 0);
+
+        // Passing `--app` explicitly for the same `/Applications` bundle must sync it visibly.
+        let mut explicit_opts = base_options(&prefix, &xdg_apps, &xdg_icons);
+        explicit_opts.extra_apps.push(bundle);
+        let explicit_rep = run(&explicit_opts).expect("explicit sync");
+        assert_eq!(explicit_rep.synced_desktops, 1);
+
+        let desktop = xdg_apps.join("rosemary-launcher-wrapper.desktop");
+        let text = std::fs::read_to_string(&desktop).unwrap();
+        assert!(text.contains("Name=Launcher Wrapper\n"));
+        assert!(!text.contains("NoDisplay=true"));
     }
 }
