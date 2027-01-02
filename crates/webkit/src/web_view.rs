@@ -56,6 +56,10 @@ struct View {
     allows_link_preview: bool,
     /// `-pageZoom`, the scale of the whole page.
     page_zoom: f64,
+    /// `-isInspectable`, mirrored to WebKitGTK developer extras.
+    inspectable: bool,
+    /// `-underPageBackgroundColor`, retained `NSColor`.
+    under_page_background_color: usize,
     /// Set for a view the bridge shows, which has no `gtk`.
     page: Option<bridged::Page>,
 }
@@ -564,11 +568,32 @@ unsafe extern "C" fn decide(block: *mut HostBlock<Decision>, policy: isize) {
     engine::unref(engine.api, decision);
 }
 
+unsafe extern "C" fn decide_with_preferences(
+    block: *mut HostBlock<Decision>,
+    policy: isize,
+    _preferences: Id,
+) {
+    // SAFETY: `block` is a live `HostBlock<Decision>` from `decision_handler_with_preferences`.
+    unsafe { decide(block, policy) };
+}
+
 fn decision_handler(engine: &Engine, decision: Ptr, url: String) -> Id {
     // SAFETY: a live decision; the reference is released in `decide`.
     unsafe { (engine.api.g_object_ref)(decision) };
     engine::host_block(
         decide as *const std::ffi::c_void,
+        Decision {
+            decision: AtomicUsize::new(decision as usize),
+            url,
+        },
+    )
+}
+
+fn decision_handler_with_preferences(engine: &Engine, decision: Ptr, url: String) -> Id {
+    // SAFETY: a live decision; the reference is released in `decide`.
+    unsafe { (engine.api.g_object_ref)(decision) };
+    engine::host_block(
+        decide_with_preferences as *const std::ffi::c_void,
         Decision {
             decision: AtomicUsize::new(decision as usize),
             url,
@@ -599,6 +624,8 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
     let api = engine.api;
     match kind {
         gtk::POLICY_DECISION_NAVIGATION_ACTION | gtk::POLICY_DECISION_NEW_WINDOW_ACTION => {
+            const SELECTOR_PREFS: &str =
+                "webView:decidePolicyForNavigationAction:preferences:decisionHandler:";
             const SELECTOR: &str = "webView:decidePolicyForNavigationAction:decisionHandler:";
             // SAFETY: a navigation decision, with its action.
             let (action, url) = unsafe {
@@ -610,7 +637,8 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
             if engine::tracing() {
                 eprintln!("rosemary: webkit: navigation to {url}");
             }
-            if !engine::responds(view.navigation, SELECTOR) {
+            let wants_prefs = engine::responds(view.navigation, SELECTOR_PREFS);
+            if !wants_prefs && !engine::responds(view.navigation, SELECTOR) {
                 return 0;
             }
             // SAFETY: the action belongs to the decision, live for this call.
@@ -622,12 +650,27 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
                     kind == gtk::POLICY_DECISION_NEW_WINDOW_ACTION,
                 )
             };
-            let handler = decision_handler(engine, decision, url);
-            // SAFETY: the delegate answers the selector, whose prototype this is.
-            unsafe {
-                send!(view.navigation, "webView:decidePolicyForNavigationAction:decisionHandler:",
-                    view.object => Id, object => Id, handler => Id; ())
-            };
+            if wants_prefs {
+                // SAFETY: the view's retained configuration.
+                let prefs =
+                    unsafe { configuration::default_webpage_preferences_of(view.configuration) };
+                let handler = decision_handler_with_preferences(engine, decision, url);
+                // SAFETY: the delegate answers the selector, whose prototype this is.
+                unsafe {
+                    send!(
+                        view.navigation,
+                        "webView:decidePolicyForNavigationAction:preferences:decisionHandler:",
+                        view.object => Id, object => Id, prefs => Id, handler => Id; ()
+                    )
+                };
+            } else {
+                let handler = decision_handler(engine, decision, url);
+                // SAFETY: the delegate answers the selector, whose prototype this is.
+                unsafe {
+                    send!(view.navigation, "webView:decidePolicyForNavigationAction:decisionHandler:",
+                        view.object => Id, object => Id, handler => Id; ())
+                };
+            }
             1
         }
         gtk::POLICY_DECISION_RESPONSE => {
@@ -978,6 +1021,33 @@ pub(crate) fn apply_tab_focuses_links(preferences: Id, enabled: bool) {
     }
 }
 
+pub(crate) fn apply_allows_content_javascript(webpage_preferences: Id, enabled: bool) {
+    let Some(engine) = engine::get() else {
+        return;
+    };
+    let views: Vec<Ptr> = VIEWS.with(|views| {
+        views
+            .borrow()
+            .iter()
+            // SAFETY: a configuration each view retains.
+            .filter(|v| {
+                v.gtk != 0
+                    && unsafe {
+                        configuration::default_webpage_preferences_of(v.configuration as Id)
+                    } == webpage_preferences
+            })
+            .map(|v| v.gtk as Ptr)
+            .collect()
+    });
+    for gtk in views {
+        // SAFETY: a live `WebKitWebView` and its own settings.
+        unsafe {
+            let settings = (engine.api.webkit_web_view_get_settings)(gtk);
+            (engine.api.webkit_settings_set_enable_javascript)(settings, c_int::from(enabled));
+        }
+    }
+}
+
 const DEFAULT_PAGE_ZOOM: f64 = 1.0;
 
 /// `-pageZoom`.
@@ -1070,6 +1140,13 @@ unsafe fn make_gtk_view(engine: &Engine, configuration: Id, id: usize) -> Ptr {
         unsafe { configuration::preferences(configuration::preferences_of(configuration)) };
     let developer = preferences.as_ref().is_some_and(|p| p.developer_extras);
     let tabs_to_links = preferences.as_ref().is_some_and(|p| p.tab_focuses_links);
+    // SAFETY: a configuration's default webpage preferences.
+    let allows_js = unsafe {
+        configuration::webpage_preferences(configuration::default_webpage_preferences_of(
+            configuration,
+        ))
+    }
+    .is_none_or(|p| p.allows_content_javascript);
     // FIXME (ACCURACY): WebKitGTK has one switch for all media, so asking for
     // a gesture before audio alone also holds back silent video.
     // SAFETY: a configuration.
@@ -1079,6 +1156,7 @@ unsafe fn make_gtk_view(engine: &Engine, configuration: Id, id: usize) -> Ptr {
     unsafe {
         let settings = (api.webkit_web_view_get_settings)(gtk);
         (api.webkit_settings_set_user_agent)(settings, agent.as_ptr());
+        (api.webkit_settings_set_enable_javascript)(settings, c_int::from(allows_js));
         (api.webkit_settings_set_enable_developer_extras)(settings, c_int::from(developer));
         (api.webkit_settings_set_enable_tabs_to_links)(settings, c_int::from(tabs_to_links));
         (api.webkit_settings_set_media_playback_requires_user_gesture)(
@@ -1267,6 +1345,8 @@ unsafe extern "C" fn init_with_frame_configuration(
             custom_user_agent: None,
             allows_link_preview: true,
             page_zoom: DEFAULT_PAGE_ZOOM,
+            inspectable: false,
+            under_page_background_color: 0,
             page: bridge.map(|_| bridged::Page::default()),
         })
     });
@@ -1355,6 +1435,7 @@ fn forget(object: Id) {
     }
     objc::arc::release(view.navigation as Id);
     objc::arc::release(view.configuration as Id);
+    objc::arc::release(view.under_page_background_color as Id);
 }
 
 unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
@@ -1682,6 +1763,99 @@ unsafe extern "C" fn load_request(receiver: Id, _sel: Sel, request: Id) -> Id {
         (engine.api.g_object_unref)(request);
     }
     navigation
+}
+
+unsafe extern "C" fn load_html_string(receiver: Id, _sel: Sel, html: Id, base: Id) -> Id {
+    let Some((engine, gtk)) = gtk_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    let html = gtk::c_string(&engine::text_of(html));
+    let base_url = (!base.is_null())
+        // SAFETY: `base` is an `NSURL` when non-null.
+        .then(|| unsafe { foundation::url::text_of(base) })
+        .flatten()
+        .map(|u| gtk::c_string(&host_url(&u)));
+    let navigation = start_navigation(receiver);
+    let base_ptr = base_url.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    // SAFETY: the view's widget and C strings that WebKitGTK copies.
+    unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base_ptr) };
+    navigation
+}
+
+unsafe extern "C" fn reload(receiver: Id, _sel: Sel) -> Id {
+    if let Some((bridge, id)) = bridged::of(receiver) {
+        bridged::command(bridge, id, "reload");
+        return start_navigation(receiver);
+    }
+    let Some((engine, gtk)) = gtk_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the view's widget.
+    unsafe { (engine.api.webkit_web_view_reload)(gtk) };
+    start_navigation(receiver)
+}
+
+unsafe extern "C" fn reload_action(receiver: Id, sel: Sel, _sender: Id) {
+    // SAFETY: `reload` is the view's own reload method.
+    unsafe { reload(receiver, sel) };
+}
+
+unsafe extern "C" fn is_loading(receiver: Id, _sel: Sel) -> u8 {
+    if let Some((engine, gtk)) = gtk_of(receiver) {
+        // SAFETY: the view's widget.
+        return u8::from(unsafe { (engine.api.webkit_web_view_is_loading)(gtk) != 0 });
+    }
+    u8::from(with_object(receiver, |v| v.navigation != 0).unwrap_or(false))
+}
+
+unsafe extern "C" fn title(receiver: Id, _sel: Sel) -> Id {
+    let text = match gtk_of(receiver) {
+        // SAFETY: the view's widget; the string belongs to WebKitGTK.
+        Some((engine, gtk)) => unsafe { gtk::text((engine.api.webkit_web_view_get_title)(gtk)) },
+        None => String::new(),
+    };
+    engine::string(&text)
+}
+
+unsafe extern "C" fn is_inspectable(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(with_object(receiver, |v| v.inspectable).unwrap_or(false))
+}
+
+unsafe extern "C" fn set_inspectable(receiver: Id, _sel: Sel, inspectable: u8) {
+    let enabled = inspectable != 0;
+    let configuration = with_object(receiver, |v| {
+        v.inspectable = enabled;
+        v.configuration as Id
+    });
+    if let Some((engine, gtk)) = gtk_of(receiver) {
+        // SAFETY: the view's retained configuration, when present.
+        let developer_extras = configuration.is_some_and(|c| {
+            unsafe { configuration::preferences(configuration::preferences_of(c)) }
+                .is_some_and(|p| p.developer_extras)
+        });
+        // SAFETY: the view's live widget and its settings.
+        unsafe {
+            let settings = (engine.api.webkit_web_view_get_settings)(gtk);
+            (engine.api.webkit_settings_set_enable_developer_extras)(
+                settings,
+                c_int::from(enabled || developer_extras),
+            );
+        }
+    }
+}
+
+unsafe extern "C" fn under_page_background_color(receiver: Id, _sel: Sel) -> Id {
+    with_object(receiver, |v| v.under_page_background_color).unwrap_or_default() as Id
+}
+
+unsafe extern "C" fn set_under_page_background_color(receiver: Id, _sel: Sel, color: Id) {
+    let old = with_object(receiver, |v| {
+        std::mem::replace(
+            &mut v.under_page_background_color,
+            objc::arc::retain(color) as usize,
+        )
+    });
+    objc::arc::release(old.unwrap_or_default() as Id);
 }
 
 /// GTK keeps its default file-origin restrictions. Per-directory grants for
@@ -2208,13 +2382,18 @@ pub fn install() {
         "UIDelegate" => ui_delegate, c"@16@0:8";
         "setUIDelegate:" => set_ui_delegate, c"v24@0:8@16";
         "loadRequest:" => load_request, c"@24@0:8@16";
+        "loadHTMLString:baseURL:" => load_html_string, c"@32@0:8@16@24";
         "loadFileURL:allowingReadAccessToURL:" => load_file_url, c"@32@0:8@16@24";
+        "reload" => reload, c"@16@0:8";
         "stopLoading" => stop_loading, c"v16@0:8";
+        "isLoading" => is_loading, c"c16@0:8";
+        "title" => title, c"@16@0:8";
         "canGoBack" => can_go_back, c"c16@0:8";
         "canGoForward" => can_go_forward, c"c16@0:8";
         "goBack" => go_back, c"@16@0:8";
         "goForward" => go_forward, c"@16@0:8";
         // The `IBAction` spellings, which take a sender and return nothing.
+        "reload:" => reload_action, c"v24@0:8@16";
         "stopLoading:" => stop_loading_action, c"v24@0:8@16";
         "goBack:" => go_back_action, c"v24@0:8@16";
         "goForward:" => go_forward_action, c"v24@0:8@16";
@@ -2224,6 +2403,10 @@ pub fn install() {
         "setCustomUserAgent:" => set_custom_user_agent, c"v24@0:8@16";
         "allowsLinkPreview" => allows_link_preview, c"c16@0:8";
         "setAllowsLinkPreview:" => set_allows_link_preview, c"v20@0:8c16";
+        "isInspectable" => is_inspectable, c"c16@0:8";
+        "setInspectable:" => set_inspectable, c"v20@0:8c16";
+        "underPageBackgroundColor" => under_page_background_color, c"@16@0:8";
+        "setUnderPageBackgroundColor:" => set_under_page_background_color, c"v24@0:8@16";
         "pageZoom" => page_zoom, c"d16@0:8";
         "setPageZoom:" => set_page_zoom, c"v24@0:8d16";
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";

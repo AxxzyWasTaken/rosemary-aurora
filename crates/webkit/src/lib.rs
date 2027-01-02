@@ -62,6 +62,7 @@ const CLASSES: &[&std::ffi::CStr] = &[
     c"WKWebViewConfiguration",
     c"WKProcessPool",
     c"WKPreferences",
+    c"WKWebpagePreferences",
     c"WKUserContentController",
     c"WKWebsiteDataStore",
     c"WKHTTPCookieStore",
@@ -202,6 +203,11 @@ mod tests {
         assert!(
             symbols
                 .iter()
+                .any(|(name, _)| name == "_OBJC_CLASS_$_WKWebpagePreferences")
+        );
+        assert!(
+            symbols
+                .iter()
                 .any(|(name, _)| name == "_OBJC_METACLASS_$_WebPreferences")
         );
         assert!(symbols.iter().all(|(_, address)| *address != 0));
@@ -301,6 +307,70 @@ mod tests {
                 send!(send!(controller, "userScripts"; Id), "count"; usize),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn webpage_preferences_and_web_view_properties_roundtrip() {
+        // SAFETY: unit test runs without starting GTK.
+        unsafe { std::env::set_var("ROSEMARY_WEBKIT", "0") };
+        bootstrap();
+        // SAFETY: each message matches the method's Objective-C encoding.
+        unsafe {
+            let configuration = send!(
+                objc::class::ptr(objc::class::lookup(c"WKWebViewConfiguration").unwrap()) as Id,
+                "new"; Id
+            );
+            let prefs = send!(configuration, "defaultWebpagePreferences"; Id);
+            assert!(!prefs.is_null());
+            assert_eq!(send!(configuration, "defaultWebpagePreferences"; Id), prefs);
+            assert_eq!(send!(prefs, "allowsContentJavaScript"; u8), 1);
+            send!(prefs, "setAllowsContentJavaScript:", 0u8 => u8; ());
+            assert_eq!(send!(prefs, "allowsContentJavaScript"; u8), 0);
+            assert_eq!(send!(prefs, "preferredContentMode"; isize), 0);
+            send!(prefs, "setPreferredContentMode:", 2isize => isize; ());
+            assert_eq!(send!(prefs, "preferredContentMode"; isize), 2);
+            assert_eq!(send!(prefs, "isLockdownModeEnabled"; u8), 0);
+            send!(prefs, "setLockdownModeEnabled:", 1u8 => u8; ());
+            assert_eq!(send!(prefs, "isLockdownModeEnabled"; u8), 1);
+
+            let wk_prefs = send!(configuration, "preferences"; Id);
+            assert_eq!(
+                send!(wk_prefs, "javaScriptCanOpenWindowsAutomatically"; u8),
+                0
+            );
+            send!(wk_prefs, "setJavaScriptCanOpenWindowsAutomatically:", 1u8 => u8; ());
+            assert_eq!(
+                send!(wk_prefs, "javaScriptCanOpenWindowsAutomatically"; u8),
+                1
+            );
+
+            let view_class = objc::class::lookup(c"WKWebView").unwrap();
+            let view = objc::object::create_instance(view_class, 0);
+            let view = send!(view, "initWithFrame:configuration:",
+                foundation::geometry::NSRect::default() => foundation::geometry::NSRect,
+                configuration => Id; Id);
+
+            assert_eq!(send!(view, "isInspectable"; u8), 0);
+            send!(view, "setInspectable:", 1u8 => u8; ());
+            assert_eq!(send!(view, "isInspectable"; u8), 1);
+
+            assert!(send!(view, "underPageBackgroundColor"; Id).is_null());
+            let color = engine::string("color-sentinel");
+            send!(view, "setUnderPageBackgroundColor:", color => Id; ());
+            assert_eq!(send!(view, "underPageBackgroundColor"; Id), color);
+            send!(view, "setUnderPageBackgroundColor:", std::ptr::null_mut() => Id; ());
+            assert!(send!(view, "underPageBackgroundColor"; Id).is_null());
+
+            assert_eq!(send!(view, "isLoading"; u8), 0);
+            assert_eq!(engine::text_of(send!(view, "title"; Id)), "");
+            let _ = send!(view, "loadHTMLString:baseURL:",
+                engine::string("<html></html>") => Id, std::ptr::null_mut() => Id; Id);
+            let _ = send!(view, "reload"; Id);
+            send!(view, "reload:", std::ptr::null_mut() => Id; ());
+
+            objc::arc::release(view);
+            objc::arc::release(configuration);
         }
     }
 }

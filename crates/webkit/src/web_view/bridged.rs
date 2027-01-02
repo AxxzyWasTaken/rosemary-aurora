@@ -207,9 +207,28 @@ unsafe extern "C" fn decide_remote(block: *mut HostBlock<RemoteDecision>, policy
     }
 }
 
+unsafe extern "C" fn decide_remote_with_preferences(
+    block: *mut HostBlock<RemoteDecision>,
+    policy: isize,
+    _preferences: Id,
+) {
+    // SAFETY: `block` is a live `HostBlock<RemoteDecision>` from `remote_handler_with_preferences`.
+    unsafe { decide_remote(block, policy) };
+}
+
 fn remote_handler(decision: u64) -> Id {
     engine::host_block(
         decide_remote as *const std::ffi::c_void,
+        RemoteDecision {
+            decision,
+            taken: AtomicBool::new(false),
+        },
+    )
+}
+
+fn remote_handler_with_preferences(decision: u64) -> Id {
+    engine::host_block(
+        decide_remote_with_preferences as *const std::ffi::c_void,
         RemoteDecision {
             decision,
             taken: AtomicBool::new(false),
@@ -244,9 +263,12 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
     }
     match text(message, "event") {
         "navigation" => {
+            const SELECTOR_PREFS: &str =
+                "webView:decidePolicyForNavigationAction:preferences:decisionHandler:";
             const SELECTOR: &str = "webView:decidePolicyForNavigationAction:decisionHandler:";
             let Some(decision) = decision else { return };
-            if !engine::responds(view.navigation, SELECTOR) {
+            let wants_prefs = engine::responds(view.navigation, SELECTOR_PREFS);
+            if !wants_prefs && !engine::responds(view.navigation, SELECTOR) {
                 allow(bridge, decision, true);
                 return;
             }
@@ -256,11 +278,25 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
                 message["type"].as_i64().unwrap_or(-1),
                 message["newWindow"].as_bool().unwrap_or_default(),
             );
-            // SAFETY: the delegate answers the selector, whose prototype this is.
-            unsafe {
-                send!(view.navigation, "webView:decidePolicyForNavigationAction:decisionHandler:",
-                    view.object => Id, action => Id, remote_handler(decision) => Id; ())
-            };
+            if wants_prefs {
+                // SAFETY: the view's retained configuration.
+                let prefs =
+                    unsafe { configuration::default_webpage_preferences_of(view.configuration) };
+                // SAFETY: the delegate answers the selector, whose prototype this is.
+                unsafe {
+                    send!(
+                        view.navigation,
+                        "webView:decidePolicyForNavigationAction:preferences:decisionHandler:",
+                        view.object => Id, action => Id, prefs => Id, remote_handler_with_preferences(decision) => Id; ()
+                    )
+                };
+            } else {
+                // SAFETY: the delegate answers the selector, whose prototype this is.
+                unsafe {
+                    send!(view.navigation, "webView:decidePolicyForNavigationAction:decisionHandler:",
+                        view.object => Id, action => Id, remote_handler(decision) => Id; ())
+                };
+            }
         }
         "response" => {
             const SELECTOR: &str = "webView:decidePolicyForNavigationResponse:decisionHandler:";

@@ -14,10 +14,40 @@ pub struct Configuration {
     process_pool: usize,
     data_store: usize,
     preferences: usize,
+    default_webpage_preferences: usize,
     pub application_name: Option<String>,
     /// `WKAudiovisualMediaTypes`; macOS's default is
     /// `WKAudiovisualMediaTypeNone`, so media may play unprompted.
     pub media_requiring_user_action: usize,
+}
+
+impl Drop for Configuration {
+    fn drop(&mut self) {
+        objc::arc::release(self.controller as Id);
+        objc::arc::release(self.process_pool as Id);
+        objc::arc::release(self.data_store as Id);
+        objc::arc::release(self.preferences as Id);
+        objc::arc::release(self.default_webpage_preferences as Id);
+    }
+}
+
+/// `WKContentModeRecommended`.
+pub const CONTENT_MODE_RECOMMENDED: isize = 0;
+
+pub struct WebpagePreferences {
+    pub allows_content_javascript: bool,
+    pub preferred_content_mode: isize,
+    pub lockdown_mode_enabled: bool,
+}
+
+impl Default for WebpagePreferences {
+    fn default() -> Self {
+        Self {
+            allows_content_javascript: true,
+            preferred_content_mode: CONTENT_MODE_RECOMMENDED,
+            lockdown_mode_enabled: false,
+        }
+    }
 }
 
 /// `WKAudiovisualMediaTypeNone`.
@@ -168,6 +198,7 @@ pub struct Preferences {
     pub developer_extras: bool,
     /// Off by default, as on macOS; WebKitGTK's own default is on.
     pub tab_focuses_links: bool,
+    pub java_script_can_open_windows_automatically: bool,
 }
 
 fn configuration_class() -> &'static Class {
@@ -184,6 +215,10 @@ fn script_class() -> &'static Class {
 
 fn preferences_class() -> &'static Class {
     boxed::register::<Preferences>(c"WKPreferences", None)
+}
+
+fn webpage_preferences_class() -> &'static Class {
+    boxed::register::<WebpagePreferences>(c"WKWebpagePreferences", None)
 }
 
 /// # Safety
@@ -212,6 +247,13 @@ unsafe fn script<'a>(object: Id) -> Option<&'a mut Script> {
 /// As [`configuration`].
 pub unsafe fn preferences<'a>(object: Id) -> Option<&'a mut Preferences> {
     unsafe { boxed::contents(object, preferences_class()) }
+}
+
+/// # Safety
+///
+/// As [`configuration`].
+pub unsafe fn webpage_preferences<'a>(object: Id) -> Option<&'a mut WebpagePreferences> {
+    unsafe { boxed::contents(object, webpage_preferences_class()) }
 }
 
 /// A new, owned instance of a class registered here.
@@ -293,6 +335,12 @@ object_property!(
 object_property!(preferences_object, set_preferences, preferences, || {
     new_object(preferences_class())
 });
+object_property!(
+    default_webpage_preferences,
+    set_default_webpage_preferences,
+    default_webpage_preferences,
+    || new_object(webpage_preferences_class())
+);
 
 unsafe extern "C" fn set_application_name(receiver: Id, _sel: Sel, value: Id) {
     // SAFETY: a configuration.
@@ -350,6 +398,17 @@ pub unsafe fn controller_of(configuration: Id) -> Id {
 /// `configuration` must be a configuration.
 pub unsafe fn preferences_of(configuration: Id) -> Id {
     unsafe { preferences_object(configuration, objc::sel::get("preferences")) }
+}
+
+/// The configuration's default webpage preferences.
+///
+/// # Safety
+///
+/// `configuration` must be a configuration.
+pub unsafe fn default_webpage_preferences_of(configuration: Id) -> Id {
+    unsafe {
+        default_webpage_preferences(configuration, objc::sel::get("defaultWebpagePreferences"))
+    }
 }
 
 /// The name the guest asked to have appended to the user agent.
@@ -698,6 +757,64 @@ unsafe extern "C" fn set_tab_focuses_links(receiver: Id, _sel: Sel, value: u8) {
     }
 }
 
+unsafe extern "C" fn js_can_open_windows(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: preferences.
+    unsafe { preferences(receiver) }.map_or(0, |p| {
+        u8::from(p.java_script_can_open_windows_automatically)
+    })
+}
+
+unsafe extern "C" fn set_js_can_open_windows(receiver: Id, _sel: Sel, value: u8) {
+    // SAFETY: preferences.
+    if let Some(preferences) = unsafe { preferences(receiver) } {
+        preferences.java_script_can_open_windows_automatically = value != 0;
+    }
+}
+
+unsafe extern "C" fn init_webpage_preferences(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an allocated instance of the class this is installed on.
+    unsafe { boxed::fill(receiver, WebpagePreferences::default()) };
+    receiver
+}
+
+unsafe extern "C" fn allows_content_javascript(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: webpage preferences.
+    unsafe { webpage_preferences(receiver) }.map_or(1, |p| u8::from(p.allows_content_javascript))
+}
+
+unsafe extern "C" fn set_allows_content_javascript(receiver: Id, _sel: Sel, value: u8) {
+    // SAFETY: webpage preferences.
+    if let Some(prefs) = unsafe { webpage_preferences(receiver) } {
+        prefs.allows_content_javascript = value != 0;
+        crate::web_view::apply_allows_content_javascript(receiver, value != 0);
+    }
+}
+
+unsafe extern "C" fn preferred_content_mode(receiver: Id, _sel: Sel) -> isize {
+    // SAFETY: webpage preferences.
+    unsafe { webpage_preferences(receiver) }
+        .map_or(CONTENT_MODE_RECOMMENDED, |p| p.preferred_content_mode)
+}
+
+unsafe extern "C" fn set_preferred_content_mode(receiver: Id, _sel: Sel, mode: isize) {
+    // SAFETY: webpage preferences.
+    if let Some(prefs) = unsafe { webpage_preferences(receiver) } {
+        prefs.preferred_content_mode = mode;
+    }
+}
+
+unsafe extern "C" fn is_lockdown_mode_enabled(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: webpage preferences.
+    unsafe { webpage_preferences(receiver) }.map_or(0, |p| u8::from(p.lockdown_mode_enabled))
+}
+
+unsafe extern "C" fn set_lockdown_mode_enabled(receiver: Id, _sel: Sel, enabled: u8) {
+    // SAFETY: webpage preferences.
+    if let Some(prefs) = unsafe { webpage_preferences(receiver) } {
+        prefs.lockdown_mode_enabled = enabled != 0;
+    }
+}
+
 unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
     1
 }
@@ -718,6 +835,8 @@ pub fn install() {
         "setWebsiteDataStore:" => set_website_data_store, c"v24@0:8@16";
         "preferences" => preferences_object, c"@16@0:8";
         "setPreferences:" => set_preferences, c"v24@0:8@16";
+        "defaultWebpagePreferences" => default_webpage_preferences, c"@16@0:8";
+        "setDefaultWebpagePreferences:" => set_default_webpage_preferences, c"v24@0:8@16";
         "applicationNameForUserAgent" => application_name, c"@16@0:8";
         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
         "mediaTypesRequiringUserActionForPlayback" => media_requiring_user_action, c"Q16@0:8";
@@ -749,9 +868,21 @@ pub fn install() {
         "setValue:forKey:" => set_preference_value, c"v32@0:8@16@24";
         "javaScriptEnabled" => yes, c"c16@0:8";
         "setJavaScriptEnabled:" => ignore_flag, c"v20@0:8c16";
-        "setJavaScriptCanOpenWindowsAutomatically:" => ignore_flag, c"v20@0:8c16";
+        "javaScriptCanOpenWindowsAutomatically" => js_can_open_windows, c"c16@0:8";
+        "setJavaScriptCanOpenWindowsAutomatically:" => set_js_can_open_windows, c"v20@0:8c16";
         "tabFocusesLinks" => tab_focuses_links, c"c16@0:8";
         "setTabFocusesLinks:" => set_tab_focuses_links, c"v20@0:8c16";
+    });
+
+    let webpage_preferences = webpage_preferences_class();
+    crate::methods!(webpage_preferences, {
+        "init" => init_webpage_preferences, c"@16@0:8";
+        "allowsContentJavaScript" => allows_content_javascript, c"c16@0:8";
+        "setAllowsContentJavaScript:" => set_allows_content_javascript, c"v20@0:8c16";
+        "preferredContentMode" => preferred_content_mode, c"q16@0:8";
+        "setPreferredContentMode:" => set_preferred_content_mode, c"v24@0:8q16";
+        "isLockdownModeEnabled" => is_lockdown_mode_enabled, c"c16@0:8";
+        "setLockdownModeEnabled:" => set_lockdown_mode_enabled, c"v20@0:8c16";
     });
 
     corefoundation::base::abstract_class(c"WKProcessPool", None);
