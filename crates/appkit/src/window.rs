@@ -25,6 +25,10 @@ pub struct Window {
     level: isize,
     accepts_mouse_moved: usize,
     shown: usize,
+    /// Nonzero once `-close` or `-dealloc` has begun, so late focus or
+    /// activation callbacks do not invoke subclass overrides on tearing-down
+    /// windows (e.g. `-[GdkQuartzNSWindow canBecomeKeyWindow]`).
+    closing: u8,
     /// `NSWindowCollectionBehavior`, which a program reads back to decide
     /// whether it may go full screen.
     collection_behavior: usize,
@@ -293,7 +297,9 @@ fn key_after(leaving: &[Id]) -> Id {
     let eligible = |window: Id| {
         !window.is_null()
             && !leaving.contains(&window)
+            && is_live(window)
             && is_shown(window)
+            && !is_closing(window)
             && takes_key(window, presentation(window_of(window)))
     };
     let main = crate::event::main_window();
@@ -383,6 +389,8 @@ pub fn has_host_focus() -> bool {
 pub fn mouse_down(receiver: Id, view: Id) {
     let window = window_of(receiver);
     if window.sdl.is_null()
+        || window.shown == 0
+        || window.closing != 0
         || key_window() == receiver
         || (presentation_of_sdl(window.sdl) == Presentation::Toplevel
             && key_target(receiver) == receiver)
@@ -410,7 +418,7 @@ fn toplevel_under(mut sdl: sdl3::Window) -> sdl3::Window {
 /// popup's keys arrive at the toplevel under it.
 pub fn key_target(focused: Id) -> Id {
     let key = key_window();
-    if focused.is_null() || key.is_null() || !is_shown(key) {
+    if focused.is_null() || key.is_null() || !is_live(key) || !is_shown(key) || is_closing(key) {
         return focused;
     }
     // SAFETY: windows of this crate's.
@@ -796,19 +804,24 @@ pub fn all() -> Vec<Id> {
         .collect()
 }
 
+unsafe fn is_ns_window(object: Id) -> bool {
+    if object.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees `object` is null or an object this runtime allocated.
+    unsafe { objc::object::class_of(object) }.is_some_and(|c| {
+        objc::class::lookup(c"NSWindow").is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
+    })
+}
+
 /// The SDL window behind an `NSWindow`, or null.
 ///
 /// # Safety
 ///
 /// `object` must be null or an object this runtime allocated.
 pub unsafe fn sdl_window(object: Id) -> sdl3::Window {
-    if object.is_null() {
-        return std::ptr::null_mut();
-    }
-    let is_window = unsafe { objc::object::class_of(object) }.is_some_and(|c| {
-        objc::class::lookup(c"NSWindow").is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
-    });
-    match is_window {
+    // SAFETY: caller guarantees `object` is null or an object this runtime allocated.
+    match unsafe { is_ns_window(object) } {
         true => window_of(object).sdl,
         false => std::ptr::null_mut(),
     }
@@ -818,6 +831,23 @@ pub unsafe fn sdl_window(object: Id) -> sdl3::Window {
 pub fn is_shown(object: Id) -> bool {
     // SAFETY: null or an object this runtime allocated.
     !unsafe { sdl_window(object) }.is_null() && window_of(object).shown != 0
+}
+
+/// Whether `object` is an `NSWindow` whose `-close` or `-dealloc` has begun.
+pub(crate) fn is_closing(object: Id) -> bool {
+    // SAFETY: null or an object this runtime allocated.
+    let is_window = unsafe { is_ns_window(object) };
+    is_window && window_of(object).closing != 0
+}
+
+/// Whether `object` is still registered in `WINDOWS` (not yet finalized).
+pub(crate) fn is_live(object: Id) -> bool {
+    !object.is_null()
+        && WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(_, entry)| *entry == object as usize)
 }
 
 /// The root of a window's views, for the event pump and drawing: the content
@@ -2782,6 +2812,7 @@ unsafe extern "C" fn make_key_window(receiver: Id, _sel: Sel) {
     let window = window_of(receiver);
     if window.sdl.is_null()
         || window.shown == 0
+        || window.closing != 0
         || key_window() == receiver
         || !takes_key(receiver, presentation(window))
     {
@@ -2863,6 +2894,7 @@ fn order_front(receiver: Id, make_key: bool) {
             sdl3::video::raise_window_keeping_focus(sdl);
         }
     }
+    window_of(receiver).closing = 0;
     window_of(receiver).shown = 1;
     window_of(receiver).ordered = ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     trace!(
@@ -2871,7 +2903,11 @@ fn order_front(receiver: Id, make_key: bool) {
         sdl3::video::window_size(sdl),
     );
     set_up_first_responder(receiver);
-    if make_key && takes_key(receiver, want) {
+    if make_key
+        && window_of(receiver).shown != 0
+        && window_of(receiver).closing == 0
+        && takes_key(receiver, want)
+    {
         become_key(receiver);
     }
     // Where the window actually ended up. On a Mac a window is placed exactly
@@ -3013,6 +3049,7 @@ unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
 /// A window that a live window still hangs from is only hidden, because that
 /// child could not be shown again without it.
 pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
+    window_of(receiver).closing = 1;
     crate::event::forget_announced(receiver);
     crate::sheet::forget(receiver);
     children()
@@ -3080,10 +3117,13 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
 /// `-close`: the delegate hears `-windowWillClose:` while the window is still
 /// on screen, and the application then decides whether that was its last one.
 unsafe extern "C" fn close(receiver: Id, sel: Sel) {
+    objc::arc::retain(receiver);
+    window_of(receiver).closing = 1;
     crate::event::post_for(receiver, WILL_CLOSE);
     // SAFETY: `-orderOut:` is `void (id, SEL, id)`.
     unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
     crate::application::window_closed();
+    objc::arc::release(receiver);
 }
 
 /// Consult the delegate before closing, falling back to the window itself.
@@ -3315,6 +3355,10 @@ unsafe extern "C" fn is_main_window(receiver: Id, _sel: Sel) -> u8 {
 }
 
 unsafe extern "C" fn make_main_window(receiver: Id, _sel: Sel) {
+    let window = window_of(receiver);
+    if window.sdl.is_null() || window.shown == 0 || window.closing != 0 {
+        return;
+    }
     crate::event::announce_main(receiver);
 }
 

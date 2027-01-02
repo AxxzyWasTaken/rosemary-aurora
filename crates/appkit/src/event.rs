@@ -398,6 +398,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         key_withheld(&event);
         return;
     }
+    let popup_repaint = crate::decor::popup_repaint_window(&event);
     match event {
         // A quit is the whole application, and is the one event that is not
         // about a window: it is what a program's `-applicationShouldTerminate:`
@@ -460,7 +461,6 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // program that only listens for the moves it makes itself would keep
         // mapping the pointer against the origin it asked for.
         Event::WindowMoved { window } => {
-            crate::decor::present_popup_again(window);
             crate::screen::refresh_relative_pointer(window);
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
             let object = object_for(window);
@@ -531,7 +531,6 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         }
         // Contents that did not change are not presented again on their own.
         Event::WindowExposed { window } => {
-            crate::decor::present_popup_again(window);
             crate::backing::present_again(sdl3::video::window_from_id(window));
         }
         Event::WindowMouse { window, entered } => {
@@ -582,27 +581,67 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // A key popup over this window keeps key across the program
             // losing the host's focus and getting it back.
             let key = window::key_target(object);
-            if !object.is_null() && gained {
-                if key == object {
-                    window::set_key_window(object);
-                }
-                // SDL drops relative mouse mode when focus goes, and a window
-                // made while the guest was disassociated never entered it.
-                crate::screen::apply_mouse_association();
-                crate::screen::confine_pointer(object);
-            }
             match gained {
                 true => {
-                    let resigned = RESIGNED_MAIN.swap(0, std::sync::atomic::Ordering::AcqRel) as Id;
-                    announce_key(key);
-                    // A key window that cannot be main leaves main to the
-                    // window it was focused through, else to the one main
-                    // when the program last lost focus.
-                    if !key.is_null() && !answers(key, "canBecomeMainWindow") {
-                        announce_main(object);
-                        if main_window().is_null() {
-                            announce_main(resigned);
+                    // A closing or already ordered-out window can still receive
+                    // a late host focus event before dealloc; never dispatch
+                    // `-canBecomeKeyWindow` / `-canBecomeMainWindow` on it
+                    // (GDK tears down GdkQuartzNSWindow backing state on close).
+                    let object_active = !object.is_null()
+                        && window::is_shown(object)
+                        && !window::is_closing(object);
+                    let key_active = object_active
+                        && !key.is_null()
+                        && window::is_shown(key)
+                        && !window::is_closing(key);
+                    if object_active {
+                        if key_active && key == object {
+                            window::set_key_window(object);
                         }
+                        // SDL drops relative mouse mode when focus goes, and a window
+                        // made while the guest was disassociated never entered it.
+                        crate::screen::apply_mouse_association();
+                        crate::screen::confine_pointer(object);
+                    }
+                    if key_active {
+                        let resigned =
+                            RESIGNED_MAIN.swap(0, std::sync::atomic::Ordering::AcqRel) as Id;
+                        let resigned = match window::is_live(resigned)
+                            && window::is_shown(resigned)
+                            && !window::is_closing(resigned)
+                        {
+                            true => resigned,
+                            false => std::ptr::null_mut(),
+                        };
+                        objc::arc::retain(object);
+                        objc::arc::retain(key);
+                        if !resigned.is_null() {
+                            objc::arc::retain(resigned);
+                        }
+                        announce_key(key);
+                        // A key window that cannot be main leaves main to the
+                        // window it was focused through, else to the one main
+                        // when the program last lost focus.
+                        if window::is_shown(key)
+                            && !window::is_closing(key)
+                            && !answers(key, "canBecomeMainWindow")
+                        {
+                            if window::is_shown(object) && !window::is_closing(object) {
+                                announce_main(object);
+                            }
+                            if main_window().is_null()
+                                && !resigned.is_null()
+                                && window::is_shown(resigned)
+                                && !window::is_closing(resigned)
+                            {
+                                announce_main(resigned);
+                            }
+                        }
+                        if !resigned.is_null() {
+                            objc::arc::release(resigned);
+                        }
+                        objc::arc::release(key);
+                        objc::arc::release(object);
                     }
                 }
                 // A menu opened from this window's chrome took the keyboard,
@@ -615,7 +654,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                     if !window::has_host_focus() {
                         let main = main_window();
                         resign_main(main);
-                        RESIGNED_MAIN.store(main as usize, std::sync::atomic::Ordering::Release);
+                        if !main.is_null() && window::is_shown(main) && !window::is_closing(main) {
+                            RESIGNED_MAIN
+                                .store(main as usize, std::sync::atomic::Ordering::Release);
+                        }
                     }
                 }
             }
@@ -955,6 +997,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             });
         }
         Event::Other(_) => {}
+    }
+    if let Some(id) = popup_repaint {
+        crate::decor::present_popup_again(id);
     }
 }
 
@@ -2020,41 +2065,82 @@ pub(crate) fn answers(object: Id, selector: &str) -> bool {
 /// windows before it resign first, as AppKit orders them. Toolkits activate on
 /// these - Gecko only fires DOM focus events in a window it was told is key.
 pub(crate) fn announce_key(object: Id) {
-    if object.is_null() || !answers(object, "canBecomeKeyWindow") {
+    if object.is_null() || window::is_closing(object) || !answers(object, "canBecomeKeyWindow") {
+        return;
+    }
+    objc::arc::retain(object);
+    let can_be_main = !window::is_closing(object) && answers(object, "canBecomeMainWindow");
+    if window::is_closing(object) {
+        objc::arc::release(object);
         return;
     }
     let key = ANNOUNCED.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id;
-    let main = match answers(object, "canBecomeMainWindow") {
+    let main = match can_be_main {
         true => MAIN.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id,
         false => object,
     };
-    if key != object && !key.is_null() {
+    let resign_prev_key = key != object && !key.is_null();
+    let resign_prev_main = main != object && !main.is_null();
+    if resign_prev_key {
+        objc::arc::retain(key);
+    }
+    if resign_prev_main {
+        objc::arc::retain(main);
+    }
+    if resign_prev_key {
         post_for(key, window::DID_RESIGN_KEY);
     }
-    if main != object && !main.is_null() {
+    if resign_prev_main {
         post_for(main, window::DID_RESIGN_MAIN);
     }
-    if key != object {
-        post_for(object, window::DID_BECOME_KEY);
+    if window::is_closing(object) {
+        forget(&ANNOUNCED, object);
+        if can_be_main {
+            forget(&MAIN, object);
+        }
+    } else {
+        if key != object {
+            post_for(object, window::DID_BECOME_KEY);
+        }
+        if main != object && !window::is_closing(object) {
+            post_for(object, window::DID_BECOME_MAIN);
+        }
     }
-    if main != object {
-        post_for(object, window::DID_BECOME_MAIN);
+    if resign_prev_main {
+        objc::arc::release(main);
     }
+    if resign_prev_key {
+        objc::arc::release(key);
+    }
+    objc::arc::release(object);
 }
 
 /// `-makeMainWindow`: `object` becomes main without becoming key.
 pub(crate) fn announce_main(object: Id) {
-    if object.is_null() || !answers(object, "canBecomeMainWindow") {
+    if object.is_null() || window::is_closing(object) || !answers(object, "canBecomeMainWindow") {
+        return;
+    }
+    objc::arc::retain(object);
+    if window::is_closing(object) {
+        objc::arc::release(object);
         return;
     }
     let main = MAIN.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id;
     if main == object {
+        objc::arc::release(object);
         return;
     }
     if !main.is_null() {
+        objc::arc::retain(main);
         post_for(main, window::DID_RESIGN_MAIN);
+        objc::arc::release(main);
     }
-    post_for(object, window::DID_BECOME_MAIN);
+    if window::is_closing(object) {
+        forget(&MAIN, object);
+    } else {
+        post_for(object, window::DID_BECOME_MAIN);
+    }
+    objc::arc::release(object);
 }
 
 /// Clear `slot` if it holds `object`, answering whether it did.
@@ -2078,13 +2164,17 @@ pub(crate) fn announce_resign(object: Id) {
 
 fn resign_key(object: Id) {
     if !object.is_null() && forget(&ANNOUNCED, object) {
+        objc::arc::retain(object);
         post_for(object, window::DID_RESIGN_KEY);
+        objc::arc::release(object);
     }
 }
 
 fn resign_main(object: Id) {
     if !object.is_null() && forget(&MAIN, object) {
+        objc::arc::retain(object);
         post_for(object, window::DID_RESIGN_MAIN);
+        objc::arc::release(object);
     }
 }
 
@@ -2917,5 +3007,178 @@ mod held_key_tests {
         HELD_KEYS.lock().unwrap().clear();
         // A release in a later batch than its press goes straight through.
         assert!(hold_same_batch_release(key(4, false), &mut Vec::new()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod closing_dialog_focus_tests {
+    use super::*;
+    use foundation::geometry::{NSPoint, NSRect, NSSize};
+    use objc::sel::Sel;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static TORN_DOWN: AtomicBool = AtomicBool::new(false);
+    static CAN_BECOME_CALLS_AFTER_TEARDOWN: AtomicUsize = AtomicUsize::new(0);
+    static WILL_CLOSE_WINDOW_ID: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn guard_can_become_key(_receiver: Id, _sel: Sel) -> u8 {
+        if TORN_DOWN.load(Ordering::SeqCst) {
+            CAN_BECOME_CALLS_AFTER_TEARDOWN.fetch_add(1, Ordering::SeqCst);
+        }
+        1
+    }
+
+    unsafe extern "C" fn guard_can_become_main(_receiver: Id, _sel: Sel) -> u8 {
+        if TORN_DOWN.load(Ordering::SeqCst) {
+            CAN_BECOME_CALLS_AFTER_TEARDOWN.fetch_add(1, Ordering::SeqCst);
+        }
+        1
+    }
+
+    unsafe extern "C" fn delegate_window_will_close(_receiver: Id, _sel: Sel, _note: Id) {
+        // Mirror GDK tearing down GdkQuartzNSWindow state inside -windowWillClose:
+        // before pumping a stale focus gain event for the closing dialog.
+        TORN_DOWN.store(true, Ordering::SeqCst);
+        let id = WILL_CLOSE_WINDOW_ID.load(Ordering::SeqCst) as u32;
+        if id != 0 {
+            deliver_past_modal(sdl3::video::Event::WindowFocus {
+                window: id,
+                gained: true,
+            });
+        }
+    }
+
+    fn make_guarded_dialog(name: &std::ffi::CStr) -> Id {
+        crate::bootstrap();
+        let superclass = objc::class::lookup(c"NSWindow");
+        let class = objc::class::lookup(name).unwrap_or_else(|| {
+            let class = objc::class::allocate_pair(superclass, name, 0).expect("allocate subclass");
+            class.add_method(
+                objc::sel::get("canBecomeKeyWindow"),
+                guard_can_become_key as objc::class::Imp,
+                c"c16@0:8",
+            );
+            class.add_method(
+                objc::sel::get("canBecomeMainWindow"),
+                guard_can_become_main as objc::class::Imp,
+                c"c16@0:8",
+            );
+            objc::class::register_pair(class);
+            class
+        });
+        let raw = objc::object::create_instance(class, 0);
+        let rect = NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize {
+                width: 240.0,
+                height: 160.0,
+            },
+        };
+        // SAFETY: `-initWithContentRect:styleMask:backing:defer:` on our NSWindow subclass.
+        unsafe {
+            let init: unsafe extern "C" fn(Id, Sel, NSRect, usize, usize, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            init(
+                raw,
+                objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+                rect,
+                1 | 2, // titled | closable
+                2,     // NSBackingStoreBuffered
+                0,
+            )
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn focus_gain_after_order_out_or_close_skips_can_become_key_window() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        TORN_DOWN.store(false, Ordering::SeqCst);
+        CAN_BECOME_CALLS_AFTER_TEARDOWN.store(0, Ordering::SeqCst);
+        WILL_CLOSE_WINDOW_ID.store(0, Ordering::SeqCst);
+
+        let dialog = make_guarded_dialog(c"GuardedClosingDialog");
+        let delegate_class = objc::class::allocate_pair(
+            objc::class::lookup(c"NSObject"),
+            c"GuardedClosingDelegate",
+            0,
+        )
+        .expect("allocate delegate");
+        delegate_class.add_method(
+            objc::sel::get("windowWillClose:"),
+            delegate_window_will_close as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        objc::class::register_pair(delegate_class);
+        let delegate = objc::object::create_instance(delegate_class, 0);
+
+        // SAFETY: SDL window belongs to the dialog initialized above.
+        let id = sdl3::video::window_id(unsafe { window::sdl_window(dialog) });
+        WILL_CLOSE_WINDOW_ID.store(id as usize, Ordering::SeqCst);
+
+        // Show, then orderOut: and tear down backing state before delivering a
+        // queued host focus gain.
+        unsafe {
+            objc::msg_send!(dialog, objc::sel::get("setDelegate:"), delegate => Id; ());
+            objc::msg_send!(
+                dialog,
+                objc::sel::get("makeKeyAndOrderFront:"),
+                std::ptr::null_mut() => Id; ()
+            );
+            objc::msg_send!(
+                dialog,
+                objc::sel::get("orderOut:"),
+                std::ptr::null_mut() => Id; ()
+            );
+        }
+        TORN_DOWN.store(true, Ordering::SeqCst);
+        deliver_past_modal(sdl3::video::Event::WindowFocus {
+            window: id,
+            gained: true,
+        });
+        assert_eq!(
+            CAN_BECOME_CALLS_AFTER_TEARDOWN.load(Ordering::SeqCst),
+            0,
+            "late focus gain after orderOut: must not invoke canBecomeKeyWindow"
+        );
+
+        // Re-show, then close: delegate tears down inside -windowWillClose: and
+        // delivers a focus gain mid-close; afterwards, late focus and direct
+        // announce_key / announce_main must also skip the closing dialog.
+        TORN_DOWN.store(false, Ordering::SeqCst);
+        unsafe {
+            objc::msg_send!(
+                dialog,
+                objc::sel::get("makeKeyAndOrderFront:"),
+                std::ptr::null_mut() => Id; ()
+            );
+            objc::msg_send!(dialog, objc::sel::get("close"); ());
+        }
+        deliver_past_modal(sdl3::video::Event::WindowFocus {
+            window: id,
+            gained: true,
+        });
+        announce_key(dialog);
+        announce_main(dialog);
+        assert_eq!(
+            CAN_BECOME_CALLS_AFTER_TEARDOWN.load(Ordering::SeqCst),
+            0,
+            "closing dialog must never receive canBecomeKeyWindow/canBecomeMainWindow"
+        );
+
+        unsafe {
+            objc::msg_send!(
+                dialog,
+                objc::sel::get("setDelegate:"),
+                std::ptr::null_mut() => Id; ()
+            );
+        }
+        objc::arc::release(delegate);
+        objc::arc::release(dialog);
     }
 }
