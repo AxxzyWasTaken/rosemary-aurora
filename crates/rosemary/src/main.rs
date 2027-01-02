@@ -17,6 +17,7 @@ use mimalloc::MiMalloc;
 #[macro_use]
 mod output;
 mod desktop_cli;
+mod install_cli;
 mod prefix_cli;
 mod server_cli;
 
@@ -385,6 +386,12 @@ enum Command {
     },
     /// Compile a program's x86-64 code into the on-disk code cache without running it
     Aot(AotOptions),
+    /// Install a macOS .app bundle, archive, or .dmg into a prefix
+    Install(install_cli::InstallOptions),
+    /// Uninstall an application from a prefix
+    Uninstall(install_cli::UninstallOptions),
+    /// List applications installed in a prefix
+    ListApps(install_cli::ListAppsOptions),
 }
 
 #[derive(Args, Debug)]
@@ -427,6 +434,9 @@ fn main() -> ExitCode {
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
         Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
         Some(Command::Aot(options)) => aot(options),
+        Some(Command::Install(options)) => install_cli::install(options),
+        Some(Command::Uninstall(options)) => install_cli::uninstall(options),
+        Some(Command::ListApps(options)) => install_cli::list_apps(options),
         Some(Command::Run {
             options,
             mut program,

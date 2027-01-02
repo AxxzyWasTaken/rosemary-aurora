@@ -45,6 +45,8 @@ sha2.workspace = true
 libc.workspace = true
 static_init.workspace = true
 clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 iced-x86 = "1"
 microlift = { git = "https://github.com/microlift/microlift", features = ["disasm", "runtime"], rev = "3ae943b61084b51adfe29f55f5c0c75fc823a84d" }
 # `override` feature disabled on macOS for now because it has a bug where it improperly sets `_malloc_fork` info,
