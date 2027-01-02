@@ -1050,8 +1050,13 @@ fn a_copy_out_of_host_pages_reads_them_as_committed() {
             std::slice::from_raw_parts(small_contents as *const u32, 4),
             [1, 2, 3, 4]
         );
+        let gpu = gpu_of(device).expect("a Vulkan device");
         let pages = object::body::<resource::Buffer>(large).host_pages();
-        assert!(pages.is_some_and(|pages| !pages.imported()));
+        if gpu.supports_host_import() {
+            assert!(pages.is_some_and(|pages| !pages.imported()));
+        } else {
+            assert!(pages.is_none());
+        }
         for buffer in [large, small] {
             objc::arc::release(buffer);
         }

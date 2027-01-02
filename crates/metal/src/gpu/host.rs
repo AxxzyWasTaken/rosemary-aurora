@@ -110,6 +110,11 @@ impl HostPages {
 }
 
 impl Gpu {
+    #[cfg(test)]
+    pub(crate) fn supports_host_import(&self) -> bool {
+        self.host_import.is_some()
+    }
+
     /// Host pages for a shared buffer of `length` bytes, or `None` where the
     /// buffer is better cut from a heap block: small, or on a device which
     /// cannot import host memory.
