@@ -1267,9 +1267,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGImageGetWidth`/`Height`/`BitsPerComponent` are `size_t`; a
     // `CGImageAlphaInfo` is a `uint32_t` enum; the index into a source is a
     // `size_t`.
+    sig!("CGDataProviderGetTypeID", U64),
     sig!("CGDataProviderCreateWithCFData", P, P),
     sig!("CGDataProviderCreateWithData", P, P, P, U64, P),
+    sig!("CGDataProviderCreateWithURL", P, P),
+    sig!("CGDataProviderCopyData", P, P),
+    sig!("CGDataProviderRetain", P, P),
     sig!("CGDataProviderRelease", V, P),
+    sig!("CGDataConsumerGetTypeID", U64),
+    sig!("CGDataConsumerCreate", P, P, P),
+    sig!("CGDataConsumerCreateWithCFData", P, P),
+    sig!("CGDataConsumerCreateWithURL", P, P),
+    sig!("CGDataConsumerRetain", P, P),
+    rsig!("CGDataConsumerRelease", V, P),
     // `CGImageCreate(size_t width, size_t height, size_t bitsPerComponent,
     // size_t bitsPerPixel, size_t bytesPerRow, CGColorSpaceRef,
     // CGBitmapInfo, CGDataProviderRef, const CGFloat *decode,
@@ -1297,12 +1307,28 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGImageGetColorSpace", P, P),
     sig!("CGImageGetHeight", U64, P),
     sig!("CGImageGetWidth", U64, P),
+    sig!("CGImageSourceGetTypeID", U64),
     sig!("CGImageSourceCreateImageAtIndex", P, P, U64, P),
+    sig!("CGImageSourceCreateThumbnailAtIndex", P, P, U64, P),
     sig!("CGImageSourceCreateWithData", P, P, P),
+    sig!("CGImageSourceCreateWithURL", P, P, P),
+    sig!("CGImageSourceCreateWithDataProvider", P, P, P),
     sig!("CGImageSourceCopyTypeIdentifiers", P),
+    sig!("CGImageSourceGetCount", U64, P),
+    sig!("CGImageSourceGetType", P, P),
+    sig!("CGImageSourceGetStatus", I32, P),
+    sig!("CGImageSourceGetStatusAtIndex", I32, P, U64),
+    sig!("CGImageSourceCopyProperties", P, P, P),
+    sig!("CGImageSourceCopyPropertiesAtIndex", P, P, U64, P),
+    sig!("CGImageDestinationGetTypeID", U64),
     sig!("CGImageDestinationCopyTypeIdentifiers", P),
     sig!("CGImageDestinationCreateWithData", P, P, P, U64, P),
+    sig!("CGImageDestinationCreateWithURL", P, P, P, U64, P),
     sig!("CGImageDestinationCreateWithDataConsumer", P, P, P, U64, P),
+    sig!("CGImageDestinationSetProperties", V, P, P),
+    sig!("CGImageDestinationAddImage", V, P, P, P),
+    sig!("CGImageDestinationAddImageFromSource", V, P, P, U64, P),
+    rsig!("CGImageDestinationFinalize", BOOL, P),
     sig!("CGMainDisplayID", U32),
     sig!("CGDisplayRestoreColorSyncSettings", V),
     sig!("NXGetLocalArchInfo", P),
@@ -5459,6 +5485,7 @@ mod tests {
 #include <OpenAL/al.h>
 #include <OpenAL/alc.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreServices/CoreServices.h>
 #include <CoreText/CoreText.h>

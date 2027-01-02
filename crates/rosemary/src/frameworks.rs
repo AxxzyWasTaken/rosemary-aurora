@@ -191,6 +191,7 @@ static FRAMEWORKS: &[Framework] = &[
         umbrellas: &[
             "Cocoa",
             "CoreGraphics",
+            "ImageIO",
             "Carbon.framework/Versions/A/Frameworks/HIToolbox",
         ],
         provide: Some(appkit::provide),
@@ -240,7 +241,11 @@ static FRAMEWORKS: &[Framework] = &[
         data: None,
         symbol: Some(applicationservices::symbol),
         links: Links {
-            reexports: &[framework!("CoreGraphics"), framework!("CoreText")],
+            reexports: &[
+                framework!("CoreGraphics"),
+                framework!("CoreText"),
+                framework!("ImageIO"),
+            ],
             dependencies: &[
                 framework!("CoreFoundation"),
                 framework!("CoreServices"),
@@ -1416,6 +1421,40 @@ mod tests {
                 ))
                 .is_null()
             );
+        }
+    }
+
+    #[test]
+    fn imageio_framework_resolves_functions_and_constants() {
+        if !using_builtin() {
+            return;
+        }
+        install();
+        foundation::bootstrap();
+        let handle = darwin::images::open(Some("ImageIO")).expect("ImageIO framework");
+        for name in [
+            "CGImageSourceCreateWithData",
+            "CGImageSourceCreateWithURL",
+            "CGImageSourceCopyPropertiesAtIndex",
+            "CGImageDestinationCreateWithData",
+            "CGImageDestinationCreateWithURL",
+            "CGImageDestinationFinalize",
+            "kCGImagePropertyPixelWidth",
+            "kCGImageDestinationLossyCompressionQuality",
+        ] {
+            assert!(
+                darwin::images::symbol(handle, name).is_some(),
+                "missing ImageIO symbol {name}"
+            );
+        }
+        let identifier = foundation::string::from_str("com.apple.ImageIO");
+        // SAFETY: CoreFoundation's registered signature and live CFString argument.
+        unsafe {
+            let lookup: unsafe extern "C" fn(objc::object::Id) -> objc::object::Id =
+                std::mem::transmute(
+                    foundation::symbol("CFBundleGetBundleWithIdentifier").unwrap() as usize,
+                );
+            assert!(!lookup(identifier).is_null());
         }
     }
 
