@@ -79,7 +79,7 @@ use crate::process::{
     Audit, Descriptor, FileId, Footprint, Identity, InUse, Process, Region, State, Thread, Usage,
 };
 use crate::socket::Peer;
-use crate::system::{CpuTicks, Memory, Swap, page_size};
+use crate::system::{CpuTicks, Memory, PerfLevel, Swap, page_size};
 
 /// `NODEV`: no controlling terminal.
 const NODEV: u64 = u64::MAX;
@@ -424,6 +424,10 @@ pub fn physical_cores() -> Option<u32> {
         .map(|cores| cores as u32)
 }
 
+pub fn perf_levels() -> Option<Vec<PerfLevel>> {
+    None
+}
+
 pub fn cpu_brand() -> Option<String> {
     sysctl::string_by_name(c"hw.model")
 }
@@ -457,6 +461,10 @@ pub fn max_processes() -> Option<u32> {
 
 pub fn host_uuid() -> Option<[u8; 16]> {
     crate::system::parse_uuid(&sysctl::string_by_name(c"kern.hostuuid")?)
+}
+
+pub fn boot_uuid() -> Option<[u8; 16]> {
+    None
 }
 
 pub fn peer(fd: RawFd) -> Option<Peer> {

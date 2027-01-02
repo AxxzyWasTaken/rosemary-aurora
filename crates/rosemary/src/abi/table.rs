@@ -1699,6 +1699,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     ),
     sig!("IOPMAssertionCreateWithName", I32, P, U32, P, P),
     sig!("IOPMAssertionRelease", I32, U32),
+    sig!("IOPMCopyCPUPowerStatus", I32, P),
     // The sleep/wake notification family is the *other* power API, and it is
     // the one an application registers with in order to be told before the
     // machine sleeps.
@@ -1709,6 +1710,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `IONotificationPortRef` is opaque, and the run-loop source it vends is
     // what puts the notification on the application's own run loop.
     sig!("IONotificationPortGetRunLoopSource", P, P),
+    sig!("IONotificationPortSetDispatchQueue", V, P, P),
     sig!("IONotificationPortDestroy", V, P),
     // The power-source family is pure CoreFoundation: an opaque blob, a list
     // over it, and a dictionary per source. Every one is a `CFTypeRef`.
@@ -1725,7 +1727,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IORegistryEntryCreateCFProperty", P, U32, P, P, U32),
     // An iterator over the registry, and the two ways of naming a starting
     // point.
+    sig!("IORegistryCreateIterator", I32, U32, P, U32, P),
     sig!("IORegistryEntryCreateIterator", I32, U32, P, U32, P),
+    sig!("IORegistryIteratorEnterEntry", I32, U32),
+    sig!("IORegistryIteratorExitEntry", I32, U32),
     sig!("IORegistryEntryFromPath", U32, U32, P),
     sig!("IORegistryEntrySearchCFProperty", P, U32, P, P, P, U32),
     sig!("IORegistryEntryGetParentEntry", I32, U32, P, P),
@@ -1744,6 +1749,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P
     ),
     sig!("IOServiceGetMatchingServices", I32, U32, P, P),
+    cbsig!(
+        [3],
+        "IOServiceAddInterestNotification",
+        I32,
+        P,
+        U32,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("IOServiceOpen", I32, U32, U32, U32, P),
+    sig!("IOServiceClose", I32, U32),
     sig!("IOServiceMatching", P, P),
     sig!("KextManagerCopyLoadedKextInfo", P, P, P),
     sig!("clGetPlatformIDs", I32, U32, P, P),
@@ -4479,6 +4497,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // an `io_service_t` a match produced. All handles.
     sig!("IOHIDDeviceCreate", P, P, U32),
     sig!("IOHIDDeviceGetReport", I32, P, U32, I64, P, P),
+    sig!("IORegistryEntryGetName", I32, U32, P),
     sig!("IORegistryEntryGetRegistryEntryID", I32, U32, P),
     sig!("IORegistryEntryIDMatching", P, U64),
     sig!("IOServiceGetMatchingService", U32, U32, P),
@@ -4985,6 +5004,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("HIThemeGetGrowBoxBounds", I32, P, P, P),
     sig!("SessionGetInfo", I32, U32, P, P),
     sig!("IOObjectCopyClass", P, U32),
+    sig!("IOObjectGetClass", I32, U32, P),
     sig!("IOPMAssertionDeclareUserActivity", I32, P, U32, P),
     sig!("IOPMCopyAssertionsStatus", I32, P),
     sig!("NSBeep", V),

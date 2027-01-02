@@ -4,6 +4,9 @@ use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
 use corefoundation::collections;
 
+const K_IO_RETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+const K_IO_RETURN_NOT_FOUND: i32 = 0xe000_02f0u32 as i32;
+
 /// `CFTypeRef IOPSCopyPowerSourcesInfo(void)` - a `Copy`, so the caller
 /// releases it.
 pub unsafe extern "C" fn IOPSCopyPowerSourcesInfo() -> CFTypeRef {
@@ -110,11 +113,25 @@ pub unsafe extern "C" fn IOPMAssertionRelease(_assertion: u32) -> i32 {
     0
 }
 
+/// `IOReturn IOPMCopyCPUPowerStatus(CFDictionaryRef *cpuPowerStatus)`.
+///
+/// No SMC thermal speed-limit status exists on non-macOS hosts, so report
+/// `kIOReturnNotFound` rather than fabricating metrics.
+pub unsafe extern "C" fn IOPMCopyCPUPowerStatus(cpu_power_status: *mut CFTypeRef) -> i32 {
+    if cpu_power_status.is_null() {
+        return K_IO_RETURN_BAD_ARGUMENT;
+    }
+    // SAFETY: writable out-parameter provided by the caller.
+    unsafe { cpu_power_status.write(std::ptr::null_mut()) };
+    K_IO_RETURN_NOT_FOUND
+}
+
 exports::exports! {
     functions {
         "IOPMAssertionCreateWithDescription" => IOPMAssertionCreateWithDescription,
         "IOPMAssertionCreateWithName" => IOPMAssertionCreateWithName,
         "IOPMAssertionRelease" => IOPMAssertionRelease,
+        "IOPMCopyCPUPowerStatus" => IOPMCopyCPUPowerStatus,
         "IOPSCopyPowerSourcesInfo" => IOPSCopyPowerSourcesInfo,
         "IOPSCopyPowerSourcesList" => IOPSCopyPowerSourcesList,
         "IOPSGetPowerSourceDescription" => IOPSGetPowerSourceDescription,
@@ -146,5 +163,19 @@ mod tests {
             unsafe { [IOPMAssertionRelease(first), IOPMAssertionRelease(second)] },
             [0, 0]
         );
+    }
+
+    #[test]
+    fn cpu_power_status_reports_unavailable_and_clears_out_pointer() {
+        let mut status: CFTypeRef = 1usize as CFTypeRef;
+        // SAFETY: null and valid out-parameters.
+        unsafe {
+            assert_eq!(
+                IOPMCopyCPUPowerStatus(std::ptr::null_mut()),
+                K_IO_RETURN_BAD_ARGUMENT
+            );
+            assert_eq!(IOPMCopyCPUPowerStatus(&mut status), K_IO_RETURN_NOT_FOUND);
+        }
+        assert!(status.is_null());
     }
 }
