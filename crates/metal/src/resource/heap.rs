@@ -537,6 +537,7 @@ pub(super) fn install() {
     let descriptor = object::register::<HeapDescriptor>(c"MTLHeapDescriptor");
     methods!(descriptor, {
         "init" => heap_descriptor_init, c"@16@0:8";
+        "copyWithZone:" => object::copy_pod::<HeapDescriptor>, c"@24@0:8^{_NSZone=}16";
     });
     for selector in GETTERS {
         descriptor.replace_method(

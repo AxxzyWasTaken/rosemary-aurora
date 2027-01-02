@@ -285,16 +285,76 @@ pub(crate) fn new_empty_vertex_descriptor() -> Id {
     )
 }
 
-/// A new `MTLVertexDescriptor` with the values of `source`, owned by the
-/// caller: what a `copy` property stores.
+/// A new vertex or stage-input descriptor with the values of `source`, owned
+/// by the caller: what a `copy` property stores.
 ///
 /// # Safety
 ///
-/// `source` must be a vertex descriptor of this crate's.
+/// `source` must be a vertex or stage-input descriptor of this crate's.
 pub(crate) unsafe fn copy_vertex_descriptor(source: Id) -> Id {
+    let class = if object::is_kind(source, c"MTLStageInputOutputDescriptor") {
+        c"MTLStageInputOutputDescriptor"
+    } else {
+        c"MTLVertexDescriptor"
+    };
     // SAFETY: the caller's contract.
-    let source = unsafe { object::body::<VertexDescriptor>(source) };
-    vertex_descriptor_with(c"MTLVertexDescriptor", source.layouts, source.attributes)
+    let source = unsafe { object::body_ref::<VertexDescriptor>(source) };
+    object::make(
+        class,
+        VertexDescriptor {
+            layouts: source.layouts,
+            attributes: source.attributes,
+            layout_objects: std::ptr::null_mut(),
+            attribute_objects: std::ptr::null_mut(),
+        },
+    )
+}
+
+pub(super) unsafe extern "C" fn vertex_descriptor_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: a vertex or stage-input descriptor of this crate's.
+    unsafe { copy_vertex_descriptor(receiver) }
+}
+
+pub(super) unsafe extern "C" fn vertex_element_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: a vertex element of this crate's.
+    let layout = unsafe { object::body_ref::<VertexElement>(receiver) }.layout;
+    let local_layout = if layout {
+        *layout_of(receiver)
+    } else {
+        VertexLayout::default()
+    };
+    let local_attribute = if layout {
+        VertexAttribute::default()
+    } else {
+        *attribute_of(receiver)
+    };
+    let class = if object::is_kind(receiver, c"MTLBufferLayoutDescriptor") {
+        c"MTLBufferLayoutDescriptor"
+    } else if object::is_kind(receiver, c"MTLAttributeDescriptor") {
+        c"MTLAttributeDescriptor"
+    } else if layout {
+        c"MTLVertexBufferLayoutDescriptor"
+    } else {
+        c"MTLVertexAttributeDescriptor"
+    };
+    object::make(
+        class,
+        VertexElement {
+            owner: std::ptr::null_mut(),
+            index: 0,
+            layout,
+            local_layout,
+            local_attribute,
+        },
+    )
 }
 
 pub(super) unsafe extern "C" fn vertex_descriptor_init(receiver: Id, _sel: Sel) -> Id {

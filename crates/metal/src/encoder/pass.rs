@@ -1738,6 +1738,28 @@ pub(super) unsafe extern "C" fn new_render_pass_descriptor(_class: Id, _sel: Sel
     unsafe { corefoundation::api::CFAutorelease(object as corefoundation::base::CFTypeRef) as Id }
 }
 
+pub(super) unsafe extern "C" fn render_pass_descriptor_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: a render pass descriptor of this crate's.
+    let mut copied = *unsafe { object::body_ref::<RenderPassDescriptor>(receiver) };
+    copied.color_objects = std::ptr::null_mut();
+    copied.depth_object = std::ptr::null_mut();
+    copied.stencil_object = std::ptr::null_mut();
+    for attachment in copied
+        .colors
+        .iter_mut()
+        .chain([&mut copied.depth, &mut copied.stencil])
+    {
+        attachment.texture = objc::arc::retain(attachment.texture);
+        attachment.resolve_texture = objc::arc::retain(attachment.resolve_texture);
+    }
+    copied.visibility_result_buffer = objc::arc::retain(copied.visibility_result_buffer);
+    object::make(c"MTLRenderPassDescriptor", copied)
+}
+
 /// Which attachment of a render pass descriptor one element names.
 #[derive(Clone, Copy)]
 pub(crate) struct AttachmentElement {
@@ -2025,6 +2047,31 @@ pub(super) unsafe extern "C" fn attachment_dealloc(receiver: Id, _sel: Sel) {
     objc::arc::finalize(receiver);
 }
 
+pub(super) unsafe extern "C" fn attachment_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: an attachment element of this crate's.
+    let slot = unsafe { object::body_ref::<AttachmentElement>(receiver) }.slot;
+    let mut local = attachment_of(receiver).map_or_else(|| slot.defaults(), |a| *a);
+    local.texture = objc::arc::retain(local.texture);
+    local.resolve_texture = objc::arc::retain(local.resolve_texture);
+    let class = match slot {
+        AttachmentSlot::Color(_) => c"MTLRenderPassColorAttachmentDescriptor",
+        AttachmentSlot::Depth => c"MTLRenderPassDepthAttachmentDescriptor",
+        AttachmentSlot::Stencil => c"MTLRenderPassStencilAttachmentDescriptor",
+    };
+    object::make(
+        class,
+        AttachmentElement {
+            owner: std::ptr::null_mut(),
+            slot,
+            local,
+        },
+    )
+}
+
 pub(super) unsafe extern "C" fn attachment_object(receiver: Id, sel: Sel) -> Id {
     let Some(attachment) = attachment_of(receiver) else {
         return std::ptr::null_mut();
@@ -2083,6 +2130,7 @@ pub(super) unsafe extern "C" fn new_compute_encoder(receiver: Id, _sel: Sel) -> 
 const DISPATCH_CONCURRENT: u64 = 1;
 
 /// `MTLComputePassDescriptor`.
+#[derive(Clone, Copy)]
 pub(super) struct ComputePassDescriptor {
     pub dispatch_type: u64,
 }
