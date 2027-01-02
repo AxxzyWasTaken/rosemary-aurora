@@ -3477,6 +3477,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // CPU would be asked to execute.
     sig!("mach_make_memory_entry", I32, U32, P, U64, I32, P, U32),
     sig!("mach_make_memory_entry_64", I32, U32, P, U64, I32, P, U32),
+    sig!("fileport_makeport", I32, I32, P),
+    sig!("fileport_makefd", I32, U32),
     sig!("mach_vm_allocate", I32, U32, P, U64, I32),
     sig!("mach_vm_deallocate", I32, U32, U64, U64),
     sig!("mach_vm_copy", I32, U32, U64, U64, U64),
