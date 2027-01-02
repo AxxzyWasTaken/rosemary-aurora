@@ -19,6 +19,7 @@ mod output;
 mod desktop_cli;
 mod prefix_cli;
 mod server_cli;
+mod sync_apps;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -365,7 +366,7 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         program: Vec<OsString>,
     },
-    /// Manage prefixes: create, info, verify, repair, reset-system, update, cache
+    /// Manage prefixes: create, info, verify, repair, reset-system, update, sync-apps, cache
     #[command(disable_help_flag = true)]
     Prefix {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
