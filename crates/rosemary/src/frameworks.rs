@@ -89,7 +89,7 @@ static FRAMEWORKS: &[Framework] = &[
         version: 'C',
         umbrellas: &[],
         provide: Some(foundation::provide),
-        data: Some(foundation::data_symbols),
+        data: Some(foundation_data),
         symbol: Some(foundation::symbol),
         links: Links {
             reexports: &[SWIFT_FOUNDATION],
@@ -398,6 +398,23 @@ static FRAMEWORKS: &[Framework] = &[
         umbrellas: &[],
         provide: None,
         data: Some(contacts::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "UserNotifications",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(appkit::user_notifications::un_data_symbols),
         symbol: None,
         links: Links {
             reexports: &[],
@@ -990,6 +1007,12 @@ fn corefoundation_data() -> Vec<(String, u64)> {
     out
 }
 
+fn foundation_data() -> Vec<(String, u64)> {
+    let mut out = foundation::data_symbols();
+    out.extend(appkit::user_notifications::ns_data_symbols());
+    out
+}
+
 fn coremedia_data() -> Vec<(String, u64)> {
     let mut out = coremedia::data_symbols();
     out.extend(cm_time_constants());
@@ -1150,7 +1173,7 @@ pub fn deny_host_frameworks(provider: &mut NativeDylibProvider) {
         return;
     }
     for prefix in [
-        "_CF", "_NS", "_kCF", "_kNS", "_SC", "_kSC", "_CN", "_kCN", "_GC", "_kGC", "_Web",
+        "_CF", "_NS", "_kCF", "_kNS", "_SC", "_kSC", "_CN", "_kCN", "_GC", "_kGC", "_Web", "_UN",
     ] {
         provider.deny_prefix(prefix);
     }
@@ -1435,5 +1458,85 @@ mod tests {
                 assert_eq!(answer(bare), Some(*address), "{}: {mach_o}", framework.leaf);
             }
         }
+    }
+
+    #[test]
+    fn user_notifications_framework_resolves_classes_constants_and_method_encodings() {
+        if !using_builtin() {
+            return;
+        }
+        install();
+        appkit::bootstrap();
+
+        let foundation_handle = darwin::images::open(Some(
+            "/System/Library/Frameworks/Foundation.framework/Foundation",
+        ))
+        .expect("Foundation framework handle");
+        for sym in [
+            "OBJC_CLASS_$_NSUserNotification",
+            "OBJC_CLASS_$_NSUserNotificationCenter",
+            "NSUserNotificationDefaultSoundName",
+        ] {
+            let addr = darwin::images::symbol(foundation_handle, sym)
+                .unwrap_or_else(|| panic!("missing Foundation notification symbol {sym}"));
+            assert_ne!(addr, 0, "{sym}");
+        }
+
+        let handle = darwin::images::open(Some(
+            "/System/Library/Frameworks/UserNotifications.framework/UserNotifications",
+        ))
+        .expect("UserNotifications framework handle");
+        for sym in [
+            "OBJC_CLASS_$_UNUserNotificationCenter",
+            "OBJC_CLASS_$_UNMutableNotificationContent",
+            "OBJC_CLASS_$_UNNotificationRequest",
+            "OBJC_CLASS_$_UNNotificationSettings",
+            "OBJC_CLASS_$_UNNotificationSound",
+            "UNErrorDomain",
+        ] {
+            let addr = darwin::images::symbol(handle, sym)
+                .unwrap_or_else(|| panic!("missing UserNotifications symbol {sym}"));
+            assert_ne!(addr, 0, "{sym}");
+        }
+
+        let class_names: Vec<String> = appkit::user_notifications::ns_data_symbols()
+            .into_iter()
+            .chain(appkit::user_notifications::un_data_symbols())
+            .filter_map(|(sym, _)| sym.strip_prefix("_OBJC_CLASS_$_").map(str::to_string))
+            .collect();
+        assert!(!class_names.is_empty());
+
+        let mut checked = 0;
+        for name in class_names {
+            let c_name = std::ffi::CString::new(name.as_str()).expect("valid class name");
+            let class =
+                objc::class::lookup(&c_name).unwrap_or_else(|| panic!("class {name} missing"));
+            for cls in [class, class.metaclass()] {
+                for method in cls.own_methods() {
+                    // SAFETY: type encoding and selector name are static NUL-terminated strings.
+                    let types = unsafe { std::ffi::CStr::from_ptr(method.types()) }
+                        .to_str()
+                        .unwrap_or_else(|_| panic!("{name}: non-UTF-8 type encoding"));
+                    let selector = unsafe { std::ffi::CStr::from_ptr(objc::sel::name(method.sel)) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let sig = crate::objc::encoding::signature(types).unwrap_or_else(|err| {
+                        panic!("{name} {selector}: {types:?} failed to decode: {err}")
+                    });
+                    let expected = 3 + selector.matches(':').count();
+                    assert_eq!(
+                        sig.shapes.len(),
+                        expected,
+                        "{name} {selector}: {types:?} has {} types, expected {expected}",
+                        sig.shapes.len()
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked > 50,
+            "expected to verify >50 methods, got {checked}"
+        );
     }
 }

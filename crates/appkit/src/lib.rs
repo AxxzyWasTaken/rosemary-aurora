@@ -106,6 +106,7 @@ mod transform;
 pub mod transform3d;
 mod tree_controller;
 pub mod uchr;
+pub mod user_notifications;
 pub mod view;
 mod view_animation;
 pub mod window;
@@ -186,6 +187,7 @@ pub fn bootstrap() {
         nsevent::install();
         monitor::install();
         status::install();
+        user_notifications::install();
     });
 }
 
