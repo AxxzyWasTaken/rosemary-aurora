@@ -21,6 +21,9 @@ usage: rosemary prefix create [PREFIX] [--arch ARCH] [--spec FILE] [--bundle FIL
        rosemary prefix repair [PREFIX] [--dry-run]
        rosemary prefix reset-system [PREFIX] [--dry-run]
        rosemary prefix update [PREFIX] [--allow-downgrade]
+       rosemary prefix sync-apps [--prefix DIR] [--app PATH ...] [--applications-dir DIR]
+                                 [--icons-dir DIR] [--rosemary-bin PATH]
+                                 [--allow-system-schemes] [--dry-run] [--no-prune] [--remove]
        rosemary prefix cache list|gc";
 
 /// The prefix directory this command uses when nobody named one.
@@ -541,7 +544,18 @@ fn methods(outcome: &prefix::repair::Outcome) -> String {
 
 /// `rosemary prefix ...`.
 pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let args: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    let raw_args: Vec<OsString> = args.collect();
+    let Some((first, rest_os)) = raw_args.split_first() else {
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    if first == "sync-apps" {
+        return crate::sync_apps::command(rest_os);
+    }
+    let args: Vec<String> = raw_args
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let Some((action, rest)) = args.split_first() else {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;

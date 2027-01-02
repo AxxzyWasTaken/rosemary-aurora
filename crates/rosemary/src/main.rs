@@ -17,8 +17,10 @@ use mimalloc::MiMalloc;
 #[macro_use]
 mod output;
 mod desktop_cli;
+mod open_cli;
 mod prefix_cli;
 mod server_cli;
+mod sync_apps;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -365,7 +367,13 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         program: Vec<OsString>,
     },
-    /// Manage prefixes: create, info, verify, repair, reset-system, update, cache
+    /// Open URLs or files with a macOS application in a prefix
+    #[command(disable_help_flag = true)]
+    Open {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Manage prefixes: create, info, verify, repair, reset-system, update, sync-apps, cache
     #[command(disable_help_flag = true)]
     Prefix {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -423,6 +431,7 @@ fn main() -> ExitCode {
     // own and perfectly legal.
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Open { args }) => open_cli::command(&args),
         Some(Command::Prefix { args }) => prefix_cli::command(args.into_iter()),
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
         Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
@@ -448,6 +457,11 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// Launch a resolved `.app` bundle with default run options, for `rosemary open`.
+pub(crate) fn launch_bundle(path: OsString, args: Vec<OsString>) -> ExitCode {
+    launch(path, &RunOptions::default(), args)
 }
 
 /// Load `path` as a program and execute it.

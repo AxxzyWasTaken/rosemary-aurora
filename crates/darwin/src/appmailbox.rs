@@ -153,14 +153,24 @@ pub fn consume(deliver: fn(Vec<u8>)) {
     }
 }
 
-/// Send `message` to the application running as `pid`.
-pub fn send(pid: i32, message: &[u8]) -> std::io::Result<()> {
+/// Send `message` to the application running as `pid` under the server
+/// rendezvous `server_dir`.
+pub fn send_in(server_dir: &std::path::Path, pid: i32, message: &[u8]) -> std::io::Result<()> {
+    let _host = crate::syscall::ScopedHostSyscallContext::new();
     if message.len() > MAX_MESSAGE {
         return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
     }
-    let path = path_for(pid).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let path = server_dir.join("applications").join(pid.to_string());
     let socket = UnixDatagram::unbound()?;
     // A receiver that has stopped reading is not worth hanging a launch over.
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     socket.send_to(message, path).map(|_| ())
+}
+
+/// Send `message` to the application running as `pid`.
+pub fn send(pid: i32, message: &[u8]) -> std::io::Result<()> {
+    let _host = crate::syscall::ScopedHostSyscallContext::new();
+    let dir = server::client::directory()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    send_in(dir, pid, message)
 }
