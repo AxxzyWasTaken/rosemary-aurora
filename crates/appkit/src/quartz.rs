@@ -16,6 +16,8 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
+use clearstem::Mode;
+use clearstem::darken::ContourCmd;
 use corefoundation::base::CFTypeRef;
 use foundation::geometry::{NSPoint, NSRect, NSSize};
 use tiny_skia as sk;
@@ -79,6 +81,7 @@ pub(crate) struct GState {
     pub blend: sk::BlendMode,
     pub quality: sk::FilterQuality,
     pub antialias: bool,
+    pub should_smooth_fonts: bool,
     pub line: Line,
     /// Coverage in device pixels, the size of the target it was made for.
     pub clip: Option<Arc<sk::Mask>>,
@@ -103,6 +106,7 @@ impl Default for GState {
             blend: sk::BlendMode::SourceOver,
             quality: sk::FilterQuality::Bilinear,
             antialias: true,
+            should_smooth_fonts: true,
             line: Line {
                 width: 1.0,
                 cap: sk::LineCap::Butt,
@@ -124,6 +128,14 @@ impl Default for GState {
 pub(crate) struct State {
     pub current: GState,
     pub saved: Vec<GState>,
+    /// Context-level antialiasing gate (`CGContextSetAllowsAntialiasing`), not
+    /// part of the saved graphics state stack in Quartz.
+    pub allows_antialiasing: bool,
+    /// Context-level font-smoothing gate (`CGContextSetAllowsFontSmoothing`),
+    /// not part of the saved graphics state stack in Quartz.
+    pub allows_font_smoothing: bool,
+    /// Active ClearStem text rendering mode for this context.
+    pub clearstem_mode: Mode,
     /// The current path, in base space.
     pub path: Elements,
     /// Storage the context allocated because the caller passed none, which
@@ -166,11 +178,21 @@ impl State {
         State {
             current: GState::default(),
             saved: Vec::new(),
+            allows_antialiasing: true,
+            allows_font_smoothing: true,
+            clearstem_mode: crate::fonts::text_render_mode(),
             path: Elements::default(),
             _storage: storage,
             release: None,
             layers: Vec::new(),
         }
+    }
+
+    /// Snapshot of `current` with context-level antialiasing gate applied.
+    pub(crate) fn effective_gstate(&self) -> GState {
+        let mut gs = self.current.clone();
+        gs.antialias &= self.allows_antialiasing;
+        gs
     }
 }
 
@@ -742,7 +764,7 @@ pub(crate) fn fill(context: CFTypeRef, path: &Elements, rule: sk::FillRule, stro
     let Some(state) = state_of(context) else {
         return;
     };
-    let state = state.current.clone();
+    let state = state.effective_gstate();
     let Some(skia) = path.to_skia() else {
         return;
     };
@@ -795,7 +817,7 @@ pub(crate) fn stroke(context: CFTypeRef, path: &Elements) {
     let Some(state) = state_of(context) else {
         return;
     };
-    let state = state.current.clone();
+    let state = state.effective_gstate();
     let Some(user) = in_user_space(path, state.ctm) else {
         return;
     };
@@ -858,8 +880,8 @@ pub(crate) fn clip(context: CFTypeRef, path: &Elements, rule: sk::FillRule) {
     let Some(state) = state_of(context) else {
         return;
     };
+    let antialias = state.allows_antialiasing && state.current.antialias;
     let gs = &mut state.current;
-    let antialias = gs.antialias;
     let Some(skia) = path.to_skia() else {
         // An empty path clips everything away.
         gs.clip = sk::Mask::new(frame.width, frame.height).map(Arc::new);
@@ -1030,7 +1052,7 @@ pub(crate) fn draw_pixels(
     let Some(state) = state_of(context) else {
         return;
     };
-    let state = state.current.clone();
+    let state = state.effective_gstate();
     let rect = standard(rect);
     let Some(path) = rect_path(rect) else {
         return;
@@ -1072,7 +1094,7 @@ pub(crate) fn draw_through_mask(
     let Some(state) = state_of(context) else {
         return;
     };
-    let mut state = state.current.clone();
+    let mut state = state.effective_gstate();
     let rect = standard(rect);
     let Some(path) = rect_path(rect) else {
         return;
@@ -1121,7 +1143,7 @@ pub(crate) fn clear(context: CFTypeRef, rect: NSRect) {
     let Some(state) = state_of(context) else {
         return;
     };
-    let state = state.current.clone();
+    let state = state.effective_gstate();
     let Some(path) = rect_path(standard(rect)) else {
         return;
     };
@@ -1162,7 +1184,7 @@ pub(crate) fn draw_shading(context: CFTypeRef, shading: Shading) {
     let Some(state) = state_of(context) else {
         return;
     };
-    let state = state.current.clone();
+    let state = state.effective_gstate();
     render(context, |pixmap, frame| {
         let user_to_device = state.ctm.then(frame.base);
         let device_to_user = user_to_device.inverse()?;
@@ -1295,40 +1317,214 @@ pub(crate) fn draw_glyphs(
         return;
     };
     let mode = state.current.text_mode;
-    let units = f64::from(face.face().units_per_em().max(1));
-    let s = size / units;
-    // Into base space, which is where a context's paths are drawn from.
-    let to_base = state.current.text_matrix.then(state.current.ctm);
-    let to_device = frame_of(context).map(|frame| frame.base);
-    let mut path = Elements::default();
-    for (glyph, (x, y)) in glyphs.iter().zip(positions) {
-        let at = CGAffineTransform {
-            a: s,
-            d: s,
-            tx: *x,
-            ty: *y,
-            ..IDENTITY
-        };
-        let mut at = at.then(to_base);
-        if let Some(base) = to_device {
-            (at.tx, at.ty) = row_aligned_origin((at.tx, at.ty), at, base);
-        }
-        crate::cgpath::glyph_outline(face.face(), *glyph, at, &mut path);
-    }
-    if path.is_empty() {
-        return;
-    }
     // `kCGTextFill`, `Stroke`, `FillStroke`, `Invisible`, then the same four
     // with the glyphs also added to the clip.
-    if matches!(mode, 0 | 2 | 4 | 6) {
-        fill(context, &path, sk::FillRule::Winding, false);
+    let wants_fill = matches!(mode, 0 | 2 | 4 | 6);
+    let wants_stroke = matches!(mode, 1 | 2 | 5 | 6);
+    let wants_clip = mode >= 4;
+    if !wants_fill && !wants_stroke && !wants_clip {
+        return;
     }
-    if matches!(mode, 1 | 2 | 5 | 6) {
-        stroke(context, &path);
+
+    let clearstem_mode = state.clearstem_mode;
+    let antialias = state.allows_antialiasing && state.current.antialias;
+    let smooth_fonts =
+        antialias && state.allows_font_smoothing && state.current.should_smooth_fonts;
+    // Into base space, which is where a context's paths are drawn from.
+    let to_base = state.current.text_matrix.then(state.current.ctm);
+    let use_clearstem_fill = wants_fill
+        && clearstem_mode.is_active()
+        && antialias
+        && state.current.blend == sk::BlendMode::SourceOver
+        && matches!(state.current.fill, Ink::Color(_));
+
+    if use_clearstem_fill {
+        fill_glyphs_clearstem(
+            context,
+            face,
+            size,
+            glyphs,
+            positions,
+            to_base,
+            clearstem_mode,
+            smooth_fonts,
+        );
     }
-    if mode >= 4 {
-        clip(context, &path, sk::FillRule::Winding);
+
+    if (wants_fill && !use_clearstem_fill) || wants_stroke || wants_clip {
+        let units = f64::from(face.face().units_per_em().max(1));
+        let s = size / units;
+        let to_device = frame_of(context).map(|frame| frame.base);
+        let mut path = Elements::default();
+        for (glyph, (x, y)) in glyphs.iter().zip(positions) {
+            let at = CGAffineTransform {
+                a: s,
+                d: s,
+                tx: *x,
+                ty: *y,
+                ..IDENTITY
+            };
+            let mut at = at.then(to_base);
+            if let Some(base) = to_device {
+                (at.tx, at.ty) = row_aligned_origin((at.tx, at.ty), at, base);
+            }
+            crate::cgpath::glyph_outline(face.face(), *glyph, at, &mut path);
+        }
+        if path.is_empty() {
+            return;
+        }
+        if wants_fill && !use_clearstem_fill {
+            fill(context, &path, sk::FillRule::Winding, false);
+        }
+        if wants_stroke {
+            stroke(context, &path);
+        }
+        if wants_clip {
+            clip(context, &path, sk::FillRule::Winding);
+        }
     }
+}
+
+/// Fill glyphs with ClearStem adaptive outline stem darkening and dual-polarity
+/// coverage compositing into the context's target pixmap.
+fn fill_glyphs_clearstem(
+    context: CFTypeRef,
+    face: &crate::fonts::LoadedFace,
+    size: f64,
+    glyphs: &[u16],
+    positions: &[(f64, f64)],
+    to_base: CGAffineTransform,
+    mode: Mode,
+    smooth_fonts: bool,
+) {
+    let Some(gs) = state_of(context).as_deref().map(State::effective_gstate) else {
+        return;
+    };
+    let Ink::Color([r, g, b, a]) = gs.fill else {
+        return;
+    };
+    let src_a = (a * gs.alpha).clamp(0.0, 1.0) as f32;
+    if src_a <= 0.0 {
+        return;
+    }
+    let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let fg = [to_u8(r), to_u8(g), to_u8(b)];
+    let units = f64::from(face.face().units_per_em().max(1));
+    let s = size / units;
+    let weight = face.weight();
+    let params = (smooth_fonts && mode.recommends_stem_darkening())
+        .then(|| crate::fonts::darkening_params(mode));
+    let lut = crate::fonts::coverage_lut(mode);
+    // Direct `kCGImageAlphaNoneSkip*` bitmaps treat the 4th byte as padding,
+    // which callers may leave at 0; treat their destination pixels as opaque
+    // unless drawing into a transparent layer or focus-ring scratch surface.
+    let opaque_target = context_of(context).is_some_and(|ctx| !ctx.focus && skips_alpha(ctx))
+        && state_of(context)
+            .is_some_and(|state| state.layers.is_empty() && state.current.focus_ring.is_none());
+
+    render(context, |pixmap, frame| {
+        let em_to_device = to_base.then(frame.base);
+        let ppem = (size.abs() * em_to_device.scale_factor()) as f32;
+        let mut builder = sk::PathBuilder::new();
+        for (&glyph, &(x, y)) in glyphs.iter().zip(positions) {
+            let raw = crate::fonts::contours(face.face(), glyph);
+            if raw.is_empty() {
+                continue;
+            }
+            let mut at = CGAffineTransform {
+                a: s,
+                d: s,
+                tx: x,
+                ty: y,
+                ..IDENTITY
+            }
+            .then(to_base);
+            (at.tx, at.ty) = row_aligned_origin((at.tx, at.ty), at, frame.base);
+            let glyph_to_device = at.then(frame.base);
+            let device = crate::fonts::map_and_darken_contours(
+                &raw,
+                |gx, gy| {
+                    let (dx, dy) = glyph_to_device.apply(f64::from(gx), f64::from(gy));
+                    (dx as f32, dy as f32)
+                },
+                params.as_ref(),
+                ppem,
+                weight,
+            );
+            for contour in &device {
+                for &cmd in contour {
+                    match cmd {
+                        ContourCmd::MoveTo(px, py) => builder.move_to(px, py),
+                        ContourCmd::LineTo(px, py) => builder.line_to(px, py),
+                        ContourCmd::QuadTo(cx, cy, px, py) => builder.quad_to(cx, cy, px, py),
+                        ContourCmd::CurveTo(c1x, c1y, c2x, c2y, px, py) => {
+                            builder.cubic_to(c1x, c1y, c2x, c2y, px, py)
+                        }
+                        ContourCmd::Close => builder.close(),
+                    }
+                }
+            }
+        }
+        let skia_path = builder.finish()?;
+        let area = touched(
+            &skia_path,
+            sk::Transform::identity(),
+            1.0,
+            pixmap.width(),
+            pixmap.height(),
+        )?;
+        let mut mask = sk::Mask::new(area.width(), area.height())?;
+        let shift = sk::Transform::from_translate(-(area.x() as f32), -(area.y() as f32));
+        mask.fill_path(&skia_path, sk::FillRule::Winding, true, shift);
+
+        let clip = clip_for(&gs, pixmap.width(), pixmap.height());
+        let clip_w = clip.map_or(0, |c| c.width() as usize);
+        let clip_data = clip.map(sk::Mask::data);
+        let mask_data = mask.data();
+        let (x0, y0) = (area.x() as usize, area.y() as usize);
+        let (w, h) = (area.width() as usize, area.height() as usize);
+        let stride = pixmap.width() as usize * 4;
+        let target = pixmap.data_mut();
+        let swap = frame.swap;
+
+        for row in 0..h {
+            let py = y0 + row;
+            let dst_row = py * stride;
+            let mask_row = row * w;
+            for col in 0..w {
+                let cov = mask_data[mask_row + col];
+                if cov == 0 {
+                    continue;
+                }
+                let px = x0 + col;
+                let clip_cov = clip_data.map_or(255u8, |c| c[py * clip_w + px]);
+                if clip_cov == 0 {
+                    continue;
+                }
+                let at = dst_row + px * 4;
+                let p = &mut target[at..at + 4];
+                let dst_a = if opaque_target { 255 } else { p[3] };
+                let dst_rgba = match swap {
+                    true => [p[2], p[1], p[0], dst_a],
+                    false => [p[0], p[1], p[2], dst_a],
+                };
+                let mut out = crate::fonts::blend_clearstem_rgba(&lut, fg, src_a, cov, dst_rgba);
+                if clip_cov < 255 {
+                    let m = u16::from(clip_cov);
+                    let inv = 255 - m;
+                    for i in 0..4 {
+                        out[i] = ((u16::from(dst_rgba[i]) * inv + u16::from(out[i]) * m + 127)
+                            / 255) as u8;
+                    }
+                }
+                match swap {
+                    true => p.copy_from_slice(&[out[2], out[1], out[0], out[3]]),
+                    false => p.copy_from_slice(&out),
+                }
+            }
+        }
+        Some(area)
+    });
 }
 
 /// A glyph origin in base space, moved down onto the device pixel row below
@@ -1418,6 +1614,390 @@ mod tests {
             ..IDENTITY
         };
         assert_eq!(row_aligned_origin((3.3, 10.4), rotated, base), (3.3, 10.4));
+    }
+
+    /// Render ASCII text into a premultiplied BGRA bitmap context via
+    /// `CTFontDrawGlyphs`, returning the raw BGRA buffer.
+    fn render_cg_text(
+        text: &str,
+        size: f64,
+        bg: [f64; 4],
+        fg: [f64; 4],
+        mode: Mode,
+        configure: impl FnOnce(CFTypeRef),
+    ) -> Option<Vec<u8>> {
+        crate::bootstrap();
+        crate::fonts::default_family(false)?;
+        let width = (size * text.len() as f64).ceil() as usize + 32;
+        let height = (size * 2.0).ceil() as usize + 16;
+        let mut pixels = vec![0u8; width * height * 4];
+        // SAFETY: `pixels` backs the bitmap context for its lifetime; CoreText
+        // font and context are created and released within this scope.
+        unsafe {
+            let font = coretext::CTFontCreateUIFontForLanguage(0, size, std::ptr::null());
+            let Some(face) = coretext::loaded(font) else {
+                if !font.is_null() {
+                    corefoundation::api::CFRelease(font);
+                }
+                return None;
+            };
+            // `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little` (BGRA).
+            let context = crate::cgcontext::CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                width * 4,
+                std::ptr::null(),
+                0x2002,
+            );
+            state_of(context).expect("state").clearstem_mode = mode;
+            crate::cgcontext::CGContextSetRGBFillColor(context, bg[0], bg[1], bg[2], bg[3]);
+            crate::cgcontext::CGContextFillRect(
+                context,
+                NSRect {
+                    origin: NSPoint { x: 0.0, y: 0.0 },
+                    size: NSSize {
+                        width: width as f64,
+                        height: height as f64,
+                    },
+                },
+            );
+            crate::cgcontext::CGContextSetRGBFillColor(context, fg[0], fg[1], fg[2], fg[3]);
+            configure(context);
+
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let mut glyphs = vec![0u16; utf16.len()];
+            coretext::CTFontGetGlyphsForCharacters(
+                font,
+                utf16.as_ptr(),
+                glyphs.as_mut_ptr(),
+                utf16.len() as isize,
+            );
+            let mut advances = vec![NSSize::default(); glyphs.len()];
+            coretext::CTFontGetAdvancesForGlyphs(
+                font,
+                0,
+                glyphs.as_ptr(),
+                advances.as_mut_ptr(),
+                glyphs.len() as isize,
+            );
+            let mut positions = Vec::with_capacity(glyphs.len());
+            let mut x = 8.0;
+            let baseline = (size * 0.45).ceil() + 4.0;
+            for adv in &advances {
+                positions.push((x, baseline));
+                x += adv.width;
+            }
+            draw_glyphs(context, &face, size, &glyphs, &positions);
+            crate::cgcontext::CGContextRelease(context);
+            corefoundation::api::CFRelease(font);
+        }
+        Some(pixels)
+    }
+
+    fn linear_ink_bgra(pixels: &[u8], bg_is_white: bool) -> f64 {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| {
+                let lin = clearstem::srgb_to_linear(f64::from(px[2]) / 255.0);
+                if bg_is_white { 1.0 - lin } else { lin }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn draw_glyphs_coretext_darkens_dual_polarity_and_respects_smoothing_and_antialias_flags() {
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let Some(stock_bow) =
+            render_cg_text("Hamburgefonstiv", 13.0, white, black, Mode::Stock, |_| {})
+        else {
+            return;
+        };
+        let ct_bow = render_cg_text(
+            "Hamburgefonstiv",
+            13.0,
+            white,
+            black,
+            Mode::CoreText,
+            |_| {},
+        )
+        .expect("coretext bow");
+        let ct_bow_nosmooth = render_cg_text(
+            "Hamburgefonstiv",
+            13.0,
+            white,
+            black,
+            Mode::CoreText,
+            |ctx| unsafe {
+                crate::cgcontext::CGContextSetShouldSmoothFonts(ctx, 0);
+            },
+        )
+        .expect("coretext bow nosmooth");
+        let ct_bow_noallow = render_cg_text(
+            "Hamburgefonstiv",
+            13.0,
+            white,
+            black,
+            Mode::CoreText,
+            |ctx| unsafe {
+                crate::cgcontext::CGContextSaveGState(ctx);
+                crate::cgcontext::CGContextSetAllowsFontSmoothing(ctx, 0);
+                // AllowsFontSmoothing is context-level, so RestoreGState keeps it off.
+                crate::cgcontext::CGContextRestoreGState(ctx);
+            },
+        )
+        .expect("coretext bow noallow");
+        let ct_bow_noaa = render_cg_text(
+            "Hamburgefonstiv",
+            13.0,
+            white,
+            black,
+            Mode::CoreText,
+            |ctx| unsafe {
+                crate::cgcontext::CGContextSetShouldAntialias(ctx, 0);
+            },
+        )
+        .expect("coretext bow noaa");
+
+        let stock_wob = render_cg_text("Hamburgefonstiv", 13.0, black, white, Mode::Stock, |_| {})
+            .expect("stock wob");
+        let ct_wob = render_cg_text(
+            "Hamburgefonstiv",
+            13.0,
+            black,
+            white,
+            Mode::CoreText,
+            |_| {},
+        )
+        .expect("coretext wob");
+        let ct_wob_nosmooth = render_cg_text(
+            "Hamburgefonstiv",
+            13.0,
+            black,
+            white,
+            Mode::CoreText,
+            |ctx| unsafe {
+                crate::cgcontext::CGContextSetShouldSmoothFonts(ctx, 0);
+            },
+        )
+        .expect("coretext wob nosmooth");
+
+        // Smoothing ON adds measurable optical darkening on BOTH polarities.
+        assert!(
+            linear_ink_bgra(&ct_bow, true) > linear_ink_bgra(&ct_bow_nosmooth, true) * 1.10,
+            "BoW smoothing should add stem weight"
+        );
+        assert!(
+            linear_ink_bgra(&ct_wob, false) > linear_ink_bgra(&ct_wob_nosmooth, false) * 1.10,
+            "WoB smoothing should add stem weight"
+        );
+        // ShouldSmoothFonts(false) and AllowsFontSmoothing(false) agree.
+        assert_eq!(ct_bow_nosmooth, ct_bow_noallow);
+        // Dual-polarity: CoreText lifts WoB stems relative to Stock.
+        let ink_stock_bow = linear_ink_bgra(&stock_bow, true);
+        let ink_stock_wob = linear_ink_bgra(&stock_wob, false);
+        let ink_ct_bow = linear_ink_bgra(&ct_bow, true);
+        let ink_ct_wob = linear_ink_bgra(&ct_wob, false);
+        assert!(
+            ink_ct_wob > ink_stock_wob * 1.25,
+            "CoreText WoB={ink_ct_wob:.1} should exceed Stock WoB={ink_stock_wob:.1}"
+        );
+        assert!(
+            (ink_ct_wob / ink_ct_bow - 1.0).abs() < (ink_stock_wob / ink_stock_bow - 1.0).abs(),
+            "CoreText polarity ratio should be more balanced than Stock"
+        );
+
+        // Smoothing OFF still retains smooth antialiased edge pixels, whereas
+        // ShouldAntialias(false) produces binary 0/255 pixels only.
+        assert!(
+            ct_bow_nosmooth
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[2] > 0 && px[2] < 255),
+            "ShouldSmoothFonts(false) must keep clean AA"
+        );
+        assert!(
+            ct_bow_noaa
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[2] == 0 || px[2] == 255),
+            "ShouldAntialias(false) must bypass AA and ClearStem"
+        );
+
+        // Display sizes (>= 48px) taper stem darkening to 0 cleanly.
+        let ct_56 =
+            render_cg_text("Hg", 56.0, white, black, Mode::CoreText, |_| {}).expect("coretext 56");
+        let ct_56_nosmooth =
+            render_cg_text("Hg", 56.0, white, black, Mode::CoreText, |ctx| unsafe {
+                crate::cgcontext::CGContextSetShouldSmoothFonts(ctx, 0);
+            })
+            .expect("coretext 56 nosmooth");
+        assert_eq!(ct_56, ct_56_nosmooth, "56px darkening must taper to zero");
+    }
+
+    #[test]
+    fn draw_glyphs_clearstem_honors_clips_alpha_and_save_restore() {
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let Some(clipped) =
+            render_cg_text("HHHH", 16.0, white, black, Mode::CoreText, |ctx| unsafe {
+                // Clip to the left half only.
+                crate::cgcontext::CGContextClipToRect(
+                    ctx,
+                    NSRect {
+                        origin: NSPoint { x: 0.0, y: 0.0 },
+                        size: NSSize {
+                            width: 24.0,
+                            height: 64.0,
+                        },
+                    },
+                );
+            })
+        else {
+            return;
+        };
+        let width = (16.0 * 4.0f64).ceil() as usize + 32;
+        let height = clipped.len() / (width * 4);
+        // Right side past x=26 must stay pure white.
+        for y in 0..height {
+            for x in 26..width {
+                let p = &clipped[(y * width + x) * 4..][..4];
+                assert_eq!(p, &[255, 255, 255, 255], "pixel ({x},{y}) escaped clip");
+            }
+        }
+
+        // SaveGState / RestoreGState restores ShouldSmoothFonts.
+        let restored = render_cg_text("Hello", 13.0, white, black, Mode::CoreText, |ctx| unsafe {
+            crate::cgcontext::CGContextSaveGState(ctx);
+            crate::cgcontext::CGContextSetShouldSmoothFonts(ctx, 0);
+            crate::cgcontext::CGContextRestoreGState(ctx);
+        })
+        .expect("restored");
+        let default =
+            render_cg_text("Hello", 13.0, white, black, Mode::CoreText, |_| {}).expect("default");
+        assert_eq!(restored, default);
+
+        // Global alpha < 1.0 produces translucent ink (no solid black pixels).
+        let faint = render_cg_text("H", 16.0, white, black, Mode::CoreText, |ctx| unsafe {
+            crate::cgcontext::CGContextSetAlpha(ctx, 0.4);
+        })
+        .expect("faint");
+        assert!(
+            faint.as_chunks::<4>().0.iter().all(|px| px[2] >= 140),
+            "expected translucent text with CGContextSetAlpha(0.4)"
+        );
+
+        // Colored text in BGRA keeps blue in byte 0 and red near zero.
+        let blue_bgra = render_cg_text(
+            "MMMM",
+            16.0,
+            white,
+            [0.0, 0.48, 1.0, 1.0],
+            Mode::CoreText,
+            |_| {},
+        )
+        .expect("blue bgra");
+        assert!(
+            blue_bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 200 && px[2] < 30 && px[3] == 255),
+            "BGRA blue channel should receive blue text"
+        );
+
+        // Colored text in RGBA (non-swapped, bitmap_info = 1) keeps blue in byte 2.
+        let mut rgba_pixels = vec![255u8; 96 * 40 * 4];
+        unsafe {
+            let font = coretext::CTFontCreateUIFontForLanguage(0, 16.0, std::ptr::null());
+            if let Some(face) = coretext::loaded(font) {
+                let ctx = crate::cgcontext::CGBitmapContextCreate(
+                    rgba_pixels.as_mut_ptr().cast(),
+                    96,
+                    40,
+                    8,
+                    96 * 4,
+                    std::ptr::null(),
+                    1,
+                );
+                state_of(ctx).expect("state").clearstem_mode = Mode::CoreText;
+                crate::cgcontext::CGContextSetRGBFillColor(ctx, 0.0, 0.48, 1.0, 1.0);
+                let mut glyph = [0u16];
+                let ch = [b'M' as u16];
+                coretext::CTFontGetGlyphsForCharacters(font, ch.as_ptr(), glyph.as_mut_ptr(), 1);
+                draw_glyphs(ctx, &face, 16.0, &glyph, &[(8.0, 12.0)]);
+                // Also verify kCGTextFillStroke (mode 2) and kCGBlendModeClear (16) run cleanly.
+                crate::cgcontext::CGContextSetTextDrawingMode(ctx, 2);
+                crate::cgcontext::CGContextSetRGBStrokeColor(ctx, 1.0, 0.0, 0.0, 1.0);
+                crate::cgcontext::CGContextSetLineWidth(ctx, 1.0);
+                draw_glyphs(ctx, &face, 16.0, &glyph, &[(32.0, 12.0)]);
+                crate::cgcontext::CGContextSetTextDrawingMode(ctx, 0);
+                crate::cgcontext::CGContextSetBlendMode(ctx, 16);
+                draw_glyphs(ctx, &face, 16.0, &glyph, &[(56.0, 12.0)]);
+                crate::cgcontext::CGContextRelease(ctx);
+            }
+            if !font.is_null() {
+                corefoundation::api::CFRelease(font);
+            }
+        }
+        assert!(
+            rgba_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[2] > 200 && px[0] < 30 && px[3] == 255),
+            "RGBA blue channel should receive blue text"
+        );
+        assert!(
+            rgba_pixels.as_chunks::<4>().0.contains(&[0, 0, 0, 0]),
+            "kCGBlendModeClear text should punch transparent pixels"
+        );
+
+        // `kCGImageAlphaNoneSkipFirst | ByteOrder32Little` (0x2006) pre-filled
+        // with white + zero padding byte must composite over opaque white with
+        // no dark haloing around glyph edges.
+        let mut bgrx = vec![0u8; 48 * 32 * 4];
+        for px in bgrx.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 255, 255, 0]);
+        }
+        unsafe {
+            let font = coretext::CTFontCreateUIFontForLanguage(0, 14.0, std::ptr::null());
+            if let Some(face) = coretext::loaded(font) {
+                let ctx = crate::cgcontext::CGBitmapContextCreate(
+                    bgrx.as_mut_ptr().cast(),
+                    48,
+                    32,
+                    8,
+                    48 * 4,
+                    std::ptr::null(),
+                    0x2006,
+                );
+                state_of(ctx).expect("state").clearstem_mode = Mode::CoreText;
+                // Drawing white text over white BGRX must stay pure white everywhere.
+                crate::cgcontext::CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+                let mut glyph = [0u16];
+                let ch = [b'H' as u16];
+                coretext::CTFontGetGlyphsForCharacters(font, ch.as_ptr(), glyph.as_mut_ptr(), 1);
+                draw_glyphs(ctx, &face, 14.0, &glyph, &[(8.0, 8.0)]);
+                crate::cgcontext::CGContextRelease(ctx);
+            }
+            if !font.is_null() {
+                corefoundation::api::CFRelease(font);
+            }
+        }
+        assert!(
+            bgrx.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[0] == 255 && px[1] == 255 && px[2] == 255),
+            "white text on BGRX with 0 padding byte must not darken background"
+        );
     }
 }
 

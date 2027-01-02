@@ -1,3 +1,5 @@
+use clearstem::{CoverageLut, Mode};
+
 use crate::geometry::{Point, Rect, Size};
 use crate::text::Font;
 
@@ -209,6 +211,7 @@ pub struct Canvas<'a> {
     stride: usize,
     scale: f32,
     clips: Vec<Area>,
+    text_mode: Mode,
 }
 
 impl<'a> Canvas<'a> {
@@ -238,7 +241,16 @@ impl<'a> Canvas<'a> {
             stride,
             scale: if scale > 0.0 { scale } else { 1.0 },
             clips: vec![whole],
+            text_mode: crate::fonts::text_render_mode(),
         }
+    }
+
+    pub fn text_mode(&self) -> Mode {
+        self.text_mode
+    }
+
+    pub fn set_text_mode(&mut self, mode: Mode) {
+        self.text_mode = mode;
     }
 
     pub fn scale(&self) -> f32 {
@@ -369,11 +381,12 @@ impl<'a> Canvas<'a> {
                 }
             })
             .collect();
-        self.fill_device(&device, color);
+        self.fill_device(&device, color, None);
     }
 
-    /// Fill segments already in device pixels.
-    fn fill_device(&mut self, segments: &[Segment], color: Color) {
+    /// Fill segments already in device pixels. When `text_lut` is `Some`,
+    /// composites glyph coverage through ClearStem instead of raw sRGB alpha.
+    fn fill_device(&mut self, segments: &[Segment], color: Color, text_lut: Option<&CoverageLut>) {
         let mut bounds = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         let mut grow = |p: &Point| {
             bounds = (
@@ -392,7 +405,7 @@ impl<'a> Canvas<'a> {
         }
         let (min_x, min_y, max_x, max_y) = bounds;
         if segments.is_empty()
-            || !(min_x.is_finite() && max_y.is_finite())
+            || !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
             || max_x - min_x > MAX_PATH_EXTENT
             || max_y - min_y > MAX_PATH_EXTENT
         {
@@ -427,7 +440,10 @@ impl<'a> Canvas<'a> {
         rasterizer.for_each_pixel_2d(|x, y, coverage| {
             let (x, y) = (x as i32 + path_area.left, y as i32 + path_area.top);
             if x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom {
-                self.blend(x, y, color, coverage);
+                match text_lut {
+                    Some(lut) => self.blend_text(x, y, color, coverage, lut),
+                    None => self.blend(x, y, color, coverage),
+                }
             }
         });
     }
@@ -443,29 +459,52 @@ impl<'a> Canvas<'a> {
         color: Color,
     ) -> f32 {
         let s = self.scale;
+        let mode = self.text_mode;
+        let lut = mode.is_active().then(|| crate::fonts::coverage_lut(mode));
+        let params = mode
+            .recommends_stem_darkening()
+            .then(|| crate::fonts::darkening_params(mode));
+        let ppem = size * s;
         let mut pen = origin.x;
         for glyph in font.glyphs(text, size) {
             let x0 = pen;
-            let segments: Vec<Segment> = glyph
-                .outline
-                .iter()
-                .map(|segment| {
-                    // Font units are y-up; the canvas is y-down.
-                    let map = |(x, y): (f32, f32)| {
-                        Point::new((x0 + x * glyph.scale) * s, (origin.y - y * glyph.scale) * s)
-                    };
-                    match *segment {
-                        crate::fonts::Segment::Line(a, b) => Segment::Line(map(a), map(b)),
-                        crate::fonts::Segment::Quad(a, b, c) => {
-                            Segment::Quad(map(a), map(b), map(c))
+            // Font units are y-up; the canvas is y-down.
+            let map =
+                |x: f32, y: f32| ((x0 + x * glyph.scale) * s, (origin.y - y * glyph.scale) * s);
+            let segments: Vec<Segment> = if let Some(ref params) = params {
+                let emboldened = crate::fonts::map_and_darken_contours(
+                    &glyph.contours,
+                    map,
+                    Some(params),
+                    ppem,
+                    glyph.weight,
+                );
+                crate::fonts::contours_to_segments(&emboldened)
+                    .into_iter()
+                    .map(from_font_segment)
+                    .collect()
+            } else {
+                glyph
+                    .outline
+                    .iter()
+                    .map(|segment| {
+                        let pt = |(x, y): (f32, f32)| {
+                            let (dx, dy) = map(x, y);
+                            Point::new(dx, dy)
+                        };
+                        match *segment {
+                            crate::fonts::Segment::Line(a, b) => Segment::Line(pt(a), pt(b)),
+                            crate::fonts::Segment::Quad(a, b, c) => {
+                                Segment::Quad(pt(a), pt(b), pt(c))
+                            }
+                            crate::fonts::Segment::Cubic(a, b, c, d) => {
+                                Segment::Cubic(pt(a), pt(b), pt(c), pt(d))
+                            }
                         }
-                        crate::fonts::Segment::Cubic(a, b, c, d) => {
-                            Segment::Cubic(map(a), map(b), map(c), map(d))
-                        }
-                    }
-                })
-                .collect();
-            self.fill_device(&segments, color);
+                    })
+                    .collect()
+            };
+            self.fill_device(&segments, color, lut.as_deref());
             pen += glyph.advance;
         }
         pen - origin.x
@@ -534,6 +573,27 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn blend_text(&mut self, x: i32, y: i32, color: Color, coverage: f32, lut: &CoverageLut) {
+        let cov = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if cov == 0
+            || color.a <= 0.0
+            || x < 0
+            || y < 0
+            || x as usize >= self.width
+            || y as usize >= self.height
+        {
+            return;
+        }
+        let at = y as usize * self.stride + x as usize * 4;
+        let texel = &mut self.pixels[at..at + 4];
+        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let fg = [to_u8(color.r), to_u8(color.g), to_u8(color.b)];
+        // Canvas pixels are premultiplied B, G, R, A.
+        let dst = [texel[2], texel[1], texel[0], texel[3]];
+        let out = crate::fonts::blend_clearstem_rgba(lut, fg, color.a, cov, dst);
+        texel.copy_from_slice(&[out[2], out[1], out[0], out[3]]);
+    }
+
     fn blend(&mut self, x: i32, y: i32, color: Color, coverage: f32) {
         let alpha = (color.a * coverage).clamp(0.0, 1.0);
         if alpha <= 0.0 || x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
@@ -551,6 +611,15 @@ impl<'a> Canvas<'a> {
             let blended = f32::from(source[channel]) + f32::from(texel[channel]) * keep;
             texel[channel] = blended.round().min(255.0) as u8;
         }
+    }
+}
+
+fn from_font_segment(segment: crate::fonts::Segment) -> Segment {
+    let pt = |(x, y): (f32, f32)| Point::new(x, y);
+    match segment {
+        crate::fonts::Segment::Line(a, b) => Segment::Line(pt(a), pt(b)),
+        crate::fonts::Segment::Quad(a, b, c) => Segment::Quad(pt(a), pt(b), pt(c)),
+        crate::fonts::Segment::Cubic(a, b, c, d) => Segment::Cubic(pt(a), pt(b), pt(c), pt(d)),
     }
 }
 
@@ -659,5 +728,137 @@ mod tests {
             Color::rgb(0, 0, 255),
         );
         assert!(pixels[0] < pixels[12], "blue grows downwards");
+    }
+
+    /// Render `text` onto a solid `bg` with `fg` using `mode`.
+    fn render_sample(
+        font: &Font,
+        text: &str,
+        size: f32,
+        bg: Color,
+        fg: Color,
+        mode: Mode,
+    ) -> Vec<u8> {
+        let width = (size * text.len() as f32).ceil() as usize + 32;
+        let height = (size * 2.0).ceil() as usize + 16;
+        let mut pixels = canvas_pixels(width, height);
+        let mut canvas = Canvas::new(&mut pixels, width, height, width * 4, 1.0);
+        canvas.set_text_mode(mode);
+        canvas.clear(bg);
+        canvas.draw_text(text, font, size, Point::new(8.0, size + 6.0), fg);
+        pixels
+    }
+
+    /// Total linear-light optical contrast relative to `bg_luma` (0.0 or 1.0).
+    fn linear_ink(pixels: &[u8], bg_is_white: bool) -> f64 {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| {
+                let lin = clearstem::srgb_to_linear(f64::from(px[2]) / 255.0);
+                if bg_is_white { 1.0 - lin } else { lin }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn stock_text_matches_raw_rasterization_and_vectors_are_unaffected_by_text_mode() {
+        let mut a = canvas_pixels(24, 24);
+        let mut ca = Canvas::new(&mut a, 24, 24, 96, 1.0);
+        ca.set_text_mode(Mode::Stock);
+        ca.clear(Color::rgb(240, 240, 240));
+        ca.fill_circle(Point::new(12.0, 12.0), 7.0, Color::rgb(0xFF, 0x5F, 0x57));
+
+        let mut b = canvas_pixels(24, 24);
+        let mut cb = Canvas::new(&mut b, 24, 24, 96, 1.0);
+        cb.set_text_mode(Mode::CoreText);
+        cb.clear(Color::rgb(240, 240, 240));
+        cb.fill_circle(Point::new(12.0, 12.0), 7.0, Color::rgb(0xFF, 0x5F, 0x57));
+
+        assert_eq!(a, b, "vector chrome shapes must not shift with text mode");
+
+        let Some(font) = Font::system(400) else {
+            return;
+        };
+        let stock = render_sample(
+            &font,
+            "Hamburgefonstiv",
+            13.0,
+            Color::rgb(255, 255, 255),
+            Color::rgb(0, 0, 0),
+            Mode::Stock,
+        );
+        // Stock mode uses exact baseline sRGB compositing with non-empty glyphs.
+        assert!(linear_ink(&stock, true) > 10.0);
+    }
+
+    #[test]
+    fn coretext_darkens_small_text_on_both_light_and_dark_backgrounds_and_tapers_large() {
+        let Some(font) = Font::system(400) else {
+            return;
+        };
+        let white = Color::rgb(255, 255, 255);
+        let black = Color::rgb(0, 0, 0);
+
+        // 13px dark-on-light and light-on-dark.
+        let stock_bow = render_sample(&font, "Hamburgefonstiv", 13.0, white, black, Mode::Stock);
+        let acc_bow = render_sample(&font, "Hamburgefonstiv", 13.0, white, black, Mode::Accurate);
+        let ct_bow = render_sample(&font, "Hamburgefonstiv", 13.0, white, black, Mode::CoreText);
+
+        let stock_wob = render_sample(&font, "Hamburgefonstiv", 13.0, black, white, Mode::Stock);
+        let acc_wob = render_sample(&font, "Hamburgefonstiv", 13.0, black, white, Mode::Accurate);
+        let ct_wob = render_sample(&font, "Hamburgefonstiv", 13.0, black, white, Mode::CoreText);
+
+        // Stem darkening adds measurable optical weight on BOTH polarities
+        // compared to un-darkened linear light (Mode::Accurate).
+        let ink_ct_bow = linear_ink(&ct_bow, true);
+        let ink_acc_bow = linear_ink(&acc_bow, true);
+        let ink_ct_wob = linear_ink(&ct_wob, false);
+        let ink_acc_wob = linear_ink(&acc_wob, false);
+        assert!(
+            ink_ct_bow > ink_acc_bow * 1.10,
+            "expected CoreText BoW darkening: ct={ink_ct_bow:.1} acc={ink_acc_bow:.1}"
+        );
+        assert!(
+            ink_ct_wob > ink_acc_wob * 1.10,
+            "expected CoreText WoB darkening: ct={ink_ct_wob:.1} acc={ink_acc_wob:.1}"
+        );
+
+        // Dual-polarity balance: Stock thins light-on-dark severely in linear
+        // light; CoreText boosts WoB so light-on-dark does not collapse.
+        let ink_stock_bow = linear_ink(&stock_bow, true);
+        let ink_stock_wob = linear_ink(&stock_wob, false);
+        assert!(
+            ink_ct_wob > ink_stock_wob * 1.25,
+            "CoreText WoB should lift thinned light-on-dark stems: ct={ink_ct_wob:.1} stock={ink_stock_wob:.1}"
+        );
+        let stock_ratio = ink_stock_wob / ink_stock_bow;
+        let ct_ratio = ink_ct_wob / ink_ct_bow;
+        assert!(
+            (ct_ratio - 1.0).abs() < (stock_ratio - 1.0).abs(),
+            "CoreText polarity balance ({ct_ratio:.3}) should beat Stock ({stock_ratio:.3})"
+        );
+
+        // At display size (56px), stem darkening tapers completely to 0.
+        let params = crate::fonts::darkening_params(Mode::CoreText);
+        assert!(clearstem::compute_darkening(&params, 56.0, 400.0, 2).is_zero());
+
+        // Colored text keeps correct BGRA channel order (blue stays blue, not red).
+        let blue = render_sample(
+            &font,
+            "MMMM",
+            16.0,
+            Color::rgb(255, 255, 255),
+            Color::rgb(0, 104, 218),
+            Mode::CoreText,
+        );
+        assert!(
+            blue.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 180 && px[2] < 40 && px[3] == 255),
+            "blue text should stay in BGRA blue channel (index 0)"
+        );
     }
 }

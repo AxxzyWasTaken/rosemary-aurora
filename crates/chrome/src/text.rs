@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use clearstem::darken::ContourCmd;
 use owned_ttf_parser::GlyphId;
 
 use crate::fonts::{self, FaceInfo, LoadedFace, Segment};
@@ -27,7 +28,12 @@ const FALLBACK_FAMILIES: &[&str] = &[
 ];
 
 /// Outlines by (face, glyph), parsed once.
-type Outlines = HashMap<(usize, u16), Arc<Vec<Segment>>>;
+struct CachedOutline {
+    segments: Arc<Vec<Segment>>,
+    contours: Arc<Vec<Vec<ContourCmd>>>,
+}
+
+type Outlines = HashMap<(usize, u16), CachedOutline>;
 
 /// A face plus the faces searched for characters it lacks.
 pub struct Font {
@@ -38,6 +44,9 @@ pub struct Font {
 /// One glyph ready to draw: its outline in font units, y up.
 pub struct Glyph {
     pub outline: Arc<Vec<Segment>>,
+    pub contours: Arc<Vec<Vec<ContourCmd>>>,
+    /// Effective OpenType weight (`100..=900`, `400` regular).
+    pub weight: f32,
     /// Points per font unit.
     pub scale: f32,
     pub advance: f32,
@@ -154,15 +163,22 @@ impl Font {
                 .glyph_hor_advance(glyph)
                 .map_or(0.0, f32::from)
                 * scale;
-            let outline = {
+            let (outline, contours) = {
                 let mut cache = self.outlines.lock().unwrap_or_else(|e| e.into_inner());
-                cache
-                    .entry((face, glyph.0))
-                    .or_insert_with(|| Arc::new(fonts::outline(self.faces[face].face(), glyph.0)))
-                    .clone()
+                let entry = cache.entry((face, glyph.0)).or_insert_with(|| {
+                    let contours = fonts::contours(self.faces[face].face(), glyph.0);
+                    let segments = fonts::contours_to_segments(&contours);
+                    CachedOutline {
+                        segments: Arc::new(segments),
+                        contours: Arc::new(contours),
+                    }
+                });
+                (Arc::clone(&entry.segments), Arc::clone(&entry.contours))
             };
             out.push(Glyph {
                 outline,
+                contours,
+                weight: self.faces[face].weight(),
                 scale,
                 advance,
             });

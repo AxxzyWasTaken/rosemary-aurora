@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use clearstem::darken::ContourCmd;
+use clearstem::{CoverageLut, DarkeningParams, Mode};
 use owned_ttf_parser::{AsFaceRef, FaceMut, OwnedFace};
 use rust_fontconfig::{FcFontCache, FcPattern, GenericFamily, OwnedFontSource, PatternMatch};
 
@@ -375,11 +378,18 @@ pub fn default_family(monospace: bool) -> Option<String> {
 
 pub struct LoadedFace {
     face: OwnedFace,
+    /// Effective typographic weight (`100..=900`), honoring variable `wght`
+    /// instances over static `OS/2 usWeightClass`.
+    weight: f32,
 }
 
 impl LoadedFace {
     pub fn face(&self) -> &owned_ttf_parser::Face<'_> {
         self.face.as_face_ref()
+    }
+
+    pub fn weight(&self) -> f32 {
+        self.weight
     }
 }
 
@@ -444,17 +454,312 @@ pub fn load(path: &str, index: u32) -> Option<Arc<LoadedFace>> {
     // The high half picks a variable font's named instance, which
     // ttf-parser only knows as a set of axis coordinates.
     let mut face = OwnedFace::from_vec(bytes, index & 0xffff).ok()?;
+    let mut variation_weight = None;
     if let Some(instance) = (index >> 16).checked_sub(1) {
         let instance = fvar_instances(face.as_face_ref())
             .into_iter()
             .nth(usize::try_from(instance).ok()?)?;
+        let wght = owned_ttf_parser::Tag::from_bytes(b"wght");
         for (axis, value) in instance.coordinates {
+            if axis == wght {
+                variation_weight = Some(value);
+            }
             face.set_variation(axis, value);
         }
     }
-    let face = Arc::new(LoadedFace { face });
+    let weight = variation_weight
+        .or_else(|| {
+            let w = face.as_face_ref().weight().to_number();
+            (w > 0).then_some(f32::from(w))
+        })
+        .unwrap_or(400.0)
+        .clamp(100.0, 900.0);
+    let face = Arc::new(LoadedFace { face, weight });
     cache.insert((path.to_string(), index), Arc::clone(&face), size);
     Some(face)
+}
+
+/// Parse a ClearStem mode specification (`coretext`, `accurate`, `oled`,
+/// `retina`, `stock`, `off`, `0`, `linear:<g>,<c>`, `perceptual:<d>,<l>`).
+/// Empty input returns Rosemary's default (`Mode::CoreText`).
+pub fn parse_text_mode(spec: &str) -> Mode {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Mode::CoreText;
+    }
+    Mode::parse(&trimmed.to_ascii_lowercase())
+}
+
+/// Rosemary's process-wide text rendering mode, defaulting to `Mode::CoreText`
+/// for macOS fidelity. Overridden by `ROSEMARY_TEXT_RENDER`,
+/// `ROSEMARY_CLEARSTEM`, or `CLEARSTEM_MODE`.
+pub fn text_render_mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        for key in [
+            "ROSEMARY_TEXT_RENDER",
+            "ROSEMARY_CLEARSTEM",
+            "CLEARSTEM_MODE",
+        ] {
+            if let Ok(val) = std::env::var(key)
+                && !val.trim().is_empty()
+            {
+                return parse_text_mode(&val);
+            }
+        }
+        Mode::CoreText
+    })
+}
+
+/// Cached coverage lookup table for `mode` (lock-free for canonical modes).
+pub fn coverage_lut(mode: Mode) -> Cow<'static, CoverageLut> {
+    match mode {
+        Mode::Stock => {
+            static LUT: OnceLock<CoverageLut> = OnceLock::new();
+            Cow::Borrowed(LUT.get_or_init(|| CoverageLut::new(Mode::Stock)))
+        }
+        Mode::Accurate => {
+            static LUT: OnceLock<CoverageLut> = OnceLock::new();
+            Cow::Borrowed(LUT.get_or_init(|| CoverageLut::new(Mode::Accurate)))
+        }
+        Mode::CoreText => {
+            static LUT: OnceLock<CoverageLut> = OnceLock::new();
+            Cow::Borrowed(LUT.get_or_init(|| CoverageLut::new(Mode::CoreText)))
+        }
+        Mode::Oled => {
+            static LUT: OnceLock<CoverageLut> = OnceLock::new();
+            Cow::Borrowed(LUT.get_or_init(|| CoverageLut::new(Mode::Oled)))
+        }
+        Mode::Retina => {
+            static LUT: OnceLock<CoverageLut> = OnceLock::new();
+            Cow::Borrowed(LUT.get_or_init(|| CoverageLut::new(Mode::Retina)))
+        }
+        other => Cow::Owned(CoverageLut::new(other)),
+    }
+}
+
+/// Stem-darkening parameter curve paired with `mode`.
+pub fn darkening_params(mode: Mode) -> DarkeningParams {
+    match mode {
+        Mode::Retina => DarkeningParams::RETINA,
+        _ => DarkeningParams::DEFAULT,
+    }
+}
+
+/// Composite straight sRGB foreground `fg` (opacity `src_a` in `0..=1`) and
+/// geometric glyph `coverage` (`0..=255`) over a premultiplied `[r, g, b, a]`
+/// destination pixel using ClearStem `lut`.
+#[inline]
+pub fn blend_clearstem_rgba(
+    lut: &CoverageLut,
+    fg: [u8; 3],
+    src_a: f32,
+    coverage: u8,
+    dst: [u8; 4],
+) -> [u8; 4] {
+    if coverage == 0 || src_a <= 0.0 {
+        return dst;
+    }
+    let src_a = src_a.clamp(0.0, 1.0);
+    if dst[3] == 255 {
+        let bg = [dst[0], dst[1], dst[2]];
+        let opaque_src = src_a >= 1.0 - 1e-4;
+        let eff_fg = if opaque_src {
+            fg
+        } else {
+            let keep = 1.0 - src_a;
+            [
+                (f32::from(fg[0]) * src_a + f32::from(bg[0]) * keep).round() as u8,
+                (f32::from(fg[1]) * src_a + f32::from(bg[1]) * keep).round() as u8,
+                (f32::from(fg[2]) * src_a + f32::from(bg[2]) * keep).round() as u8,
+            ]
+        };
+        let out = if lut.mode() == Mode::Accurate {
+            clearstem::blend_srgb_true_linear(eff_fg, bg, coverage)
+        } else if opaque_src {
+            clearstem::blend_srgb_with_mode(lut, fg, bg, coverage)
+        } else {
+            // Preserve the ink's true polarity in the LUT even for low-opacity
+            // translucent text (e.g. disabled labels on dark or light panels).
+            let a = u32::from(lut.map_alpha(fg, coverage));
+            let inv = 255 - a;
+            [0, 1, 2]
+                .map(|c| ((u32::from(eff_fg[c]) * a + u32::from(bg[c]) * inv + 127) / 255) as u8)
+        };
+        return [out[0], out[1], out[2], 255];
+    }
+    // Translucent or empty destination (bitmap glyph masks, transparency layers):
+    // remap geometric coverage through the foreground LUT and SourceOver in
+    // premultiplied space so `c <= a` always holds.
+    let adj_cov = lut.map_alpha(fg, coverage);
+    let alpha = (f32::from(adj_cov) / 255.0) * src_a;
+    if alpha >= 1.0 - 1e-4 {
+        return [fg[0], fg[1], fg[2], 255];
+    }
+    let keep = 1.0 - alpha;
+    let out_a = (alpha * 255.0 + f32::from(dst[3]) * keep)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let mix = |s: u8, d: u8| -> u8 {
+        (f32::from(s) * alpha + f32::from(d) * keep)
+            .round()
+            .clamp(0.0, f32::from(out_a)) as u8
+    };
+    [
+        mix(fg[0], dst[0]),
+        mix(fg[1], dst[1]),
+        mix(fg[2], dst[2]),
+        out_a,
+    ]
+}
+
+/// A glyph's closed contours, in font units, y up.
+pub fn contours(face: &owned_ttf_parser::Face<'_>, glyph: u16) -> Vec<Vec<ContourCmd>> {
+    let mut builder = ContourCollector::default();
+    face.outline_glyph(owned_ttf_parser::GlyphId(glyph), &mut builder);
+    builder.finish()
+}
+
+/// Map `contours` through `transform` into device pixels and, when `params` is
+/// supplied, expand stems outward using ClearStem's adaptive darkening curve.
+pub fn map_and_darken_contours(
+    contours: &[Vec<ContourCmd>],
+    transform: impl Fn(f32, f32) -> (f32, f32),
+    params: Option<&DarkeningParams>,
+    ppem: f32,
+    weight: f32,
+) -> Vec<Vec<ContourCmd>> {
+    if contours.is_empty() {
+        return Vec::new();
+    }
+    let mapped: Vec<Vec<ContourCmd>> = contours
+        .iter()
+        .map(|contour| {
+            contour
+                .iter()
+                .map(|&cmd| match cmd {
+                    ContourCmd::MoveTo(x, y) => {
+                        let (x, y) = transform(x, y);
+                        ContourCmd::MoveTo(x, y)
+                    }
+                    ContourCmd::LineTo(x, y) => {
+                        let (x, y) = transform(x, y);
+                        ContourCmd::LineTo(x, y)
+                    }
+                    ContourCmd::QuadTo(cx, cy, x, y) => {
+                        let (cx, cy) = transform(cx, cy);
+                        let (x, y) = transform(x, y);
+                        ContourCmd::QuadTo(cx, cy, x, y)
+                    }
+                    ContourCmd::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                        let (c1x, c1y) = transform(c1x, c1y);
+                        let (c2x, c2y) = transform(c2x, c2y);
+                        let (x, y) = transform(x, y);
+                        ContourCmd::CurveTo(c1x, c1y, c2x, c2y, x, y)
+                    }
+                    ContourCmd::Close => ContourCmd::Close,
+                })
+                .collect()
+        })
+        .collect();
+    let Some(params) = params else {
+        return mapped;
+    };
+    let darkening = clearstem::compute_darkening(params, ppem, weight, mapped.len());
+    if darkening.is_zero() {
+        return mapped;
+    }
+    clearstem::darken::embolden_contours(&mapped, darkening)
+}
+
+/// Convert closed contours into flat line and curve segments.
+pub fn contours_to_segments(contours: &[Vec<ContourCmd>]) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    for contour in contours {
+        let mut start = None;
+        let mut at = (0.0f32, 0.0f32);
+        for &cmd in contour {
+            match cmd {
+                ContourCmd::MoveTo(x, y) => {
+                    start = Some((x, y));
+                    at = (x, y);
+                }
+                ContourCmd::LineTo(x, y) => {
+                    segments.push(Segment::Line(at, (x, y)));
+                    at = (x, y);
+                }
+                ContourCmd::QuadTo(cx, cy, x, y) => {
+                    segments.push(Segment::Quad(at, (cx, cy), (x, y)));
+                    at = (x, y);
+                }
+                ContourCmd::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                    segments.push(Segment::Cubic(at, (c1x, c1y), (c2x, c2y), (x, y)));
+                    at = (x, y);
+                }
+                ContourCmd::Close => {
+                    if let Some(s) = start
+                        && at != s
+                    {
+                        segments.push(Segment::Line(at, s));
+                        at = s;
+                    }
+                }
+            }
+        }
+    }
+    segments
+}
+
+/// Collects closed contours directly from `ttf-parser`, closing open CFF2
+/// charstrings just like [`OutlineCollector`].
+#[derive(Default)]
+struct ContourCollector {
+    contours: Vec<Vec<ContourCmd>>,
+    current: Vec<ContourCmd>,
+}
+
+impl ContourCollector {
+    fn flush(&mut self) {
+        if self.current.len() > 1 {
+            self.current.push(ContourCmd::Close);
+            self.contours.push(std::mem::take(&mut self.current));
+        } else {
+            self.current.clear();
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if self.current.is_empty() {
+            self.current.push(ContourCmd::MoveTo(0.0, 0.0));
+        }
+    }
+
+    fn finish(mut self) -> Vec<Vec<ContourCmd>> {
+        self.flush();
+        self.contours
+    }
+}
+
+impl owned_ttf_parser::OutlineBuilder for ContourCollector {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.flush();
+        self.current.push(ContourCmd::MoveTo(x, y));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.ensure_started();
+        self.current.push(ContourCmd::LineTo(x, y));
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.ensure_started();
+        self.current.push(ContourCmd::QuadTo(x1, y1, x, y));
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.ensure_started();
+        self.current.push(ContourCmd::CurveTo(x1, y1, x2, y2, x, y));
+    }
+    fn close(&mut self) {
+        self.flush();
+    }
 }
 
 /// A glyph's outline as line and curve segments, in font units, y up.
@@ -689,5 +994,129 @@ mod tests {
             rasterize(&square, |x, y| (x + 3.0, y + 5.0)).expect("coverage");
         assert_eq!((left, top, width), (3, 6, 2));
         assert!(coverage.iter().all(|value| (value - 1.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn parse_text_mode_defaults_to_coretext_and_handles_overrides() {
+        assert_eq!(parse_text_mode(""), Mode::CoreText);
+        assert_eq!(parse_text_mode("   "), Mode::CoreText);
+        assert_eq!(parse_text_mode("coretext"), Mode::CoreText);
+        assert_eq!(parse_text_mode("CoreText"), Mode::CoreText);
+        assert_eq!(parse_text_mode("accurate"), Mode::Accurate);
+        assert_eq!(parse_text_mode("linear"), Mode::Accurate);
+        assert_eq!(parse_text_mode("oled"), Mode::Oled);
+        assert_eq!(parse_text_mode("OLED"), Mode::Oled);
+        assert_eq!(parse_text_mode("retina"), Mode::Retina);
+        assert_eq!(parse_text_mode("stock"), Mode::Stock);
+        assert_eq!(parse_text_mode("STOCK"), Mode::Stock);
+        assert_eq!(parse_text_mode("off"), Mode::Stock);
+        assert_eq!(parse_text_mode("0"), Mode::Stock);
+    }
+
+    #[test]
+    fn blend_clearstem_rgba_handles_dual_polarity_and_alpha_invariants() {
+        let coretext = coverage_lut(Mode::CoreText);
+        let stock = coverage_lut(Mode::Stock);
+
+        // Opaque dual-polarity 50% coverage matches ClearStem's CoreText curve.
+        let bow = blend_clearstem_rgba(&coretext, [0, 0, 0], 1.0, 128, [255, 255, 255, 255]);
+        let wob = blend_clearstem_rgba(&coretext, [255, 255, 255], 1.0, 128, [0, 0, 0, 255]);
+        assert_eq!(bow[3], 255);
+        assert_eq!(wob[3], 255);
+        assert!(bow[0].abs_diff(161) <= 1, "CoreText BoW={bow:?}");
+        assert!(wob[0].abs_diff(174) <= 1, "CoreText WoB={wob:?}");
+
+        // Stock matches raw sRGB 50% blend.
+        let stock_bow = blend_clearstem_rgba(&stock, [0, 0, 0], 1.0, 128, [255, 255, 255, 255]);
+        assert!(stock_bow[0].abs_diff(128) <= 1, "Stock BoW={stock_bow:?}");
+
+        // Translucent text keeps exact interior opacity at full coverage.
+        let interior = blend_clearstem_rgba(&coretext, [0, 0, 0], 0.85, 255, [242, 242, 242, 255]);
+        let expected = (242.0f32 * 0.15).round() as u8;
+        assert!(
+            interior[0].abs_diff(expected) <= 1 && interior[3] == 255,
+            "interior={interior:?}, expected={expected}"
+        );
+
+        // Low-opacity light-on-dark disabled text keeps light-ink lift (above raw sRGB midpoint).
+        let disabled_ct =
+            blend_clearstem_rgba(&coretext, [255, 255, 255], 0.30, 128, [42, 42, 43, 255]);
+        let disabled_stock =
+            blend_clearstem_rgba(&stock, [255, 255, 255], 0.30, 128, [42, 42, 43, 255]);
+        assert!(
+            disabled_ct[0] > disabled_stock[0],
+            "disabled light-on-dark should lift: ct={disabled_ct:?} stock={disabled_stock:?}"
+        );
+
+        // Mode::Accurate uses true per-channel IEC sRGB linear blending on colored text.
+        let accurate = coverage_lut(Mode::Accurate);
+        let blue_acc =
+            blend_clearstem_rgba(&accurate, [0, 122, 255], 1.0, 128, [255, 255, 255, 255]);
+        assert!(
+            blue_acc[0].abs_diff(188) <= 1 && blue_acc[2] == 255 && blue_acc[3] == 255,
+            "Accurate colored linear blend={blue_acc:?}"
+        );
+
+        // Transparent destination keeps premultiplied invariant (c <= a).
+        for fg in [[0, 0, 0], [255, 255, 255], [0, 122, 255]] {
+            for cov in [1u8, 64, 128, 200, 255] {
+                let out = blend_clearstem_rgba(&coretext, fg, 0.85, cov, [0, 0, 0, 0]);
+                assert!(
+                    out[0] <= out[3] && out[1] <= out[3] && out[2] <= out[3],
+                    "{out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn map_and_darken_contours_expands_small_tapers_large_and_attenuates_dense() {
+        let square = vec![vec![
+            ContourCmd::MoveTo(0.0, 0.0),
+            ContourCmd::LineTo(4.0, 0.0),
+            ContourCmd::LineTo(4.0, 8.0),
+            ContourCmd::LineTo(0.0, 8.0),
+            ContourCmd::Close,
+        ]];
+        let params = DarkeningParams::DEFAULT;
+
+        let emb_13 = map_and_darken_contours(&square, |x, y| (x, y), Some(&params), 13.0, 400.0);
+        let emb_bold = map_and_darken_contours(&square, |x, y| (x, y), Some(&params), 13.0, 800.0);
+        let emb_48 = map_and_darken_contours(&square, |x, y| (x, y), Some(&params), 48.0, 400.0);
+
+        let x0_of = |c: &[Vec<ContourCmd>]| match c[0][0] {
+            ContourCmd::MoveTo(x, _) => x,
+            _ => panic!("expected MoveTo"),
+        };
+        // Expanded outward past 0.0 at 13px regular, less at bold, zero at 48px.
+        assert!(x0_of(&emb_13) < -0.05, "13px x0={}", x0_of(&emb_13));
+        assert!(
+            x0_of(&emb_bold) > x0_of(&emb_13),
+            "bold should darken less: bold={} reg={}",
+            x0_of(&emb_bold),
+            x0_of(&emb_13)
+        );
+        assert_eq!(x0_of(&emb_48), 0.0, "48px should taper to zero");
+
+        // Dense multi-contour glyph (> 6 contours) attenuates darkening.
+        let dense: Vec<Vec<ContourCmd>> = (0..12)
+            .map(|i| {
+                let ox = i as f32 * 5.0;
+                vec![
+                    ContourCmd::MoveTo(ox, 0.0),
+                    ContourCmd::LineTo(ox + 2.0, 0.0),
+                    ContourCmd::LineTo(ox + 2.0, 8.0),
+                    ContourCmd::LineTo(ox, 8.0),
+                    ContourCmd::Close,
+                ]
+            })
+            .collect();
+        let emb_dense = map_and_darken_contours(&dense, |x, y| (x, y), Some(&params), 13.0, 400.0);
+        assert!(
+            x0_of(&emb_dense) > x0_of(&emb_13),
+            "dense contours should attenuate: dense={} single={}",
+            x0_of(&emb_dense),
+            x0_of(&emb_13)
+        );
     }
 }
