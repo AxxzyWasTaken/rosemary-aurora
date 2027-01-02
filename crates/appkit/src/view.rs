@@ -3757,6 +3757,7 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     objc::arc::release(subviews);
     crate::layout::forget(receiver);
     crate::backing::forget(receiver);
+    crate::dragging::forget(receiver);
     let tracking_areas = std::mem::replace(&mut view.tracking_areas, std::ptr::null_mut());
     objc::arc::release(tracking_areas);
     let layer = std::mem::replace(&mut view.layer, std::ptr::null_mut());
@@ -3978,8 +3979,6 @@ pub fn is_hidden_or_has_hidden_ancestor(view: Id) -> bool {
 
 unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
 
-unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
-
 unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
 unsafe extern "C" fn ignored_integer(_receiver: Id, _sel: Sel, _value: isize) {}
@@ -4168,10 +4167,9 @@ pub(crate) fn install() {
         // Drawing focus rings belongs to AppKit's control renderer, which this
         // view does not have; accepting the policy still lets Qt construct it.
         "setFocusRingType:" => ignored_integer, c"v24@0:8Q16";
-        // Drag delivery is not wired to SDL yet, but registration itself has
-        // no observable result other than which future drag messages arrive.
-        "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
-        "unregisterDraggedTypes" => ignored, c"v16@0:8";
+        "registerForDraggedTypes:" => crate::dragging::register_for_dragged_types, c"v24@0:8@16";
+        "unregisterDraggedTypes" => crate::dragging::unregister_dragged_types, c"v16@0:8";
+        "registeredDraggedTypes" => crate::dragging::registered_dragged_types, c"@16@0:8";
         "setAutoresizingMask:" => set_autoresizing_mask, c"v24@0:8Q16";
         "autoresizingMask" => autoresizing_mask, c"Q16@0:8";
         "setAutoresizesSubviews:" => set_autoresizes_subviews, c"v20@0:8c16";

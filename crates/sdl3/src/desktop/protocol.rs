@@ -600,6 +600,21 @@ impl Wire for Event {
             Event::WindowExposed { window } => {
                 out.put(&18u8).put(window);
             }
+            Event::DropBegin { window } => {
+                out.put(&19u8).put(window);
+            }
+            Event::DropPosition { window, x, y } => {
+                out.put(&20u8).put(window).put(x).put(y);
+            }
+            Event::DropFile { window, path, x, y } => {
+                out.put(&21u8).put(window).put(path).put(x).put(y);
+            }
+            Event::DropText { window, text, x, y } => {
+                out.put(&22u8).put(window).put(text).put(x).put(y);
+            }
+            Event::DropComplete { window, x, y } => {
+                out.put(&23u8).put(window).put(x).put(y);
+            }
             Event::Other(kind) => {
                 out.put(&EVENT_OTHER).put(kind);
             }
@@ -693,6 +708,31 @@ impl Wire for Event {
             18 => Event::WindowExposed {
                 window: input.take()?,
             },
+            19 => Event::DropBegin {
+                window: input.take()?,
+            },
+            20 => Event::DropPosition {
+                window: input.take()?,
+                x: input.take()?,
+                y: input.take()?,
+            },
+            21 => Event::DropFile {
+                window: input.take()?,
+                path: input.take()?,
+                x: input.take()?,
+                y: input.take()?,
+            },
+            22 => Event::DropText {
+                window: input.take()?,
+                text: input.take()?,
+                x: input.take()?,
+                y: input.take()?,
+            },
+            23 => Event::DropComplete {
+                window: input.take()?,
+                x: input.take()?,
+                y: input.take()?,
+            },
             EVENT_OTHER => Event::Other(input.take()?),
             _ => return Err(Malformed),
         })
@@ -763,7 +803,12 @@ pub(crate) fn window_of(event: &Event) -> Option<WindowId> {
         | Event::MouseMotion { window, .. }
         | Event::MouseButton { window, .. }
         | Event::MouseWheel { window, .. }
-        | Event::Pinch { window, .. } => Some(*window),
+        | Event::Pinch { window, .. }
+        | Event::DropBegin { window }
+        | Event::DropPosition { window, .. }
+        | Event::DropFile { window, .. }
+        | Event::DropText { window, .. }
+        | Event::DropComplete { window, .. } => Some(*window),
         Event::Quit | Event::DisplayModeChanged { .. } | Event::Other(_) => None,
     }
 }
@@ -787,7 +832,12 @@ pub(crate) fn about(mut event: Event, to: WindowId) -> Event {
         | Event::MouseMotion { window, .. }
         | Event::MouseButton { window, .. }
         | Event::MouseWheel { window, .. }
-        | Event::Pinch { window, .. } => *window = to,
+        | Event::Pinch { window, .. }
+        | Event::DropBegin { window }
+        | Event::DropPosition { window, .. }
+        | Event::DropFile { window, .. }
+        | Event::DropText { window, .. }
+        | Event::DropComplete { window, .. } => *window = to,
         Event::Quit | Event::DisplayModeChanged { .. } | Event::Other(_) => {}
     }
     event
@@ -870,6 +920,29 @@ mod tests {
                 scale: 1.5,
                 phase: PinchPhase::Changed,
             },
+            Event::DropBegin { window: 3 },
+            Event::DropPosition {
+                window: 3,
+                x: 12.5,
+                y: 44.25,
+            },
+            Event::DropFile {
+                window: 3,
+                path: "/tmp/file name.txt".into(),
+                x: 12.5,
+                y: 44.25,
+            },
+            Event::DropText {
+                window: 3,
+                text: "dragged \u{65e5}\u{672c}".into(),
+                x: 12.5,
+                y: 44.25,
+            },
+            Event::DropComplete {
+                window: 3,
+                x: 12.5,
+                y: 44.25,
+            },
             Event::Quit,
         ];
         for event in events {
@@ -943,6 +1016,25 @@ mod tests {
                 window: 9,
                 width: 30,
                 height: 40
+            }
+        );
+        let drop = about(
+            Event::DropFile {
+                window: 1,
+                path: "/tmp/a.txt".into(),
+                x: 4.0,
+                y: 5.0,
+            },
+            7,
+        );
+        assert_eq!(window_of(&drop), Some(7));
+        assert_eq!(
+            drop,
+            Event::DropFile {
+                window: 7,
+                path: "/tmp/a.txt".into(),
+                x: 4.0,
+                y: 5.0,
             }
         );
     }

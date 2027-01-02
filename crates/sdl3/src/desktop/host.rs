@@ -1183,6 +1183,11 @@ impl Host {
                     });
                 }
             }
+            Event::DropBegin { .. } => self.scene.drop_begin(),
+            Event::DropPosition { x, y, .. } => self.scene.drop_position(x, y),
+            Event::DropFile { path, x, y, .. } => self.scene.drop_file(path, x, y),
+            Event::DropText { text, x, y, .. } => self.scene.drop_text(text, x, y),
+            Event::DropComplete { x, y, .. } => self.scene.drop_complete(x, y),
             Event::Key {
                 scancode,
                 key,
